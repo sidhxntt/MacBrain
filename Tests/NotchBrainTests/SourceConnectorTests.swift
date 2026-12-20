@@ -1233,16 +1233,73 @@ final class SourceConnectorTests: XCTestCase {
         XCTAssertEqual(documents[0].metadata["author"], "Ada Lovelace")
     }
 
-    func testBooksConnectorTreatsMissingLocalLibraryAsAnEmptySource() async throws {
+    func testBooksConnectorReportsMissingLocalLibraryAsUnavailable() async throws {
         let connector = BooksConnector(
             reader: FixedSQLiteReader(output: ""),
-            libraryLocator: { nil }
+            libraryLocator: { .missing }
+        )
+        let record = ConnectorRecord(kind: .books, displayName: "Apple Books", configuration: SourceConnectorConfiguration())
+
+        do {
+            _ = try await connector.sync(record: record)
+            XCTFail("A missing Books library must not sync as an empty source")
+        } catch let error as ConnectorError {
+            guard case .sourceUnavailable(let message) = error else {
+                return XCTFail("Expected sourceUnavailable, got \(error)")
+            }
+            XCTAssertTrue(message.contains("no local library"))
+        }
+    }
+
+    func testBooksConnectorReportsProtectedLibraryAsPermissionDenied() async throws {
+        let connector = BooksConnector(
+            reader: FixedSQLiteReader(output: ""),
+            libraryLocator: { .permissionDenied }
+        )
+        let record = ConnectorRecord(kind: .books, displayName: "Apple Books", configuration: SourceConnectorConfiguration())
+
+        do {
+            _ = try await connector.sync(record: record)
+            XCTFail("A protected Books library must not sync as an empty source")
+        } catch let error as ConnectorError {
+            XCTAssertEqual(
+                error,
+                .permissionDenied("NotchBrain needs Full Disk Access to read your Apple Books library. Enable it in System Settings, then reauthorize.")
+            )
+        }
+    }
+
+    func testBooksConnectorSyncsAnExistingLibraryWithNoBooksAsEmpty() async throws {
+        let connector = BooksConnector(
+            reader: FixedSQLiteReader(output: ""),
+            libraryLocator: { .found(URL(fileURLWithPath: "/tmp/BKLibrary-fixture.sqlite")) }
         )
         let record = ConnectorRecord(kind: .books, displayName: "Apple Books", configuration: SourceConnectorConfiguration())
 
         let documents = try await connector.sync(record: record)
 
         XCTAssertTrue(documents.isEmpty)
+    }
+
+    func testBooksLibraryLocatorDistinguishesFoundMissingAndProtectedLibraries() throws {
+        let home = try LocalLibraryFixture.temporaryDirectory()
+        defer { LocalLibraryFixture.remove(home) }
+        XCTAssertEqual(BooksLibraryLocator.locate(home: home), .missing)
+
+        let libraryFolder = home.appending(path: "Library/Containers/com.apple.iBooksX/Data/Documents/BKLibrary")
+        try FileManager.default.createDirectory(at: libraryFolder, withIntermediateDirectories: true)
+        XCTAssertEqual(BooksLibraryLocator.locate(home: home), .missing)
+
+        for name in ["BKLibrary-1-091020131601.sqlite", "BKLibrary-1-091020131601.sqlite-wal", "Unrelated.sqlite"] {
+            try Data().write(to: libraryFolder.appending(path: name))
+        }
+        XCTAssertEqual(
+            BooksLibraryLocator.locate(home: home),
+            .found(libraryFolder.appending(path: "BKLibrary-1-091020131601.sqlite"))
+        )
+
+        try LocalLibraryFixture.revokeAccess(to: libraryFolder)
+        XCTAssertEqual(BooksLibraryLocator.locate(home: home), .permissionDenied)
     }
 
     func testNotesAndMailAutomationScriptsAreBuiltBeforeRequestingPermission() async throws {

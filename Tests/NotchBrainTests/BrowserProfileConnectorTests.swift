@@ -107,9 +107,217 @@ final class BrowserProfileConnectorTests: XCTestCase {
         XCTAssertTrue(documents.allSatisfy { $0.metadata["browser"] == "Safari" })
     }
 
+    func testSafariProfileIndexesHistoryFromHistoryDatabase() async throws {
+        let profile = try makeTemporaryDirectory()
+        let bookmarks: [String: Any] = [
+            "Children": [["Title": "Favorites", "Children": [["Title": "NotchBrain", "URLString": "https://notchbrain.local"]]]]
+        ]
+        try PropertyListSerialization.data(fromPropertyList: bookmarks, format: .binary, options: 0)
+            .write(to: profile.appendingPathComponent("Bookmarks.plist"))
+        try LocalLibraryFixture.makeSafariHistory(at: profile.appendingPathComponent("History.db")).close()
+
+        let documents = try await BrowserProfileConnector(tabProvider: EmptyBrowserTabProvider())
+            .sync(record: safariRecord(profile))
+
+        XCTAssertEqual(documents.filter { $0.metadata["dataType"] == "bookmark" }.count, 1)
+        let history = documents.filter { $0.metadata["dataType"] == "history" }
+        XCTAssertEqual(history.map(\.externalID), ["safari:history:1", "safari:history:2"], "Most recently visited first")
+        // The page title is the one recorded by the latest visit, flattened to one line.
+        XCTAssertEqual(history[0].title, "Latest title")
+        XCTAssertEqual(history[0].metadata["url"], "https://fixture.example/safari")
+        XCTAssertEqual(history[0].metadata["timestamp"], "2026-01-01T01:00:00Z")
+        XCTAssertEqual(history[0].metadata["visitCount"], "2")
+        XCTAssertEqual(history[0].sourceLabel, "Safari · history")
+        // A visit without a title falls back to the URL.
+        XCTAssertEqual(history[1].title, "https://fixture.example/older")
+        XCTAssertEqual(history[1].metadata["timestamp"], "2025-01-01T00:00:00Z")
+        XCTAssertNotNil(try? Date("2026-01-01T01:00:00Z", strategy: .iso8601))
+    }
+
+    func testSafariHistoryWithoutFullDiskAccessNeedsAuthorization() async throws {
+        let profile = try makeTemporaryDirectory()
+        let historyURL = profile.appendingPathComponent("History.db")
+        try LocalLibraryFixture.makeSafariHistory(at: historyURL).close()
+        try LocalLibraryFixture.revokeAccess(to: historyURL)
+
+        await assertSyncThrows(
+            BrowserProfileConnector(tabProvider: EmptyBrowserTabProvider()),
+            record: safariRecord(profile),
+            .permissionDenied("NotchBrain needs Full Disk Access to read Safari history. Enable it in System Settings, then reauthorize.")
+        )
+    }
+
+    func testSafariBookmarksWithoutFullDiskAccessNeedAuthorization() async throws {
+        let profile = try makeTemporaryDirectory()
+        let bookmarksURL = profile.appendingPathComponent("Bookmarks.plist")
+        try PropertyListSerialization.data(fromPropertyList: ["Children": [Any]()], format: .binary, options: 0)
+            .write(to: bookmarksURL)
+        try LocalLibraryFixture.revokeAccess(to: bookmarksURL)
+
+        await assertSyncThrows(
+            BrowserProfileConnector(tabProvider: EmptyBrowserTabProvider()),
+            record: safariRecord(profile),
+            .permissionDenied("NotchBrain needs Full Disk Access to read Safari bookmarks. Enable it in System Settings, then reauthorize.")
+        )
+    }
+
+    func testProfileFolderThatCannotBeListedNeedsAuthorizationInsteadOfLookingEmpty() async throws {
+        let profile = try makeTemporaryDirectory()
+        try LocalLibraryFixture.makeSafariHistory(at: profile.appendingPathComponent("History.db")).close()
+        try LocalLibraryFixture.revokeAccess(to: profile)
+
+        await assertSyncThrows(
+            BrowserProfileConnector(tabProvider: EmptyBrowserTabProvider()),
+            record: safariRecord(profile),
+            .permissionDenied("NotchBrain needs Full Disk Access to read the Safari profile folder. Enable it in System Settings, then reauthorize.")
+        )
+    }
+
+    func testChromiumHistoryLockedByRunningBrowserIsReadFromPrivateCopy() async throws {
+        let profile = try makeTemporaryDirectory()
+        let historyURL = profile.appendingPathComponent("History")
+        let runningBrowser = try LocalLibraryFixture.makeChromiumHistory(at: historyURL)
+        try runningBrowser.holdExclusiveLock()
+        defer { runningBrowser.close() }
+        let snapshots = profile.appendingPathComponent("snapshots", isDirectory: true)
+        let reader = LocalSQLiteReader(options: .init(busyTimeoutMilliseconds: 50, snapshotParentDirectory: snapshots))
+
+        let documents = try await BrowserProfileConnector(reader: reader, tabProvider: EmptyBrowserTabProvider())
+            .sync(record: chromeRecord(profile))
+
+        XCTAssertEqual(Set(documents.map { $0.metadata["dataType"] }), ["history", "download"])
+        XCTAssertTrue(documents.contains { $0.metadata["url"] == "https://fixture.example/history" })
+        XCTAssertTrue(documents.contains { $0.metadata["url"] == "https://fixture.example/file.zip" })
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: snapshots.path), [], "The private copy is deleted")
+    }
+
+    func testChromiumHistoryFailureFailsTheSyncInsteadOfReturningBookmarksOnly() async throws {
+        let profile = try makeTemporaryDirectory()
+        try Data(#"{"roots":{"bookmark_bar":{"children":[{"type":"url","id":"1","name":"Kept","url":"https://kept.example"}]}}}"#.utf8)
+            .write(to: profile.appendingPathComponent("Bookmarks"))
+        try Data().write(to: profile.appendingPathComponent("History"))
+        let failure = ConnectorError.sourceUnavailable("Chrome history is locked by another app and could not be read. Quit that app, then sync again.")
+
+        await assertSyncThrows(
+            BrowserProfileConnector(reader: FailingBrowserReader(error: failure), tabProvider: EmptyBrowserTabProvider()),
+            record: chromeRecord(profile),
+            failure
+        )
+    }
+
+    func testChromiumHistoryWithUnexpectedSchemaIsAnErrorNotAnEmptyProfile() async throws {
+        let profile = try makeTemporaryDirectory()
+        try FixtureSQLiteDatabase(url: profile.appendingPathComponent("History")).execute("CREATE TABLE other (id INTEGER);")
+
+        await assertSyncThrows(
+            BrowserProfileConnector(tabProvider: EmptyBrowserTabProvider()),
+            record: chromeRecord(profile),
+            .sourceUnavailable("Chrome history could not be read.")
+        )
+    }
+
+    func testChromiumBookmarksReadFailuresSurface() async throws {
+        let denied = try makeTemporaryDirectory()
+        let deniedBookmarks = denied.appendingPathComponent("Bookmarks")
+        try Data(#"{"roots":{}}"#.utf8).write(to: deniedBookmarks)
+        try LocalLibraryFixture.revokeAccess(to: deniedBookmarks)
+        await assertSyncThrows(
+            BrowserProfileConnector(reader: EmptyBrowserReader(), tabProvider: EmptyBrowserTabProvider()),
+            record: chromeRecord(denied),
+            .permissionDenied("NotchBrain needs Full Disk Access to read Chrome bookmarks. Enable it in System Settings, then reauthorize.")
+        )
+
+        let malformed = try makeTemporaryDirectory()
+        try Data("not json".utf8).write(to: malformed.appendingPathComponent("Bookmarks"))
+        await assertSyncThrows(
+            BrowserProfileConnector(reader: EmptyBrowserReader(), tabProvider: EmptyBrowserTabProvider()),
+            record: chromeRecord(malformed),
+            .malformedContent("Chrome bookmarks are not in a format NotchBrain can read.")
+        )
+    }
+
+    func testFirefoxPlacesFailureFailsTheSync() async throws {
+        let profile = try makeTemporaryDirectory()
+        try Data().write(to: profile.appendingPathComponent("places.sqlite"))
+        let failure = ConnectorError.permissionDenied("NotchBrain needs Full Disk Access to read Firefox history and bookmarks.")
+        let record = ConnectorRecord(
+            kind: .browserProfile,
+            displayName: "Firefox · Work",
+            configuration: SourceConnectorConfiguration(localPath: profile.path, browserKind: .firefox, browserProfileName: "Work")
+        )
+
+        await assertSyncThrows(
+            BrowserProfileConnector(reader: FailingBrowserReader(error: failure), tabProvider: EmptyBrowserTabProvider()),
+            record: record,
+            failure
+        )
+    }
+
+    func testProfilesWithNoStoredDataSyncAsGenuinelyEmpty() async throws {
+        let chromium = try makeTemporaryDirectory()
+        try Data("{}".utf8).write(to: chromium.appendingPathComponent("Preferences"))
+        let safari = try makeTemporaryDirectory()
+        let firefox = try makeTemporaryDirectory()
+        let firefoxRecord = ConnectorRecord(
+            kind: .browserProfile,
+            displayName: "Firefox · Work",
+            configuration: SourceConnectorConfiguration(localPath: firefox.path, browserKind: .firefox, browserProfileName: "Work")
+        )
+        // A reader that fails proves no database read is attempted for files that do not exist.
+        let connector = BrowserProfileConnector(
+            reader: FailingBrowserReader(error: .failed("No database should be read")),
+            tabProvider: EmptyBrowserTabProvider()
+        )
+
+        for record in [chromeRecord(chromium), safariRecord(safari), firefoxRecord] {
+            let documents = try await connector.sync(record: record)
+            XCTAssertTrue(documents.isEmpty, record.displayName)
+        }
+    }
+
+    private func chromeRecord(_ profile: URL) -> ConnectorRecord {
+        ConnectorRecord(
+            kind: .browserProfile,
+            displayName: "Chrome · Default",
+            configuration: SourceConnectorConfiguration(localPath: profile.path, browserKind: .chrome, browserProfileName: "Default")
+        )
+    }
+
+    private func safariRecord(_ profile: URL) -> ConnectorRecord {
+        ConnectorRecord(
+            kind: .browserProfile,
+            displayName: "Safari · Safari",
+            configuration: SourceConnectorConfiguration(localPath: profile.path, browserKind: .safari, browserProfileName: "Safari")
+        )
+    }
+
+    private func assertSyncThrows(
+        _ connector: BrowserProfileConnector,
+        record: ConnectorRecord,
+        _ expected: ConnectorError,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async {
+        do {
+            let documents = try await connector.sync(record: record)
+            XCTFail("Expected \(expected), but the sync returned \(documents.count) documents", file: file, line: line)
+        } catch {
+            XCTAssertEqual(error as? ConnectorError, expected, file: file, line: line)
+        }
+    }
+
+    private var temporaryDirectories: [URL] = []
+
+    override func tearDown() {
+        temporaryDirectories.forEach(LocalLibraryFixture.remove)
+        temporaryDirectories = []
+        super.tearDown()
+    }
+
     private func makeTemporaryDirectory() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        temporaryDirectories.append(url)
         return url
     }
 }
@@ -133,6 +341,11 @@ private struct FirefoxFixtureReader: LocalSQLiteReading {
         }
         return "history-1\u{1F}https://example.com/firefox-history\u{1F}Firefox history\u{1F}2026-08-25 00:00:00\u{1F}4\n"
     }
+}
+
+private struct FailingBrowserReader: LocalSQLiteReading {
+    let error: ConnectorError
+    func read(databaseURL: URL, query: String) async throws -> String { throw error }
 }
 
 private struct EmptyBrowserReader: LocalSQLiteReading {

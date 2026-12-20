@@ -23,14 +23,22 @@ struct BrowserProfileConnector: SourceConnector {
             throw ConnectorError.sourceUnavailable("The selected browser profile is no longer available.")
         }
 
+        // Every stored-data read below either succeeds or throws. Returning
+        // what happened to be readable would commit a partial generation and
+        // drop previously indexed history, and a denied or locked profile
+        // would look like an empty one.
+        let profile = try ProfileFolder(
+            url: access.url,
+            browserName: record.configuration.browserDisplayName ?? browser.displayName
+        )
         var documents: [ConnectorDocument]
         switch browser.engine {
         case .chromium:
-            documents = await chromiumDocuments(browser: browser, profileURL: access.url, record: record)
+            documents = try await chromiumDocuments(browser: browser, profile: profile, record: record)
         case .firefox:
-            documents = await firefoxDocuments(browser: browser, profileURL: access.url, record: record)
+            documents = try await firefoxDocuments(browser: browser, profile: profile, record: record)
         case .safari:
-            documents = safariDocuments(browser: browser, profileURL: access.url, record: record)
+            documents = try await safariDocuments(browser: browser, profile: profile, record: record)
         case .webKit, .unknown:
             throw ConnectorError.sourceUnavailable("\(browser.displayName) does not expose a supported local profile format yet.")
         }
@@ -38,56 +46,88 @@ struct BrowserProfileConnector: SourceConnector {
         return documents
     }
 
+    /// A profile folder whose listing succeeded. A file that is absent from
+    /// the listing is genuinely absent (a profile with no bookmarks has no
+    /// bookmarks file); a folder macOS will not list is a permission failure.
+    private struct ProfileFolder {
+        let url: URL
+        let browserName: String
+        private let entryNames: Set<String>
+
+        init(url: URL, browserName: String) throws {
+            self.url = url
+            self.browserName = browserName
+            do {
+                entryNames = try LocalLibraryFile.entryNames(inDirectory: url)
+            } catch let failure as LocalLibraryReadFailure {
+                throw failure.connectorError(source: "the \(browserName) profile folder")
+            }
+        }
+
+        /// URL of `name` inside the profile, or nil when the profile has no such file.
+        func file(_ name: String) -> URL? {
+            entryNames.contains(name) ? url.appendingPathComponent(name) : nil
+        }
+
+        /// Contents of `name`, or nil when the profile has no such file.
+        func data(_ name: String, sourceName: String) throws -> Data? {
+            guard let fileURL = file(name) else { return nil }
+            do {
+                return try LocalLibraryFile.data(at: fileURL)
+            } catch let failure as LocalLibraryReadFailure {
+                throw failure.connectorError(source: sourceName)
+            }
+        }
+    }
+
     private func chromiumDocuments(
         browser: BrowserKind,
-        profileURL: URL,
+        profile: ProfileFolder,
         record: ConnectorRecord
-    ) async -> [ConnectorDocument] {
-        var documents = bookmarkDocuments(
-            browser: browser,
-            profileURL: profileURL,
-            record: record
-        )
-        let historyURL = profileURL.appendingPathComponent("History")
-        guard FileManager.default.fileExists(atPath: historyURL.path) else { return documents }
+    ) async throws -> [ConnectorDocument] {
+        var documents = try bookmarkDocuments(browser: browser, profile: profile, record: record)
+        guard let historyURL = profile.file("History") else { return documents }
 
-        if let output = try? await reader.read(databaseURL: historyURL, query: chromiumHistoryQuery) {
-            documents += historyDocuments(output, browser: browser, record: record)
-        }
-        if let output = try? await reader.read(databaseURL: historyURL, query: chromiumDownloadsQuery) {
-            documents += downloadDocuments(output, browser: browser, record: record)
-        }
+        let outputs = try await reader.read(
+            databaseURL: historyURL,
+            queries: [chromiumHistoryQuery, chromiumDownloadsQuery],
+            sourceName: "\(profile.browserName) history"
+        )
+        documents += historyDocuments(outputs[0], browser: browser, record: record)
+        documents += downloadDocuments(outputs[1], browser: browser, record: record)
         return documents
     }
 
-    private func firefoxDocuments(browser: BrowserKind, profileURL: URL, record: ConnectorRecord) async -> [ConnectorDocument] {
-        let databaseURL = profileURL.appendingPathComponent("places.sqlite")
-        guard FileManager.default.fileExists(atPath: databaseURL.path) else { return [] }
+    private func firefoxDocuments(
+        browser: BrowserKind,
+        profile: ProfileFolder,
+        record: ConnectorRecord
+    ) async throws -> [ConnectorDocument] {
+        guard let databaseURL = profile.file("places.sqlite") else { return [] }
 
-        var documents: [ConnectorDocument] = []
-        if let output = try? await reader.read(databaseURL: databaseURL, query: firefoxBookmarksQuery) {
-            documents += firefoxBookmarkDocuments(output, browser: browser, record: record)
-        }
-        if let output = try? await reader.read(databaseURL: databaseURL, query: firefoxHistoryQuery) {
-            documents += historyDocuments(output, browser: browser, record: record)
-        }
-        if let output = try? await reader.read(databaseURL: databaseURL, query: firefoxDownloadsQuery) {
-            documents += downloadDocuments(output, browser: browser, record: record)
-        }
-        return documents
+        let outputs = try await reader.read(
+            databaseURL: databaseURL,
+            queries: [firefoxBookmarksQuery, firefoxHistoryQuery, firefoxDownloadsQuery],
+            sourceName: "\(profile.browserName) history and bookmarks"
+        )
+        return firefoxBookmarkDocuments(outputs[0], browser: browser, record: record)
+            + historyDocuments(outputs[1], browser: browser, record: record)
+            + downloadDocuments(outputs[2], browser: browser, record: record)
     }
 
     private func bookmarkDocuments(
         browser: BrowserKind,
-        profileURL: URL,
+        profile: ProfileFolder,
         record: ConnectorRecord
-    ) -> [ConnectorDocument] {
-        let url = profileURL.appendingPathComponent("Bookmarks")
+    ) throws -> [ConnectorDocument] {
+        let sourceName = "\(profile.browserName) bookmarks"
+        guard let data = try profile.data("Bookmarks", sourceName: sourceName), !data.isEmpty else { return [] }
         guard
-            let data = try? Data(contentsOf: url),
             let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
             let roots = root["roots"] as? [String: Any]
-        else { return [] }
+        else {
+            throw ConnectorError.malformedContent("\(sourceName) are not in a format NotchBrain can read.")
+        }
 
         var documents: [ConnectorDocument] = []
         for (rootName, rootNode) in roots {
@@ -162,15 +202,28 @@ struct BrowserProfileConnector: SourceConnector {
         }
     }
 
-    private func safariDocuments(browser: BrowserKind, profileURL: URL, record: ConnectorRecord) -> [ConnectorDocument] {
-        let bookmarksURL = profileURL.appendingPathComponent("Bookmarks.plist")
-        guard
-            let data = try? Data(contentsOf: bookmarksURL),
-            let root = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
-        else { return [] }
-
+    private func safariDocuments(
+        browser: BrowserKind,
+        profile: ProfileFolder,
+        record: ConnectorRecord
+    ) async throws -> [ConnectorDocument] {
         var documents: [ConnectorDocument] = []
-        walkSafariBookmarkNode(root, browser: browser, record: record, path: [], readingList: false, documents: &documents)
+        let bookmarksName = "\(profile.browserName) bookmarks"
+        if let data = try profile.data("Bookmarks.plist", sourceName: bookmarksName), !data.isEmpty {
+            guard let root = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+                throw ConnectorError.malformedContent("\(bookmarksName) are not in a format NotchBrain can read.")
+            }
+            walkSafariBookmarkNode(root, browser: browser, record: record, path: [], readingList: false, documents: &documents)
+        }
+
+        if let historyURL = profile.file("History.db") {
+            let outputs = try await reader.read(
+                databaseURL: historyURL,
+                queries: [safariHistoryQuery],
+                sourceName: "\(profile.browserName) history"
+            )
+            documents += historyDocuments(outputs[0], browser: browser, record: record)
+        }
         return documents
     }
 
@@ -328,4 +381,21 @@ JOIN moz_anno_attributes attr ON attr.id = a.anno_attribute_id
 LEFT JOIN moz_places p ON p.id = a.place_id
 WHERE attr.name = 'downloads/destinationFileURI'
 ORDER BY a.dateAdded DESC;
+"""
+
+/// One row per visited page: `history_items` holds the URL, `history_visits`
+/// holds each visit. The title comes from the most recent visit (SQLite takes
+/// bare columns from the row that supplies `MAX`). `visit_time` counts seconds
+/// from 2001-01-01 UTC. Line breaks in titles are flattened because rows are
+/// newline-delimited.
+private let safariHistoryQuery = """
+SELECT i.id, i.url,
+       REPLACE(REPLACE(COALESCE(v.title, ''), char(10), ' '), char(13), ' '),
+       COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', MAX(v.visit_time) + 978307200, 'unixepoch'), ''),
+       COALESCE(i.visit_count, 0)
+FROM history_items i
+JOIN history_visits v ON v.history_item = i.id
+GROUP BY i.id
+ORDER BY MAX(v.visit_time) DESC
+LIMIT 10000;
 """

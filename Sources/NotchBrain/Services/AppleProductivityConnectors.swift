@@ -98,24 +98,123 @@ struct CalendarEventSnapshot: Equatable, Sendable {
     var lastModifiedDate: Date?
 }
 
-/// A date stored in connector metadata: an ISO 8601 instant, or the
-/// `yyyy-MM-dd` local calendar date of an all-day event.
+/// Dates in connector metadata.
+///
+/// A date key such as `start`, `end` or `due` always holds an ISO 8601 UTC
+/// instant in one fixed format (`2026-12-24T14:00:00Z`), so that the index can
+/// filter and order it as text. An all-day calendar event has no time of day:
+/// it also carries `allDay` = "true" and the local calendar days it covers in
+/// `<key>Day` (`startDay`, `endDay`, as `yyyy-MM-dd`). Filtering and sorting
+/// use the instant; anything shown to the user uses the day, because the
+/// instant of a local midnight falls on another day in UTC.
 enum ConnectorMetadataDate {
-    /// `isDateOnly` is true for a calendar date, whose `date` is the start of
-    /// that day in `timeZone`.
-    static func parse(_ value: String, timeZone: TimeZone = .current) -> (date: Date, isDateOnly: Bool)? {
-        if let instant = try? Date(value, strategy: .iso8601) { return (instant, false) }
-        let dayStrategy = Date.ISO8601FormatStyle(timeZone: timeZone).year().month().day()
-        guard value.count == 10, let day = try? Date(value, strategy: dayStrategy) else { return nil }
-        return (day, true)
+    static func instantString(_ date: Date) -> String {
+        date.ISO8601Format()
     }
 
-    /// The date as shown in an answer: a calendar date has no time of day.
-    static func displayText(_ value: String, timeZone: TimeZone = .current) -> String? {
-        guard let parsed = parse(value, timeZone: timeZone) else { return nil }
-        var style = Date.FormatStyle(date: .abbreviated, time: parsed.isDateOnly ? .omitted : .shortened)
+    static func instant(_ value: String?) -> Date? {
+        guard let value, !value.isEmpty else { return nil }
+        return try? Date(value, strategy: .iso8601)
+    }
+
+    /// The `yyyy-MM-dd` calendar day `date` falls on in `timeZone`. ISO 8601
+    /// days are Gregorian whatever calendar the user displays.
+    static func dayString(_ date: Date, timeZone: TimeZone) -> String {
+        date.formatted(Date.ISO8601FormatStyle(timeZone: timeZone).year().month().day())
+    }
+
+    /// The day stored under `<key>Day` when `metadata` describes an all-day event.
+    static func allDayString(in metadata: [String: String], key: String) -> String? {
+        guard metadata["allDay"] == "true", let day = metadata["\(key)Day"], !day.isEmpty else { return nil }
+        return day
+    }
+
+    /// The date under `key` as shown in an answer. A timed date is shown in
+    /// `timeZone`; an all-day one as its stored day, or "today, all day".
+    static func displayText(
+        in metadata: [String: String],
+        key: String,
+        now: Date,
+        timeZone: TimeZone = .current
+    ) -> String? {
+        if let day = allDayString(in: metadata, key: key) {
+            if day == dayString(now, timeZone: timeZone) { return "today, all day" }
+            // Read and written in the same zone, so the day cannot shift.
+            let strategy = Date.ISO8601FormatStyle(timeZone: timeZone).year().month().day()
+            guard day.count == 10, let date = try? Date(day, strategy: strategy) else { return nil }
+            var style = Date.FormatStyle(date: .abbreviated, time: .omitted)
+            style.timeZone = timeZone
+            return "\(date.formatted(style)), all day"
+        }
+        guard let date = instant(metadata[key]) else { return nil }
+        var style = Date.FormatStyle(date: .abbreviated, time: .shortened)
         style.timeZone = timeZone
-        return parsed.date.formatted(style)
+        return date.formatted(style)
+    }
+}
+
+/// Which indexed calendar document answers "what is my next event". The
+/// database-backed and in-memory query paths both use this.
+enum CalendarNextEvent {
+    /// The earliest start a candidate can have. Today's all-day events start
+    /// at local midnight, and a day may have been recorded in a zone up to 26
+    /// hours away from the current one.
+    static func candidateLowerBound(now: Date, timeZone: TimeZone) -> Date {
+        calendar(timeZone).startOfDay(for: now).addingTimeInterval(-26 * 3_600)
+    }
+
+    /// The rule, with `now` and `timeZone` deciding what "today" is:
+    ///
+    /// 1. A timed event still to start today wins, earliest first.
+    /// 2. Otherwise an all-day event today, which is already under way.
+    /// 3. Otherwise the earliest later event, timed or all-day, by start.
+    ///
+    /// Ties are broken by external ID. An all-day event is placed by its
+    /// stored day; one that began on an earlier day is never "next".
+    static func select(
+        from documents: [ConnectorDocument],
+        now: Date,
+        timeZone: TimeZone = .current
+    ) -> ConnectorDocument? {
+        let calendar = calendar(timeZone)
+        let today = ConnectorMetadataDate.dayString(now, timeZone: timeZone)
+        let startOfToday = calendar.startOfDay(for: now)
+        let startOfTomorrow = calendar.date(byAdding: .day, value: 1, to: startOfToday) ?? startOfToday.addingTimeInterval(86_400)
+
+        var timed: [Candidate] = []
+        var allDayToday: [Candidate] = []
+        var later: [Candidate] = []
+        for document in documents {
+            guard let start = ConnectorMetadataDate.instant(document.metadata["start"]) else { continue }
+            let candidate = Candidate(document: document, start: start)
+            if let day = ConnectorMetadataDate.allDayString(in: document.metadata, key: "start") {
+                if day == today { allDayToday.append(candidate) } else if day > today { later.append(candidate) }
+            } else if start > now {
+                timed.append(candidate)
+                later.append(candidate)
+            }
+        }
+        if let nextTimed = timed.min(), nextTimed.start < startOfTomorrow { return nextTimed.document }
+        return (allDayToday.min() ?? later.min())?.document
+    }
+
+    private struct Candidate: Comparable {
+        let document: ConnectorDocument
+        let start: Date
+
+        static func < (lhs: Candidate, rhs: Candidate) -> Bool {
+            lhs.start == rhs.start ? lhs.document.externalID < rhs.document.externalID : lhs.start < rhs.start
+        }
+
+        static func == (lhs: Candidate, rhs: Candidate) -> Bool {
+            lhs.start == rhs.start && lhs.document.externalID == rhs.document.externalID
+        }
+    }
+
+    private static func calendar(_ timeZone: TimeZone) -> Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        return calendar
     }
 }
 
@@ -338,13 +437,11 @@ struct CalendarConnector: SourceConnector {
         let location = event.location ?? ""
         var metadata = [
             "calendar": event.calendarTitle,
-            "start": dates.startMetadata,
-            "end": dates.endMetadata,
             "location": location,
             "attendees": attendees,
             "url": event.url?.absoluteString ?? "",
         ]
-        if event.isAllDay { metadata["allDay"] = "true" }
+        metadata.merge(dates.metadata) { _, date in date }
         return ConnectorDocument(
             connectorID: connectorID,
             externalID: externalID,
@@ -359,8 +456,14 @@ struct CalendarConnector: SourceConnector {
     }
 
     /// One document for a whole repeating event. `occurrences` are all of its
-    /// occurrences in the sync window, in start order; the title, place and
-    /// notes come from the occurrence nearest to `now`.
+    /// occurrences in the sync window, in start order.
+    ///
+    /// The document's own dates, title, place and notes are those of the next
+    /// occurrence at or after `now`, so the series can answer "what is next"
+    /// even when that occurrence is too far off to have its own document. A
+    /// series with nothing left in the window uses its last occurrence.
+    /// `seriesFirst` and `seriesLast` are the starts of the first and last
+    /// occurrence in the window, not of the series itself.
     private static func seriesDocument(
         for occurrences: [CalendarEventSnapshot],
         externalID: String,
@@ -370,37 +473,41 @@ struct CalendarConnector: SourceConnector {
     ) -> ConnectorDocument {
         let first = occurrences[0]
         let last = occurrences[occurrences.count - 1]
-        let representative = occurrences.min {
-            abs($0.startDate.timeIntervalSince(now)) < abs($1.startDate.timeIntervalSince(now))
-        } ?? first
-        let recurrence = representative.recurrenceSummary
+        let today = calendar.startOfDay(for: now)
+        // An all-day occurrence today starts at midnight and still counts.
+        let upcoming = occurrences.first { $0.startDate >= ($0.isAllDay ? today : now) }
+        let anchor = upcoming ?? last
+        let recurrence = anchor.recurrenceSummary
             ?? occurrences.lazy.compactMap(\.recurrenceSummary).first
             ?? "Repeating event"
-        let isAllDay = representative.isAllDay
-        let firstDates = EventDates(start: first.startDate, end: first.endDate, isAllDay: isAllDay, calendar: calendar)
-        let lastDates = EventDates(start: last.startDate, end: last.endDate, isAllDay: isAllDay, calendar: calendar)
-        let attendees = representative.attendeeNames.joined(separator: ", ")
-        let notes = representative.notes ?? ""
-        let location = representative.location ?? ""
+        let dates = EventDates(start: anchor.startDate, end: anchor.endDate, isAllDay: anchor.isAllDay, calendar: calendar)
+        let firstDates = EventDates(start: first.startDate, end: first.endDate, isAllDay: first.isAllDay, calendar: calendar)
+        let lastDates = EventDates(start: last.startDate, end: last.endDate, isAllDay: last.isAllDay, calendar: calendar)
+        let attendees = anchor.attendeeNames.joined(separator: ", ")
+        let notes = anchor.notes ?? ""
+        let location = anchor.location ?? ""
         var metadata = [
-            "calendar": representative.calendarTitle,
-            "start": firstDates.startMetadata,
-            "end": lastDates.endMetadata,
+            "calendar": anchor.calendarTitle,
             "location": location,
             "attendees": attendees,
-            "url": representative.url?.absoluteString ?? "",
+            "url": anchor.url?.absoluteString ?? "",
             "series": "true",
             "recurrence": recurrence,
             "occurrences": String(occurrences.count),
+            "seriesFirst": firstDates.metadata["start"] ?? "",
+            "seriesLast": lastDates.metadata["start"] ?? "",
         ]
-        if isAllDay { metadata["allDay"] = "true" }
+        metadata.merge(dates.metadata) { _, date in date }
+        let occurrenceLine = upcoming == nil
+            ? "Most recent occurrence: \(dates.startText)"
+            : "Next occurrence: \(dates.startText)"
         return ConnectorDocument(
             connectorID: connectorID,
             externalID: externalID,
-            title: representative.title ?? "Untitled event",
+            title: anchor.title ?? "Untitled event",
             text:
-                "Calendar: \(representative.calendarTitle)\nRepeats: \(recurrence)\nFirst occurrence in indexed period: \(firstDates.startText)\nLast occurrence in indexed period: \(lastDates.startText)\nOccurrences in indexed period: \(occurrences.count)\nLocation: \(location)\nAttendees: \(attendees)\n\n\(notes)",
-            sourceLabel: "Calendar: \(representative.calendarTitle)",
+                "Calendar: \(anchor.calendarTitle)\nRepeats: \(recurrence)\n\(occurrenceLine)\nOccurrences indexed: \(occurrences.count), from \(firstDates.startText) to \(lastDates.startText). Only this period is indexed; the series may have begun earlier and may continue later.\nLocation: \(location)\nAttendees: \(attendees)\n\n\(notes)",
+            sourceLabel: "Calendar: \(anchor.calendarTitle)",
             createdAt: occurrences.compactMap(\.creationDate).min(),
             modifiedAt: occurrences.compactMap(\.lastModifiedDate).max(),
             metadata: metadata
@@ -409,21 +516,21 @@ struct CalendarConnector: SourceConnector {
 
     /// An event's start and end as stored in metadata and shown in text.
     ///
-    /// A timed event is an instant: ISO 8601 with its UTC offset. An all-day
-    /// event is a calendar date with no time zone, so it is stored as
-    /// `yyyy-MM-dd` for the user's local day; as an instant, local midnight
-    /// east of Greenwich would read as the previous day. `end` is the last
-    /// day the event covers.
+    /// `start` and `end` are instants for every event; see
+    /// `ConnectorMetadataDate`. For an all-day event they are the local
+    /// midnight that begins its first day and the one that ends its last day,
+    /// and `startDay` / `endDay` name those days.
     private struct EventDates {
-        let startMetadata: String
-        let endMetadata: String
+        let metadata: [String: String]
         let startText: String
         let endText: String
 
         init(start: Date, end: Date, isAllDay: Bool, calendar: Calendar) {
             guard isAllDay else {
-                startMetadata = start.ISO8601Format()
-                endMetadata = end.ISO8601Format()
+                metadata = [
+                    "start": ConnectorMetadataDate.instantString(start),
+                    "end": ConnectorMetadataDate.instantString(end),
+                ]
                 startText = start.formatted()
                 endText = end.formatted()
                 return
@@ -432,14 +539,21 @@ struct CalendarConnector: SourceConnector {
             // end at the following midnight means the same last day.
             let endsAtMidnight = end > start && calendar.startOfDay(for: end) == end
             let lastMoment = endsAtMidnight ? end.addingTimeInterval(-1) : end
-            // ISO 8601 dates are Gregorian whatever calendar the user displays.
-            let dayStyle = Date.ISO8601FormatStyle(timeZone: calendar.timeZone).year().month().day()
+            let firstDayStart = calendar.startOfDay(for: start)
+            let lastDayStart = calendar.startOfDay(for: max(lastMoment, start))
+            let lastDayEnd = calendar.date(byAdding: .day, value: 1, to: lastDayStart)
+                ?? lastDayStart.addingTimeInterval(86_400)
+            metadata = [
+                "start": ConnectorMetadataDate.instantString(firstDayStart),
+                "end": ConnectorMetadataDate.instantString(lastDayEnd),
+                "allDay": "true",
+                "startDay": ConnectorMetadataDate.dayString(firstDayStart, timeZone: calendar.timeZone),
+                "endDay": ConnectorMetadataDate.dayString(lastDayStart, timeZone: calendar.timeZone),
+            ]
             var textStyle = Date.FormatStyle(date: .numeric, time: .omitted)
             textStyle.timeZone = calendar.timeZone
-            startMetadata = start.formatted(dayStyle)
-            endMetadata = lastMoment.formatted(dayStyle)
-            startText = "\(start.formatted(textStyle)) (all day)"
-            endText = "\(lastMoment.formatted(textStyle)) (all day)"
+            startText = "\(firstDayStart.formatted(textStyle)) (all day)"
+            endText = "\(lastDayStart.formatted(textStyle)) (all day)"
         }
     }
 

@@ -3,27 +3,33 @@ import Foundation
 struct ConnectorQueryService: Sendable {
     let repository: LocalSourceRepository
     private let now: @Sendable () -> Date
+    /// The zone whose days and clock times answers are given in.
+    private let timeZone: @Sendable () -> TimeZone
 
     init(
         repository: LocalSourceRepository,
-        now: @escaping @Sendable () -> Date = { .now }
+        now: @escaping @Sendable () -> Date = { .now },
+        timeZone: @escaping @Sendable () -> TimeZone = { .current }
     ) {
         self.repository = repository
         self.now = now
+        self.timeZone = timeZone
     }
 
     func response(
         for operation: ConnectorQueryOperation,
         scope: Set<SourceConnectorKind>?
     ) async -> String {
+        let timeZone = timeZone()
         let execution = await repository.executeConnectorQuery(
             operation,
             scope: scope,
-            now: now()
+            now: now(),
+            timeZone: timeZone
         )
         switch execution {
         case .result(let result, let sourceKinds):
-            return Self.render(result, sourceKinds: sourceKinds)
+            return Self.render(result, sourceKinds: sourceKinds, timeZone: timeZone)
         case .notConnected(let requestedKinds):
             if requestedKinds.isEmpty {
                 return "No searchable connector is connected yet. Connect a source, then let its first index finish."
@@ -40,7 +46,8 @@ struct ConnectorQueryService: Sendable {
 
     private static func render(
         _ result: ConnectorQueryResult,
-        sourceKinds: Set<SourceConnectorKind>
+        sourceKinds: Set<SourceConnectorKind>,
+        timeZone: TimeZone
     ) -> String {
         switch result.operation {
         case .count:
@@ -64,14 +71,18 @@ struct ConnectorQueryService: Sendable {
                 result.documents,
                 emptyDescription: "The verified Calendar index has no future event.",
                 dateLabel: "Starts",
-                metadataDateKey: "start"
+                metadataDateKey: "start",
+                now: result.capturedAt,
+                timeZone: timeZone
             )
         case .firstDueReminder:
             return renderDocuments(
                 result.documents,
                 emptyDescription: "The verified Reminders index has no incomplete reminder with a due date.",
                 dateLabel: "Due",
-                metadataDateKey: "due"
+                metadataDateKey: "due",
+                now: result.capturedAt,
+                timeZone: timeZone
             )
         }
     }
@@ -94,14 +105,19 @@ struct ConnectorQueryService: Sendable {
         _ documents: [ConnectorDocument],
         emptyDescription: String,
         dateLabel: String,
-        metadataDateKey: String?
+        metadataDateKey: String?,
+        now: Date = .now,
+        timeZone: TimeZone = .current
     ) -> String {
         guard !documents.isEmpty else { return emptyDescription }
         return documents.map { document in
             let dateText: String?
-            if let metadataDateKey,
-               let value = document.metadata[metadataDateKey] {
-                dateText = ConnectorMetadataDate.displayText(value)
+            if let metadataDateKey {
+                // An all-day event is shown as its stored day, never as the
+                // instant of its local midnight.
+                dateText = ConnectorMetadataDate.displayText(
+                    in: document.metadata, key: metadataDateKey, now: now, timeZone: timeZone
+                )
             } else {
                 dateText = (document.modifiedAt ?? document.createdAt)?
                     .formatted(date: .abbreviated, time: .shortened)

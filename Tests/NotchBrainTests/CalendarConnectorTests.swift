@@ -182,19 +182,24 @@ struct CalendarConnectorTests {
         #expect(document.externalID == "event-daily|series")
         #expect(document.title == "Morning review")
         #expect(document.sourceLabel == "Calendar: Work")
+        // Its own dates are the next occurrence after the sync (10:30 on the 21st), not the window's first.
         #expect(document.metadata == [
             "calendar": "Work",
-            "start": "2024-12-21T09:00:00Z",
-            "end": "2027-12-20T09:30:00Z",
+            "start": "2026-12-22T09:00:00Z",
+            "end": "2026-12-22T09:30:00Z",
             "location": "Desk",
             "attendees": "Ada",
             "url": "",
             "series": "true",
             "recurrence": "Every day",
             "occurrences": "1095",
+            "seriesFirst": "2024-12-21T09:00:00Z",
+            "seriesLast": "2027-12-20T09:00:00Z",
         ])
-        #expect(document.text.hasPrefix("Calendar: Work\nRepeats: Every day\nFirst occurrence in indexed period: "))
-        #expect(document.text.contains("\nOccurrences in indexed period: 1095\n"))
+        #expect(document.text.hasPrefix("Calendar: Work\nRepeats: Every day\nNext occurrence: "))
+        #expect(document.text.contains("\nOccurrences indexed: 1095, from "))
+        #expect(document.text.contains("Only this period is indexed; the series may have begun earlier and may continue later.\n"))
+        #expect(!document.text.contains("First occurrence"), "The window's first occurrence must not read as the start of the series")
         #expect(document.text.hasSuffix("Location: Desk\nAttendees: Ada\n\nCheck the fixture queue."))
     }
 
@@ -211,8 +216,20 @@ struct CalendarConnectorTests {
         #expect(selection.documents.map(\.externalID) == ["event-review|series"])
         #expect(selection.documents.first?.metadata["recurrence"] == "Repeating event")
         #expect(selection.documents.first?.metadata["occurrences"] == "3")
-        #expect(selection.documents.first?.metadata["start"] == "2025-06-10T18:00:00Z")
+        // The next occurrence, so a yearly event months away can still be the next event.
+        #expect(selection.documents.first?.metadata["start"] == "2027-06-10T18:00:00Z")
         #expect(selection.documents.first?.metadata["end"] == "2027-06-10T19:00:00Z")
+        #expect(selection.documents.first?.metadata["seriesFirst"] == "2025-06-10T18:00:00Z")
+        #expect(selection.documents.first?.metadata["seriesLast"] == "2027-06-10T18:00:00Z")
+        #expect(selection.documents.first?.text.contains("\nNext occurrence: ") == true)
+
+        // A series with nothing left in the window is dated by its last occurrence.
+        let ended = CalendarConnector.selectDocuments(
+            for: Array(yearly.prefix(2)), connectorID: record.id, now: Self.now, calendar: Self.utc
+        )
+        #expect(ended.documents.first?.metadata["start"] == "2026-06-10T18:00:00Z")
+        #expect(ended.documents.first?.metadata["seriesFirst"] == "2025-06-10T18:00:00Z")
+        #expect(ended.documents.first?.text.contains("\nMost recent occurrence: ") == true)
     }
 
     @Test("The window in which repeating occurrences are kept is the past 30 and next 90 days and is configurable")
@@ -258,7 +275,7 @@ struct CalendarConnectorTests {
     }
 
     @Test(
-        "An all-day event is stored as its local calendar date, not as an instant that lands on another day",
+        "An all-day event keeps sortable instants and stores its local calendar days alongside them",
         arguments: ["Asia/Kolkata", "America/Los_Angeles", "Pacific/Kiritimati", "UTC"]
     )
     func allDayEventsUseLocalCalendarDates(timeZoneIdentifier: String) throws {
@@ -287,27 +304,40 @@ struct CalendarConnectorTests {
             documents.first { $0.title == title }?.metadata ?? [:]
         }
 
-        #expect(metadata("one-day")["start"] == "2026-12-25")
-        #expect(metadata("one-day")["end"] == "2026-12-25")
+        // `start` and `end` are instants like every other event's, so the index can sort them…
+        let midnight = ConnectorMetadataDate.instantString(christmas)
+        #expect(metadata("one-day")["start"] == midnight)
+        #expect(metadata("one-day")["end"] == ConnectorMetadataDate.instantString(boxingDay))
+        #expect(metadata("two-days")["end"] == ConnectorMetadataDate.instantString(dayAfter))
+        #expect(midnight.count == 20 && midnight.hasSuffix("Z"))
+        // …and the days are stored as the user's own calendar days.
         #expect(metadata("one-day")["allDay"] == "true")
-        #expect(metadata("two-days")["start"] == "2026-12-25")
-        #expect(metadata("two-days")["end"] == "2026-12-26")
-        #expect(metadata("exclusive-end")["end"] == "2026-12-25")
-        #expect(metadata("instant")["end"] == "2026-12-25")
+        #expect(metadata("one-day")["startDay"] == "2026-12-25")
+        #expect(metadata("one-day")["endDay"] == "2026-12-25")
+        #expect(metadata("two-days")["startDay"] == "2026-12-25")
+        #expect(metadata("two-days")["endDay"] == "2026-12-26")
+        #expect(metadata("exclusive-end")["endDay"] == "2026-12-25")
+        #expect(metadata("exclusive-end")["end"] == ConnectorMetadataDate.instantString(boxingDay))
+        #expect(metadata("instant")["endDay"] == "2026-12-25")
         let text = try #require(documents.first { $0.title == "one-day" }?.text)
         #expect(text.contains("(all day)\nEnd: "))
 
-        // The stored date reads back as that local day, and is told apart from an instant.
-        let parsed = try #require(ConnectorMetadataDate.parse("2026-12-25", timeZone: calendar.timeZone))
-        #expect(parsed.isDateOnly)
-        #expect(parsed.date == christmas)
-        // It is shown as a day, without the midnight an instant would carry.
+        // Shown as that day, wherever its midnight falls in UTC.
         var dayStyle = Date.FormatStyle(date: .abbreviated, time: .omitted)
         dayStyle.timeZone = calendar.timeZone
-        #expect(ConnectorMetadataDate.displayText("2026-12-25", timeZone: calendar.timeZone) == christmas.formatted(dayStyle))
+        #expect(
+            ConnectorMetadataDate.displayText(
+                in: metadata("one-day"), key: "start", now: Self.now, timeZone: calendar.timeZone
+            ) == "\(christmas.formatted(dayStyle)), all day"
+        )
+        #expect(
+            ConnectorMetadataDate.displayText(
+                in: metadata("one-day"), key: "start", now: christmas.addingTimeInterval(3_600), timeZone: calendar.timeZone
+            ) == "today, all day"
+        )
     }
 
-    @Test("A timed event keeps ISO 8601 instants and no all-day marker; metadata dates parse in both forms")
+    @Test("A timed event keeps ISO 8601 instants and no all-day keys")
     func timedEventsKeepInstants() throws {
         let event = CalendarEventSnapshot.fixture(id: "timed", title: "Timed", start: Self.date("2026-12-24T18:30:00Z"))
         let document = try #require(CalendarConnector.selectDocuments(
@@ -317,23 +347,72 @@ struct CalendarConnectorTests {
         #expect(document.metadata["start"] == "2026-12-24T18:30:00Z")
         #expect(document.metadata["end"] == "2026-12-24T19:30:00Z")
         #expect(document.metadata["allDay"] == nil)
+        #expect(document.metadata["startDay"] == nil)
+        #expect(document.metadata["endDay"] == nil)
 
-        let instant = try #require(ConnectorMetadataDate.parse("2026-12-24T18:30:00Z"))
-        #expect(instant.date == event.startDate)
-        #expect(!instant.isDateOnly)
-        let offset = try #require(ConnectorMetadataDate.parse("2026-12-25T00:00:00+05:30"))
-        #expect(offset.date == event.startDate)
-        #expect(ConnectorMetadataDate.parse("") == nil)
-        #expect(ConnectorMetadataDate.parse("next Tuesday") == nil)
-        #expect(ConnectorMetadataDate.parse("2026-13-45") == nil)
-        #expect(ConnectorMetadataDate.displayText("next Tuesday") == nil)
+        #expect(ConnectorMetadataDate.instant("2026-12-24T18:30:00Z") == event.startDate)
+        #expect(ConnectorMetadataDate.instant("2026-12-25T00:00:00+05:30") == event.startDate)
+        #expect(ConnectorMetadataDate.instant("") == nil)
+        #expect(ConnectorMetadataDate.instant(nil) == nil)
+        #expect(ConnectorMetadataDate.instant("2026-12-25") == nil)
         let kolkata = try #require(TimeZone(identifier: "Asia/Kolkata"))
+        #expect(ConnectorMetadataDate.dayString(event.startDate, timeZone: kolkata) == "2026-12-25")
         var instantStyle = Date.FormatStyle(date: .abbreviated, time: .shortened)
         instantStyle.timeZone = kolkata
         #expect(
-            ConnectorMetadataDate.displayText("2026-12-24T18:30:00Z", timeZone: kolkata)
+            ConnectorMetadataDate.displayText(in: document.metadata, key: "start", now: Self.now, timeZone: kolkata)
                 == event.startDate.formatted(instantStyle)
         )
+        #expect(ConnectorMetadataDate.displayText(in: [:], key: "start", now: Self.now) == nil)
+        // The day keys are only trusted on an all-day event.
+        #expect(ConnectorMetadataDate.allDayString(in: ["startDay": "2026-12-25"], key: "start") == nil)
+    }
+
+    @Test("The next event is chosen by one rule: timed today, then all-day today, then whatever starts first")
+    func nextEventRule() throws {
+        let zone = try #require(TimeZone(identifier: "America/Los_Angeles"))
+        let calendar = Self.calendar("America/Los_Angeles")
+        func local(_ day: Int, _ hour: Int) -> Date {
+            calendar.date(from: DateComponents(year: 2026, month: 12, day: day, hour: hour))!
+        }
+        func documents(_ events: [CalendarEventSnapshot], now: Date) -> [ConnectorDocument] {
+            CalendarConnector.selectDocuments(for: events, connectorID: record.id, now: now, calendar: calendar).documents
+        }
+        func allDay(_ id: String, day: Int) -> CalendarEventSnapshot {
+            var event = CalendarEventSnapshot.fixture(id: id, title: id, start: local(day, 0), end: local(day + 1, 0).addingTimeInterval(-1))
+            event.isAllDay = true
+            return event
+        }
+        let events = [
+            allDay("holiday", day: 21),
+            allDay("second-holiday", day: 21),
+            CalendarEventSnapshot.fixture(id: "morning", title: "morning", start: local(21, 9)),
+            CalendarEventSnapshot.fixture(id: "evening", title: "evening", start: local(21, 19)),
+            allDay("offsite", day: 22),
+            CalendarEventSnapshot.fixture(id: "review", title: "review", start: local(22, 9)),
+        ]
+        func next(at now: Date, from events: [CalendarEventSnapshot] = events) -> String? {
+            CalendarNextEvent.select(from: documents(events, now: now), now: now, timeZone: zone)?.title
+        }
+
+        #expect(next(at: local(21, 2)) == "morning")
+        #expect(next(at: local(21, 10)) == "evening")
+        // Nothing timed is left today: an all-day event today, the first by identifier.
+        #expect(next(at: local(21, 20)) == "holiday")
+        // Tomorrow the all-day event has begun and a timed one is still to come.
+        #expect(next(at: local(22, 1)) == "review")
+        #expect(next(at: local(22, 10)) == "offsite")
+        #expect(next(at: local(23, 0)) == nil)
+        // With no all-day event today, the earliest start wins, and tomorrow's all-day starts at midnight.
+        #expect(next(at: local(21, 20), from: Array(events.dropFirst(2))) == "offsite")
+        // Documents without a readable start are ignored.
+        let unreadable = ConnectorDocument(
+            connectorID: record.id, externalID: "x", title: "x", text: "", sourceLabel: "Calendar", metadata: ["start": "soon"]
+        )
+        #expect(CalendarNextEvent.select(from: [unreadable], now: local(21, 2), timeZone: zone) == nil)
+
+        // The database is asked for everything since the day before local midnight.
+        #expect(CalendarNextEvent.candidateLowerBound(now: local(21, 20), timeZone: zone) == local(21, 0).addingTimeInterval(-26 * 3_600))
     }
 
     @Test("Recurrence rules are summarised in a short phrase")

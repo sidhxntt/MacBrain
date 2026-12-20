@@ -1,12 +1,107 @@
 import Foundation
+import SQLite3
+
+/// Reads a browser's SQLite libraries. Results use the `LocalSQLiteReading`
+/// text encoding.
+protocol BrowserDatabaseReading: LocalSQLiteReading {
+    /// Runs every query against one open of the database, so a locked
+    /// database is copied once. An `optional` query reads a table that
+    /// Chromium and Firefox forks drop or reshape (downloads): when the
+    /// database lacks that table or its columns the result is "" instead of a
+    /// failed read. Every other failure is thrown as `ConnectorError`.
+    func read(
+        databaseURL: URL,
+        required: [String],
+        optional: [String],
+        sourceName: String
+    ) async throws -> (required: [String], optional: [String])
+}
+
+extension BrowserDatabaseReading {
+    /// Treats every query as required. A reader that cannot tell an absent
+    /// table from an unreadable database fails rather than guess.
+    func read(
+        databaseURL: URL,
+        required: [String],
+        optional: [String],
+        sourceName: String
+    ) async throws -> (required: [String], optional: [String]) {
+        let outputs = try await read(databaseURL: databaseURL, queries: required + optional, sourceName: sourceName)
+        return (Array(outputs.prefix(required.count)), Array(outputs.dropFirst(required.count)))
+    }
+}
+
+/// The production `BrowserDatabaseReading`.
+actor BrowserDatabaseReader: BrowserDatabaseReading {
+    /// Browsers keep their history database locked while they run, so reads
+    /// opt in to the private copy of a locked database.
+    static let defaultOptions = LocalSQLiteAccess.Options(copyFallback: true)
+
+    private let options: LocalSQLiteAccess.Options
+
+    init(options: LocalSQLiteAccess.Options = BrowserDatabaseReader.defaultOptions) {
+        self.options = options
+    }
+
+    func read(databaseURL: URL, query: String) throws -> String {
+        try outputs(
+            databaseURL: databaseURL, required: [query], optional: [],
+            sourceName: LocalSQLiteReader.defaultSourceName
+        ).required[0]
+    }
+
+    // `async` so these are chosen over the protocols' default implementations.
+    func read(databaseURL: URL, queries: [String], sourceName: String) async throws -> [String] {
+        try outputs(databaseURL: databaseURL, required: queries, optional: [], sourceName: sourceName).required
+    }
+
+    func read(
+        databaseURL: URL,
+        required: [String],
+        optional: [String],
+        sourceName: String
+    ) async throws -> (required: [String], optional: [String]) {
+        try outputs(databaseURL: databaseURL, required: required, optional: optional, sourceName: sourceName)
+    }
+
+    private func outputs(
+        databaseURL: URL,
+        required: [String],
+        optional: [String],
+        sourceName: String
+    ) throws -> (required: [String], optional: [String]) {
+        do {
+            return try LocalSQLiteAccess.withDatabase(at: databaseURL, options: options) { connection in
+                let requiredOutputs = try required.map { try Self.output(of: $0, in: connection) }
+                let optionalOutputs = try optional.map { query in
+                    do {
+                        return try Self.output(of: query, in: connection)
+                    } catch let status as LocalSQLiteStatus where status.primaryCode == SQLITE_ERROR {
+                        // SQLite's generic error for a statement that names a
+                        // table or column this database does not have.
+                        return ""
+                    }
+                }
+                return (requiredOutputs, optionalOutputs)
+            }
+        } catch let failure as LocalLibraryReadFailure {
+            throw failure.connectorError(source: sourceName)
+        }
+    }
+
+    private static func output(of query: String, in connection: LocalSQLiteConnection) throws -> String {
+        let lines = try connection.rows(query).map { $0.joined(separator: "\u{1F}") }
+        return lines.joined(separator: "\n") + (lines.isEmpty ? "" : "\n")
+    }
+}
 
 struct BrowserProfileConnector: SourceConnector {
     let kind: SourceConnectorKind = .browserProfile
-    let reader: any LocalSQLiteReading
+    let reader: any BrowserDatabaseReading
     let tabProvider: any BrowserTabSnapshotProviding
 
     init(
-        reader: any LocalSQLiteReading = LocalSQLiteReader(),
+        reader: any BrowserDatabaseReading = BrowserDatabaseReader(),
         tabProvider: any BrowserTabSnapshotProviding = BrowserTabSnapshotProvider()
     ) {
         self.reader = reader
@@ -69,6 +164,25 @@ struct BrowserProfileConnector: SourceConnector {
             entryNames.contains(name) ? url.appendingPathComponent(name) : nil
         }
 
+        /// URL of the database `name`, or nil when the profile has no such
+        /// file or the file holds no data yet. A browser creates its database
+        /// files before it writes to them, so a zero-byte one is an empty
+        /// library rather than an unreadable one.
+        func database(_ name: String) -> URL? {
+            guard let fileURL = file(name) else { return nil }
+            let hasNoData = Self.byteCount(of: fileURL) == 0
+                && (Self.byteCount(of: URL(fileURLWithPath: fileURL.path + "-wal")) ?? 0) == 0
+            return hasNoData ? nil : fileURL
+        }
+
+        /// Size of a regular file, or nil when it cannot be examined; the read
+        /// that follows then reports why.
+        private static func byteCount(of url: URL) -> Int64? {
+            var info = stat()
+            guard stat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+            return Int64(info.st_size)
+        }
+
         /// Contents of `name`, or nil when the profile has no such file.
         func data(_ name: String, sourceName: String) throws -> Data? {
             guard let fileURL = file(name) else { return nil }
@@ -86,15 +200,16 @@ struct BrowserProfileConnector: SourceConnector {
         record: ConnectorRecord
     ) async throws -> [ConnectorDocument] {
         var documents = try bookmarkDocuments(browser: browser, profile: profile, record: record)
-        guard let historyURL = profile.file("History") else { return documents }
+        guard let historyURL = profile.database("History") else { return documents }
 
         let outputs = try await reader.read(
             databaseURL: historyURL,
-            queries: [chromiumHistoryQuery, chromiumDownloadsQuery],
+            required: [chromiumHistoryQuery],
+            optional: [chromiumDownloadsQuery],
             sourceName: "\(profile.browserName) history"
         )
-        documents += historyDocuments(outputs[0], browser: browser, record: record)
-        documents += downloadDocuments(outputs[1], browser: browser, record: record)
+        documents += historyDocuments(outputs.required[0], browser: browser, record: record)
+        documents += downloadDocuments(outputs.optional[0], browser: browser, record: record)
         return documents
     }
 
@@ -103,16 +218,17 @@ struct BrowserProfileConnector: SourceConnector {
         profile: ProfileFolder,
         record: ConnectorRecord
     ) async throws -> [ConnectorDocument] {
-        guard let databaseURL = profile.file("places.sqlite") else { return [] }
+        guard let databaseURL = profile.database("places.sqlite") else { return [] }
 
         let outputs = try await reader.read(
             databaseURL: databaseURL,
-            queries: [firefoxBookmarksQuery, firefoxHistoryQuery, firefoxDownloadsQuery],
+            required: [firefoxBookmarksQuery, firefoxHistoryQuery],
+            optional: [firefoxDownloadsQuery],
             sourceName: "\(profile.browserName) history and bookmarks"
         )
-        return firefoxBookmarkDocuments(outputs[0], browser: browser, record: record)
-            + historyDocuments(outputs[1], browser: browser, record: record)
-            + downloadDocuments(outputs[2], browser: browser, record: record)
+        return firefoxBookmarkDocuments(outputs.required[0], browser: browser, record: record)
+            + historyDocuments(outputs.required[1], browser: browser, record: record)
+            + downloadDocuments(outputs.optional[0], browser: browser, record: record)
     }
 
     private func bookmarkDocuments(
@@ -216,7 +332,7 @@ struct BrowserProfileConnector: SourceConnector {
             walkSafariBookmarkNode(root, browser: browser, record: record, path: [], readingList: false, documents: &documents)
         }
 
-        if let historyURL = profile.file("History.db") {
+        if let historyURL = profile.database("History.db") {
             let outputs = try await reader.read(
                 databaseURL: historyURL,
                 queries: [safariHistoryQuery],

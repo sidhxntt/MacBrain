@@ -14,7 +14,7 @@ final class BrowserProfileConnectorTests: XCTestCase {
         }
         """
         try Data(bookmarks.utf8).write(to: profile.appendingPathComponent("Bookmarks"))
-        try Data().write(to: profile.appendingPathComponent("History"))
+        try Self.placeholderDatabase.write(to: profile.appendingPathComponent("History"))
         let record = ConnectorRecord(
             kind: .browserProfile,
             displayName: "Chrome · Default",
@@ -38,7 +38,7 @@ final class BrowserProfileConnectorTests: XCTestCase {
 
     func testFirefoxProfileIndexesPlacesBookmarksHistoryDownloadsAndReadingList() async throws {
         let profile = try makeTemporaryDirectory()
-        try Data().write(to: profile.appendingPathComponent("places.sqlite"))
+        try Self.placeholderDatabase.write(to: profile.appendingPathComponent("places.sqlite"))
         let record = ConnectorRecord(
             kind: .browserProfile,
             displayName: "Firefox · Work",
@@ -180,7 +180,9 @@ final class BrowserProfileConnectorTests: XCTestCase {
         try runningBrowser.holdExclusiveLock()
         defer { runningBrowser.close() }
         let snapshots = profile.appendingPathComponent("snapshots", isDirectory: true)
-        let reader = LocalSQLiteReader(options: .init(busyTimeoutMilliseconds: 50, snapshotParentDirectory: snapshots))
+        let reader = BrowserDatabaseReader(
+            options: .init(busyTimeoutMilliseconds: 50, snapshotParentDirectory: snapshots, copyFallback: true)
+        )
 
         let documents = try await BrowserProfileConnector(reader: reader, tabProvider: EmptyBrowserTabProvider())
             .sync(record: chromeRecord(profile))
@@ -195,7 +197,7 @@ final class BrowserProfileConnectorTests: XCTestCase {
         let profile = try makeTemporaryDirectory()
         try Data(#"{"roots":{"bookmark_bar":{"children":[{"type":"url","id":"1","name":"Kept","url":"https://kept.example"}]}}}"#.utf8)
             .write(to: profile.appendingPathComponent("Bookmarks"))
-        try Data().write(to: profile.appendingPathComponent("History"))
+        try Self.placeholderDatabase.write(to: profile.appendingPathComponent("History"))
         let failure = ConnectorError.sourceUnavailable("Chrome history is locked by another app and could not be read. Quit that app, then sync again.")
 
         await assertSyncThrows(
@@ -238,7 +240,7 @@ final class BrowserProfileConnectorTests: XCTestCase {
 
     func testFirefoxPlacesFailureFailsTheSync() async throws {
         let profile = try makeTemporaryDirectory()
-        try Data().write(to: profile.appendingPathComponent("places.sqlite"))
+        try Self.placeholderDatabase.write(to: profile.appendingPathComponent("places.sqlite"))
         let failure = ConnectorError.permissionDenied("NotchBrain needs Full Disk Access to read Firefox history and bookmarks.")
         let record = ConnectorRecord(
             kind: .browserProfile,
@@ -274,6 +276,132 @@ final class BrowserProfileConnectorTests: XCTestCase {
             XCTAssertTrue(documents.isEmpty, record.displayName)
         }
     }
+
+    func testChromiumForkWithoutUsableDownloadsTableStillIndexesHistory() async throws {
+        // Chromium forks drop or reshape `downloads`; that must not cost the profile its history.
+        let schemas = [
+            "",
+            "CREATE TABLE downloads (id INTEGER PRIMARY KEY, guid TEXT, current_path TEXT);",
+        ]
+        for downloadsSchema in schemas {
+            let profile = try makeTemporaryDirectory()
+            try FixtureSQLiteDatabase(url: profile.appendingPathComponent("History")).execute("""
+                CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_time INTEGER);
+                INSERT INTO urls VALUES (1, 'https://fixture.example/fork', 'Fork page', 2, 13400000000000000);
+                \(downloadsSchema)
+                """)
+
+            let documents = try await BrowserProfileConnector(tabProvider: EmptyBrowserTabProvider())
+                .sync(record: chromeRecord(profile))
+
+            XCTAssertEqual(documents.map { $0.metadata["dataType"] }, ["history"], downloadsSchema)
+            XCTAssertEqual(documents.first?.metadata["url"], "https://fixture.example/fork")
+        }
+    }
+
+    func testLockedChromiumForkWithoutDownloadsIsReadFromOneCopy() async throws {
+        let profile = try makeTemporaryDirectory()
+        let runningBrowser = try FixtureSQLiteDatabase(url: profile.appendingPathComponent("History"))
+        try runningBrowser.execute("""
+            CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_time INTEGER);
+            INSERT INTO urls VALUES (1, 'https://fixture.example/fork', 'Fork page', 2, 13400000000000000);
+            """)
+        try runningBrowser.holdExclusiveLock()
+        defer { runningBrowser.close() }
+        let snapshots = profile.appendingPathComponent("snapshots", isDirectory: true)
+        let reader = BrowserDatabaseReader(
+            options: .init(busyTimeoutMilliseconds: 50, snapshotParentDirectory: snapshots, copyFallback: true)
+        )
+
+        let documents = try await BrowserProfileConnector(reader: reader, tabProvider: EmptyBrowserTabProvider())
+            .sync(record: chromeRecord(profile))
+
+        XCTAssertEqual(documents.map { $0.metadata["url"] }, ["https://fixture.example/fork"])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: snapshots.path), [])
+    }
+
+    func testFirefoxForkWithoutDownloadAnnotationsStillIndexesBookmarksAndHistory() async throws {
+        let profile = try makeTemporaryDirectory()
+        try FixtureSQLiteDatabase(url: profile.appendingPathComponent("places.sqlite")).execute("""
+            CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_date INTEGER);
+            CREATE TABLE moz_bookmarks (id INTEGER PRIMARY KEY, type INTEGER, fk INTEGER, parent INTEGER, title TEXT, dateAdded INTEGER);
+            INSERT INTO moz_places VALUES (1, 'https://fixture.example/firefox', 'Firefox page', 4, 1780000000000000);
+            INSERT INTO moz_bookmarks VALUES (1, 2, NULL, 0, 'Bookmarks Menu', 1780000000000000);
+            INSERT INTO moz_bookmarks VALUES (2, 1, 1, 1, 'Saved page', 1780000000000000);
+            """)
+        let record = ConnectorRecord(
+            kind: .browserProfile,
+            displayName: "Firefox · Work",
+            configuration: SourceConnectorConfiguration(localPath: profile.path, browserKind: .firefox, browserProfileName: "Work")
+        )
+
+        let documents = try await BrowserProfileConnector(tabProvider: EmptyBrowserTabProvider()).sync(record: record)
+
+        XCTAssertEqual(documents.map { $0.metadata["dataType"] }, ["bookmark", "history"])
+        XCTAssertEqual(documents.first?.metadata["folder"], "Bookmarks Menu")
+    }
+
+    func testAnOptionalTableDoesNotExcuseAnUnreadableRequiredTable() async throws {
+        // `downloads` is fine but `urls` is not what Chromium writes: still an error, not an empty profile.
+        let profile = try makeTemporaryDirectory()
+        try FixtureSQLiteDatabase(url: profile.appendingPathComponent("History")).execute("""
+            CREATE TABLE urls (id INTEGER PRIMARY KEY, address TEXT);
+            CREATE TABLE downloads (id INTEGER PRIMARY KEY, tab_url TEXT, target_path TEXT, start_time INTEGER, total_bytes INTEGER);
+            """)
+
+        await assertSyncThrows(
+            BrowserProfileConnector(tabProvider: EmptyBrowserTabProvider()),
+            record: chromeRecord(profile),
+            .sourceUnavailable("Chrome history could not be read.")
+        )
+    }
+
+    func testZeroByteDatabasesSyncAsEmptyInsteadOfFailing() async throws {
+        // A browser creates its database files before it writes to them.
+        let chromium = try makeTemporaryDirectory()
+        try Data(#"{"roots":{"bookmark_bar":{"children":[{"type":"url","id":"1","name":"Kept","url":"https://kept.example"}]}}}"#.utf8)
+            .write(to: chromium.appendingPathComponent("Bookmarks"))
+        try Data().write(to: chromium.appendingPathComponent("History"))
+        let safari = try makeTemporaryDirectory()
+        try Data().write(to: safari.appendingPathComponent("History.db"))
+        let firefox = try makeTemporaryDirectory()
+        try Data().write(to: firefox.appendingPathComponent("places.sqlite"))
+        let firefoxRecord = ConnectorRecord(
+            kind: .browserProfile,
+            displayName: "Firefox · Work",
+            configuration: SourceConnectorConfiguration(localPath: firefox.path, browserKind: .firefox, browserProfileName: "Work")
+        )
+        let connector = BrowserProfileConnector(tabProvider: EmptyBrowserTabProvider())
+
+        let chromiumDocuments = try await connector.sync(record: chromeRecord(chromium))
+        XCTAssertEqual(chromiumDocuments.map { $0.metadata["url"] }, ["https://kept.example"], "Bookmarks are still indexed")
+        let safariDocuments = try await connector.sync(record: safariRecord(safari))
+        XCTAssertTrue(safariDocuments.isEmpty)
+        let firefoxDocuments = try await connector.sync(record: firefoxRecord)
+        XCTAssertTrue(firefoxDocuments.isEmpty)
+    }
+
+    func testZeroByteDatabaseWithAWriteAheadLogIsStillRead() async throws {
+        // The data of a database that has not been checkpointed yet lives in its `-wal`.
+        let profile = try makeTemporaryDirectory()
+        try Data().write(to: profile.appendingPathComponent("History"))
+        try Data("pending pages".utf8).write(to: profile.appendingPathComponent("History-wal"))
+
+        let documents = try await BrowserProfileConnector(
+            reader: ChromiumFixtureReader(),
+            tabProvider: EmptyBrowserTabProvider()
+        ).sync(record: chromeRecord(profile))
+
+        XCTAssertEqual(Set(documents.map { $0.metadata["dataType"] }), ["history", "download"])
+    }
+
+    func testOnlyBrowserDatabasesAreCopiedWhenLockedByDefault() {
+        XCTAssertTrue(BrowserDatabaseReader.defaultOptions.copyFallback)
+        XCTAssertFalse(LocalSQLiteAccess.Options().copyFallback, "Mail, Messages and Books do not copy unless they opt in")
+    }
+
+    /// Stands in for a database that a fake reader answers for.
+    private static let placeholderDatabase = Data("placeholder".utf8)
 
     private func chromeRecord(_ profile: URL) -> ConnectorRecord {
         ConnectorRecord(
@@ -322,7 +450,7 @@ final class BrowserProfileConnectorTests: XCTestCase {
     }
 }
 
-private struct ChromiumFixtureReader: LocalSQLiteReading {
+private struct ChromiumFixtureReader: BrowserDatabaseReading {
     func read(databaseURL: URL, query: String) async throws -> String {
         if query.contains("downloads") {
             return "download-1\u{1F}https://example.com/download.zip\u{1F}download.zip\u{1F}2026-08-25 00:00:00\u{1F}42\n"
@@ -331,7 +459,7 @@ private struct ChromiumFixtureReader: LocalSQLiteReading {
     }
 }
 
-private struct FirefoxFixtureReader: LocalSQLiteReading {
+private struct FirefoxFixtureReader: BrowserDatabaseReading {
     func read(databaseURL: URL, query: String) async throws -> String {
         if query.contains("moz_bookmarks") {
             return "bookmark-1\u{1F}https://mozilla.org\u{1F}Mozilla\u{1F}Bookmarks Menu\u{1F}2026-08-25 00:00:00\nreading-1\u{1F}https://example.com/read\u{1F}Read later\u{1F}Reading List\u{1F}2026-08-25 00:00:00\n"
@@ -343,12 +471,12 @@ private struct FirefoxFixtureReader: LocalSQLiteReading {
     }
 }
 
-private struct FailingBrowserReader: LocalSQLiteReading {
+private struct FailingBrowserReader: BrowserDatabaseReading {
     let error: ConnectorError
     func read(databaseURL: URL, query: String) async throws -> String { throw error }
 }
 
-private struct EmptyBrowserReader: LocalSQLiteReading {
+private struct EmptyBrowserReader: BrowserDatabaseReading {
     func read(databaseURL: URL, query: String) async throws -> String { "" }
 }
 

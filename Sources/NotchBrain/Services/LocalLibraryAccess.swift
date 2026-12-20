@@ -1,4 +1,5 @@
 import Foundation
+import os
 import SQLite3
 
 /// Why a local library owned by another app (a SQLite store, plist or JSON
@@ -9,19 +10,23 @@ enum LocalLibraryReadFailure: Error, Equatable, Sendable {
     case missing
     /// macOS refused the read (Full Disk Access or folder permission).
     case permissionDenied
-    /// Another app holds the database locked and a private copy could not be read either.
+    /// Another app holds the database locked, and it was not read from a
+    /// private copy: the caller did not ask for one, or the copy failed.
     case locked
     /// The file exists and is readable but is not a usable library (corrupt, unexpected schema, I/O error).
     case unreadable
 
-    /// Classifies a Foundation file error (`Data(contentsOf:)`, `FileManager` calls).
+    /// Classifies a Foundation file error from a read (`Data(contentsOf:)`,
+    /// listing a directory, the source side of a copy).
     init(fileError error: any Error) {
         let nsError = error as NSError
         let posixCode = Self.posixCode(of: nsError)
         let cocoaCode = nsError.domain == NSCocoaErrorDomain ? nsError.code : nil
-        if cocoaCode == NSFileReadNoPermissionError || cocoaCode == NSFileWriteNoPermissionError
-            || posixCode == EPERM || posixCode == EACCES
-        {
+        if Self.isWriteFailure(error) {
+            // A refused or failed write says nothing about read access to the
+            // library, so it must never ask the user for Full Disk Access.
+            self = .unreadable
+        } else if cocoaCode == NSFileReadNoPermissionError || posixCode == EPERM || posixCode == EACCES {
             self = .permissionDenied
         } else if cocoaCode == NSFileReadNoSuchFileError || cocoaCode == NSFileNoSuchFileError
             || posixCode == ENOENT
@@ -52,7 +57,17 @@ enum LocalLibraryReadFailure: Error, Equatable, Sendable {
         }
     }
 
-    private static func posixCode(of error: NSError) -> Int32? {
+    /// True for Foundation's write-side file errors (`NSFileWrite…`), which
+    /// `FileManager.copyItem` reports when the destination is the problem.
+    static func isWriteFailure(_ error: any Error) -> Bool {
+        let nsError = error as NSError
+        guard nsError.domain == NSCocoaErrorDomain else { return false }
+        return (NSFileWriteUnknownError...NSFileWriteUnsupportedSchemeError).contains(nsError.code)
+            || nsError.code == NSFileWriteOutOfSpaceError
+            || nsError.code == NSFileWriteVolumeReadOnlyError
+    }
+
+    static func posixCode(of error: NSError) -> Int32? {
         if error.domain == NSPOSIXErrorDomain { return Int32(error.code) }
         guard let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError else { return nil }
         return posixCode(of: underlying)
@@ -156,16 +171,24 @@ struct LocalSQLiteStatus: Error, Equatable, Sendable {
 
     /// True when the live database cannot be read in place but a private copy
     /// might be: it is locked by its owner, needs journal recovery that a
-    /// read-only connection cannot perform, or its WAL index cannot be mapped.
+    /// read-only connection cannot perform, or its WAL index cannot be mapped
+    /// or created. The last case is CANTOPEN with ENOENT even though the
+    /// database file itself exists, which `withDatabase` has already checked.
     var warrantsSnapshot: Bool {
         switch primaryCode {
         case SQLITE_BUSY, SQLITE_LOCKED, SQLITE_READONLY, SQLITE_PROTOCOL:
             return true
         case SQLITE_CANTOPEN, SQLITE_IOERR:
-            return failure == .unreadable
+            return failure != .permissionDenied
         default:
             return false
         }
+    }
+
+    /// The codes of this failure for the log: no message text, which can
+    /// quote schema names, and no path beyond the caller's file name.
+    func diagnostic(file: String, stage: String) -> String {
+        "file=\(file) stage=\(stage) sqlite=\(primaryCode) extended=\(resultCode) errno=\(systemErrno)"
     }
 
     /// Text-only classification, used when no result code is available.
@@ -258,28 +281,42 @@ enum LocalSQLiteAccess {
         var busyTimeoutMilliseconds: Int32 = 1_000
         /// Where private copies of locked databases are created and deleted.
         var snapshotParentDirectory: URL = FileManager.default.temporaryDirectory
+        /// Whether a database that cannot be read in place may be copied to
+        /// `snapshotParentDirectory` and read there.
+        ///
+        /// Off by default. The copy puts the library's contents outside the
+        /// folder macOS protects for as long as the read takes, so only a
+        /// connector whose library is locked in normal use (browser history
+        /// while the browser runs) opts in. Without it a locked database is
+        /// reported as `locked` after the busy timeout.
+        var copyFallback = false
 
         init(
             busyTimeoutMilliseconds: Int32 = 1_000,
-            snapshotParentDirectory: URL = FileManager.default.temporaryDirectory
+            snapshotParentDirectory: URL = FileManager.default.temporaryDirectory,
+            copyFallback: Bool = false
         ) {
             self.busyTimeoutMilliseconds = busyTimeoutMilliseconds
             self.snapshotParentDirectory = snapshotParentDirectory
+            self.copyFallback = copyFallback
         }
     }
 
     static let snapshotDirectoryPrefix = "NotchBrain-sqlite-snapshot-"
+    /// A copy whose owning process still appears to be running is only removed
+    /// once it is older than this, which covers a process ID that was reused.
     private static let staleSnapshotAge: TimeInterval = 3_600
+    private static let logger = Logger(subsystem: "com.macbrain.app", category: "local-library")
+    private static let sweptSnapshotParents = OSAllocatedUnfairLock(initialState: Set<String>())
 
     /// Opens `databaseURL` read-only with a busy timeout and runs `body`.
     ///
-    /// When the live database cannot be read in place (Chromium and Firefox
-    /// keep theirs locked while running), the database and its `-wal`, `-shm`
-    /// and `-journal` companions are copied to a private temporary directory,
-    /// `body` runs against the copy, and the copy is deleted.
-    ///
-    /// `body` may therefore run twice and must only read: collect results in
-    /// its return value rather than in captured state.
+    /// With `options.copyFallback`, a live database that cannot be read in
+    /// place (Chromium and Firefox keep theirs locked while running) is copied
+    /// with its `-wal`, `-shm` and `-journal` companions to a private
+    /// temporary directory, `body` runs against the copy, and the copy is
+    /// deleted. `body` may therefore run twice and must only read: collect
+    /// results in its return value rather than in captured state.
     ///
     /// Throws `LocalLibraryReadFailure` for every SQLite or file failure;
     /// other errors thrown by `body` propagate unchanged.
@@ -288,24 +325,48 @@ enum LocalSQLiteAccess {
         options: Options = Options(),
         _ body: (LocalSQLiteConnection) throws -> T
     ) throws -> T {
+        removeAbandonedSnapshotsOnce(in: options.snapshotParentDirectory)
         try checkReadable(databaseURL)
         do {
             return try open(databaseURL, flags: SQLITE_OPEN_READONLY, options: options, body)
         } catch let status as LocalSQLiteStatus {
-            guard status.warrantsSnapshot else { throw status.failure }
-            return try withSnapshot(of: databaseURL, liveFailure: status.failure, options: options, body)
+            let fileName = databaseURL.lastPathComponent
+            logger.error("SQLite read failed: \(status.diagnostic(file: fileName, stage: "live"), privacy: .public)")
+            let liveFailure = liveFailure(
+                for: status,
+                databaseExists: FileManager.default.fileExists(atPath: databaseURL.path)
+            )
+            guard options.copyFallback, status.warrantsSnapshot else { throw liveFailure }
+            return try withSnapshot(of: databaseURL, liveFailure: liveFailure, options: options, body)
         }
+    }
+
+    /// What a failed read of the live database is reported as. SQLite's "no
+    /// such file" for a database that is there means a journal file it could
+    /// neither find nor create, so the library is unreadable rather than missing.
+    static func liveFailure(for status: LocalSQLiteStatus, databaseExists: Bool) -> LocalLibraryReadFailure {
+        let failure = status.failure
+        return failure == .missing && databaseExists ? .unreadable : failure
     }
 
     private static func checkReadable(_ databaseURL: URL) throws {
         var info = stat()
         guard stat(databaseURL.path, &info) == 0 else {
-            throw readFailure(forErrno: errno)
+            throw unavailableFile(databaseURL, errno: errno)
         }
         guard info.st_mode & S_IFMT == S_IFREG else { throw LocalLibraryReadFailure.unreadable }
         guard access(databaseURL.path, R_OK) == 0 else {
-            throw readFailure(forErrno: errno)
+            throw unavailableFile(databaseURL, errno: errno)
         }
+    }
+
+    private static func unavailableFile(_ databaseURL: URL, errno code: Int32) -> LocalLibraryReadFailure {
+        if code != ENOENT {
+            logger.error(
+                "SQLite file check failed: file=\(databaseURL.lastPathComponent, privacy: .public) errno=\(code, privacy: .public)"
+            )
+        }
+        return readFailure(forErrno: code)
     }
 
     private static func readFailure(forErrno code: Int32) -> LocalLibraryReadFailure {
@@ -339,9 +400,11 @@ enum LocalSQLiteAccess {
         _ body: (LocalSQLiteConnection) throws -> T
     ) throws -> T {
         let fileManager = FileManager.default
-        removeStaleSnapshots(in: options.snapshotParentDirectory)
+        let fileName = databaseURL.lastPathComponent
+        // The process ID in the name lets a later launch recognise a copy
+        // whose owner died before deleting it.
         let directory = options.snapshotParentDirectory.appendingPathComponent(
-            snapshotDirectoryPrefix + UUID().uuidString,
+            "\(snapshotDirectoryPrefix)\(getpid())-\(UUID().uuidString)",
             isDirectory: true
         )
         do {
@@ -351,6 +414,7 @@ enum LocalSQLiteAccess {
                 attributes: [.posixPermissions: 0o700]
             )
         } catch {
+            logCopyFailure(error, file: fileName)
             throw liveFailure
         }
         defer { try? fileManager.removeItem(at: directory) }
@@ -363,15 +427,18 @@ enum LocalSQLiteAccess {
                 try fileManager.copyItem(at: source, to: destination)
                 try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
             } catch {
-                switch LocalLibraryReadFailure(fileError: error) {
-                case .permissionDenied:
-                    throw LocalLibraryReadFailure.permissionDenied
-                case .missing where !suffix.isEmpty:
+                let failure = LocalLibraryReadFailure(fileError: error)
+                if failure == .missing, !suffix.isEmpty {
                     // Companion files only exist while a journal is active.
                     continue
-                default:
-                    throw liveFailure
                 }
+                logCopyFailure(error, file: fileName + suffix)
+                // `checkReadable` passed for the database, so only a refused
+                // read of the database file itself can mean macOS withholds
+                // access. A companion file or the destination failing is not a
+                // Full Disk Access problem, and reporting it as one would park
+                // the source in "Permission needed", which is never retried.
+                throw suffix.isEmpty && failure == .permissionDenied ? failure : liveFailure
             }
         }
 
@@ -381,23 +448,60 @@ enum LocalSQLiteAccess {
             // `-shm` instead. Only the private copy is ever written.
             return try open(snapshotURL, flags: SQLITE_OPEN_READWRITE, options: options, body)
         } catch let status as LocalSQLiteStatus {
+            logger.error("SQLite read failed: \(status.diagnostic(file: fileName, stage: "copy"), privacy: .public)")
             throw status.failure
         }
     }
 
-    /// Removes copies left behind by a run that was killed before its cleanup.
-    private static func removeStaleSnapshots(in parent: URL) {
+    private static func logCopyFailure(_ error: any Error, file: String) {
+        let nsError = error as NSError
+        let posixCode = LocalLibraryReadFailure.posixCode(of: nsError) ?? 0
+        logger.error(
+            "SQLite copy failed: file=\(file, privacy: .public) domain=\(nsError.domain, privacy: .public) code=\(nsError.code, privacy: .public) errno=\(posixCode, privacy: .public)"
+        )
+    }
+
+    /// Runs `removeAbandonedSnapshots` the first time this process reads with
+    /// `parent`, whether or not that read ends up needing a copy.
+    private static func removeAbandonedSnapshotsOnce(in parent: URL) {
+        let isFirstUse = sweptSnapshotParents.withLock { $0.insert(parent.standardizedFileURL.path).inserted }
+        if isFirstUse { removeAbandonedSnapshots(in: parent) }
+    }
+
+    /// Removes private copies whose owner did not delete them: a crash or a
+    /// force quit in the middle of a read leaves a full copy of the library
+    /// behind, outside the folder macOS protects.
+    ///
+    /// A copy belongs to the process named in its directory. Copies of this
+    /// process are in use and kept. Any other copy is removed at once unless
+    /// its process is still running (a second instance mid-read), in which
+    /// case it is removed once it is older than `staleSnapshotAge`.
+    static func removeAbandonedSnapshots(in parent: URL, now: Date = .now) {
         let fileManager = FileManager.default
         guard let entries = try? fileManager.contentsOfDirectory(
             at: parent,
             includingPropertiesForKeys: [.creationDateKey]
         ) else { return }
-        let cutoff = Date.now.addingTimeInterval(-staleSnapshotAge)
+        let cutoff = now.addingTimeInterval(-staleSnapshotAge)
         for entry in entries where entry.lastPathComponent.hasPrefix(snapshotDirectoryPrefix) {
-            guard let created = try? entry.resourceValues(forKeys: [.creationDateKey]).creationDate,
-                  created < cutoff
-            else { continue }
-            try? fileManager.removeItem(at: entry)
+            let owner = entry.lastPathComponent
+                .dropFirst(snapshotDirectoryPrefix.count)
+                .split(separator: "-", maxSplits: 1)
+                .first
+                .flatMap { pid_t($0) }
+            if let owner, owner > 0 {
+                if owner == getpid() { continue }
+                let ownerIsRunning = kill(owner, 0) == 0 || errno == EPERM
+                if ownerIsRunning {
+                    let created = try? entry.resourceValues(forKeys: [.creationDateKey]).creationDate
+                    if let created, created >= cutoff { continue }
+                }
+            }
+            do {
+                try fileManager.removeItem(at: entry)
+            } catch {
+                logCopyFailure(error, file: "abandoned-copy")
+            }
         }
     }
 }

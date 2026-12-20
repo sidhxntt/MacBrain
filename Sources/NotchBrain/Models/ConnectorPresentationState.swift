@@ -5,7 +5,14 @@ enum ConnectorPresentationState: Equatable, Sendable {
     case syncing(progress: String?)
     case refreshing(documentCount: Int, lastSuccessfulSync: Date?)
     case ready(documentCount: Int, lastSuccessfulSync: Date?)
+    /// The last scan succeeded and found no items. Never used for a source
+    /// whose latest sync was refused or failed: those are `needsAuthorization`
+    /// and `failed`, whatever an earlier scan found.
     case empty(lastSuccessfulSync: Date?)
+    /// For the three states below, `hasSearchableIndex` is true only when a
+    /// verified generation holding at least one item is retained. A verified
+    /// generation with zero items leaves nothing to search, so it is reported
+    /// the same as no index rather than as "0 items remain searchable".
     case paused(documentCount: Int, hasSearchableIndex: Bool)
     case needsAuthorization(documentCount: Int, hasSearchableIndex: Bool)
     case failed(documentCount: Int, hasSearchableIndex: Bool)
@@ -15,6 +22,7 @@ enum ConnectorPresentationState: Equatable, Sendable {
             candidate.sourceID == record.id && candidate.isSearchable ? candidate : nil
         }
         let verifiedDocumentCount = verifiedHealth?.documentCount ?? 0
+        let retainsSearchableItems = verifiedDocumentCount > 0
 
         switch record.status {
         case .ready:
@@ -44,17 +52,17 @@ enum ConnectorPresentationState: Equatable, Sendable {
         case .paused:
             self = .paused(
                 documentCount: verifiedDocumentCount,
-                hasSearchableIndex: verifiedHealth != nil
+                hasSearchableIndex: retainsSearchableItems
             )
         case .needsAuthorization:
             self = .needsAuthorization(
                 documentCount: verifiedDocumentCount,
-                hasSearchableIndex: verifiedHealth != nil
+                hasSearchableIndex: retainsSearchableItems
             )
         case .failed:
             self = .failed(
                 documentCount: verifiedDocumentCount,
-                hasSearchableIndex: verifiedHealth != nil
+                hasSearchableIndex: retainsSearchableItems
             )
         }
     }

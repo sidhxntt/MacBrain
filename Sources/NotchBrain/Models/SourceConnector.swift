@@ -331,6 +331,11 @@ struct ConnectorRecord: Codable, Identifiable, Equatable, Sendable {
     var lastError: String?
     var documentCount: Int
     var syncProgress: String?
+    /// Failed syncs since the last success, and when the latest one failed.
+    /// Both are optional so records written by earlier builds still decode;
+    /// `SyncRetryBackoff` spaces automatic retries from them.
+    var consecutiveSyncFailures: Int?
+    var lastSyncFailure: Date?
 
     init(
         id: UUID = UUID(),
@@ -341,7 +346,9 @@ struct ConnectorRecord: Codable, Identifiable, Equatable, Sendable {
         lastSuccessfulSync: Date? = nil,
         lastError: String? = nil,
         documentCount: Int = 0,
-        syncProgress: String? = nil
+        syncProgress: String? = nil,
+        consecutiveSyncFailures: Int? = nil,
+        lastSyncFailure: Date? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -352,6 +359,8 @@ struct ConnectorRecord: Codable, Identifiable, Equatable, Sendable {
         self.lastError = lastError
         self.documentCount = documentCount
         self.syncProgress = syncProgress
+        self.consecutiveSyncFailures = consecutiveSyncFailures
+        self.lastSyncFailure = lastSyncFailure
     }
 }
 

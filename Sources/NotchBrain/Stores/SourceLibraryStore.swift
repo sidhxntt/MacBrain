@@ -339,7 +339,17 @@ final class SourceLibraryStore: ObservableObject {
     }
 
     private func startAutomaticRefreshAfterRecovery() async {
+        // Recovery can run a long first index of a large folder. No view action
+        // started it, so nothing else would reload the list to show its progress.
+        let progressReload = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled else { return }
+                await self?.reload()
+            }
+        }
         await coordinator.recoverInterruptedSyncs()
+        progressReload.cancel()
         guard !Task.isCancelled else { return }
         await reload()
         await retryAuthorizationNeededSources()
@@ -370,6 +380,11 @@ final class SourceLibraryStore: ObservableObject {
         case .started(let sourceID):
             guard let record = await record(id: sourceID) else { return }
             syncingRecordIDs.insert(sourceID)
+            // Keeps the list's progress line current until this source's
+            // `.succeeded` or `.failed` event removes it from `syncingRecordIDs`.
+            Task { [weak self] in
+                await self?.refreshWhileSyncing(recordID: sourceID)
+            }
             appendActivity(for: record, state: .syncing, detail: "Background refresh started")
             if let index = records.firstIndex(where: { $0.id == sourceID }) {
                 records[index].status = .syncing

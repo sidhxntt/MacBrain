@@ -420,12 +420,15 @@ final class SourceConnectorTests: XCTestCase {
             _ = try await coordinator.sync(id: record.id)
             XCTFail("Expected the sync deadline to fail")
         } catch let error as ConnectorError {
-            XCTAssertEqual(error, .failed("The source sync timed out after 2 minutes."))
+            XCTAssertEqual(error, SyncWatchdog.stalledError(after: .milliseconds(20)))
         }
 
         let savedRecord = await repository.record(id: record.id)
         XCTAssertEqual(savedRecord?.status, .failed)
-        XCTAssertEqual(savedRecord?.lastError, "The source sync timed out after 2 minutes.")
+        XCTAssertEqual(
+            savedRecord?.lastError,
+            SyncWatchdog.stalledError(after: .milliseconds(20)).localizedDescription
+        )
         XCTAssertNil(savedRecord?.syncProgress)
     }
 
@@ -1154,7 +1157,7 @@ final class SourceConnectorTests: XCTestCase {
                 message: "Mail got an error: AppleEvent timed out.",
                 errorNumber: -1712
             ),
-            .failed("Mail got an error: AppleEvent timed out.")
+            .failed(AppleScriptExecutor.applicationTimedOutMessage)
         )
     }
 

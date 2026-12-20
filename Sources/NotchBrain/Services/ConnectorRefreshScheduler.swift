@@ -93,7 +93,9 @@ actor ConnectorRefreshScheduler {
                 return false
             }
             guard let lastSuccessfulSync = record.lastSuccessfulSync else {
-                return true
+                // Never synced: due at once, unless every attempt so far has
+                // failed and the source is still backing off.
+                return SyncRetryBackoff.allowsAutomaticRetry(of: record, at: now)
             }
             return now.timeIntervalSince(lastSuccessfulSync) >= interval.timeInterval
         }

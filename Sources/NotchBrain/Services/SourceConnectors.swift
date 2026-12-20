@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import os
 
 protocol SourceConnector: Sendable {
     var kind: SourceConnectorKind { get }
@@ -31,25 +32,66 @@ protocol AppleScriptExecuting: Sendable {
     func execute(_ source: String) async throws -> String
 }
 
-actor AppleScriptExecutor: AppleScriptExecuting {
+struct AppleScriptExecutor: AppleScriptExecuting {
+    /// A script blocks its thread until the target app answers, which can take
+    /// minutes for a large library. Running it on the main actor froze the UI,
+    /// so every script runs on this queue instead. The queue is serial because
+    /// NSAppleScript is not safe to run concurrently.
+    private static let queue = DispatchQueue(label: "com.macbrain.app.applescript", qos: .utility)
+
+    private let runScript: @Sendable (String) throws -> String
+
+    init(runScript: @escaping @Sendable (String) throws -> String = AppleScriptExecutor.runWithNSAppleScript) {
+        self.runScript = runScript
+    }
+
     func execute(_ source: String) async throws -> String {
-        try await MainActor.run {
-            var error: NSDictionary?
-            guard let script = NSAppleScript(source: source) else {
-                throw ConnectorError.failed("NotchBrain could not prepare the local Automation request.")
+        let runScript = self.runScript
+        let isCancelled = OSAllocatedUnfairLock(initialState: false)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                Self.queue.async {
+                    // A running script cannot be interrupted, but one still
+                    // waiting behind another need not start after its sync ended.
+                    if isCancelled.withLock({ $0 }) {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    continuation.resume(with: Result { try runScript(source) })
+                }
             }
-            let result = script.executeAndReturnError(&error)
-            if error != nil {
-                let details =
-                    error?[NSAppleScript.errorMessage] as? String ?? "macOS Automation request failed."
-                let errorNumber = error?[NSAppleScript.errorNumber] as? Int
-                throw Self.connectorError(message: details, errorNumber: errorNumber)
-            }
-            return result.stringValue ?? ""
+        } onCancel: {
+            isCancelled.withLock { $0 = true }
         }
     }
 
-    nonisolated static func connectorError(message: String, errorNumber: Int?) -> ConnectorError {
+    static func runWithNSAppleScript(_ source: String) throws -> String {
+        var error: NSDictionary?
+        guard let script = NSAppleScript(source: source) else {
+            throw ConnectorError.failed("NotchBrain could not prepare the local Automation request.")
+        }
+        let result = script.executeAndReturnError(&error)
+        if error != nil {
+            let details =
+                error?[NSAppleScript.errorMessage] as? String ?? "macOS Automation request failed."
+            let errorNumber = error?[NSAppleScript.errorNumber] as? Int
+            throw connectorError(message: details, errorNumber: errorNumber)
+        }
+        return result.stringValue ?? ""
+    }
+
+    static let applicationTimedOutMessage =
+        "The app did not respond to NotchBrain in time. Open it, dismiss any open dialogs, then sync again."
+    static let applicationUnavailableMessage =
+        "The app for this source is not available on this Mac. Make sure it is installed and can be opened, then sync again."
+
+    /// errAETimeout: the app accepted the request but did not answer in time.
+    private static let timeoutErrorNumber = -1712
+    /// procNotFound, connectionInvalid, and the Launch Services "application
+    /// not found" / "could not be launched" codes.
+    private static let applicationUnavailableErrorNumbers: Set<Int> = [-600, -609, -10810, -10814, -10827]
+
+    static func connectorError(message: String, errorNumber: Int?) -> ConnectorError {
         if errorNumber == -1743
             || message == "macOS Automation request failed."
             || message.localizedCaseInsensitiveContains("not authorized")
@@ -58,6 +100,12 @@ actor AppleScriptExecutor: AppleScriptExecuting {
             return .permissionDenied(
                 "NotchBrain needs Automation permission to read this source. Open System Settings and allow access, then reauthorize."
             )
+        }
+        if errorNumber == timeoutErrorNumber {
+            return .failed(applicationTimedOutMessage)
+        }
+        if let errorNumber, applicationUnavailableErrorNumbers.contains(errorNumber) {
+            return .sourceUnavailable(applicationUnavailableMessage)
         }
         return .failed(message)
     }
@@ -249,46 +297,126 @@ protocol GitRunning: Sendable {
     func run(arguments: [String], at repositoryURL: URL) async throws -> String
 }
 
-actor GitRunner: GitRunning {
+struct GitRunner: GitRunning {
     private let executableURL: URL
 
     init(executableURL: URL = URL(fileURLWithPath: "/usr/bin/git")) {
         self.executableURL = executableURL
     }
 
-    func run(arguments: [String], at repositoryURL: URL) throws -> String {
-        let process = Process()
+    func run(arguments: [String], at repositoryURL: URL) async throws -> String {
+        try Task.checkCancellation()
+        let execution = GitProcessExecution(
+            executableURL: executableURL,
+            arguments: arguments,
+            repositoryURL: repositoryURL,
+            heartbeat: SyncHeartbeat.current
+        )
+        // Reading a pipe blocks its thread, so the process runs on a GCD queue
+        // rather than a cooperative-pool thread. Cancelling the sync, which a
+        // watchdog timeout also does, terminates the process.
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    continuation.resume(with: Result { try execution.runToCompletion() })
+                }
+            }
+        } onCancel: {
+            execution.cancel()
+        }
+    }
+
+    static func launchError(_ error: Error) -> ConnectorError {
+        LocalFolderAccess.isPermissionDenied(error)
+            ? .permissionDenied(LocalFolderAccess.permissionMessage)
+            : .sourceUnavailable("Git is unavailable on this Mac.")
+    }
+
+    static func connectorError(forStandardError standardError: String) -> ConnectorError {
+        let message = standardError.trimmingCharacters(in: .whitespacesAndNewlines)
+        // macOS privacy protection (TCC) denies a protected folder with EPERM,
+        // which Git reports with this strerror text.
+        if message.localizedCaseInsensitiveContains("operation not permitted") {
+            return .permissionDenied(LocalFolderAccess.permissionMessage)
+        }
+        return .sourceUnavailable(
+            message.isEmpty
+                ? "This folder is not a readable Git repository."
+                : "This Git repository could not be read.")
+    }
+}
+
+private final class GitProcessExecution: @unchecked Sendable {
+    private let process = Process()
+    private let heartbeat: SyncHeartbeat?
+    /// Guards `isLaunched` and `isCancelled`. `Process.terminate()` raises if
+    /// the process has not launched, so launch and cancellation are ordered here.
+    private let lock = NSLock()
+    private var isLaunched = false
+    private var isCancelled = false
+
+    init(executableURL: URL, arguments: [String], repositoryURL: URL, heartbeat: SyncHeartbeat?) {
         process.executableURL = executableURL
         process.arguments = arguments
         process.currentDirectoryURL = repositoryURL
+        self.heartbeat = heartbeat
+    }
+
+    func cancel() {
+        lock.withLock {
+            isCancelled = true
+            if isLaunched, process.isRunning {
+                process.terminate()
+            }
+        }
+    }
+
+    func runToCompletion() throws -> String {
         let standardOutput = Pipe()
         let standardError = Pipe()
         process.standardOutput = standardOutput
         process.standardError = standardError
-        do {
-            try process.run()
-        } catch {
-            throw ConnectorError.sourceUnavailable("Git is unavailable on this Mac.")
+
+        try lock.withLock {
+            if isCancelled { throw CancellationError() }
+            do {
+                try process.run()
+            } catch {
+                throw GitRunner.launchError(error)
+            }
+            isLaunched = true
         }
 
-        // `git log` can exceed a pipe buffer in an active repository. Drain it
-        // before waiting, otherwise Git and the connector can wait on each other.
-        let output = String(
-            decoding: standardOutput.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            let error = String(
-                decoding: standardError.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            throw ConnectorError.sourceUnavailable(
-                error.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? "This folder is not a readable Git repository."
-                    : "This Git repository could not be read.")
+        // Drain both pipes while Git runs. `git log` exceeds a pipe buffer in
+        // an active repository, and Git blocks once either pipe is full.
+        let errorData = OSAllocatedUnfairLock(initialState: Data())
+        let errorDrained = DispatchGroup()
+        DispatchQueue.global(qos: .utility).async(group: errorDrained) {
+            let data = standardError.fileHandleForReading.readDataToEndOfFile()
+            errorData.withLock { $0 = data }
         }
-        return output
+        var output = Data()
+        while let chunk = try? standardOutput.fileHandleForReading.read(upToCount: 1 << 16), !chunk.isEmpty {
+            output.append(chunk)
+            heartbeat?.beat()
+        }
+        errorDrained.wait()
+        process.waitUntilExit()
+
+        if lock.withLock({ isCancelled }) { throw CancellationError() }
+        guard process.terminationStatus == 0 else {
+            throw GitRunner.connectorError(
+                forStandardError: String(decoding: errorData.withLock { $0 }, as: UTF8.self))
+        }
+        return String(decoding: output, as: UTF8.self)
     }
 }
 
 struct GitRepositoryConnector: FileBackedSourceConnector {
+    /// The newest commits indexed per repository. Full history of a long-lived
+    /// repository is unbounded in both runtime and memory.
+    static let maximumCommitCount = 5_000
+
     let kind: SourceConnectorKind = .gitRepository
     let runner: any GitRunning
 
@@ -309,8 +437,8 @@ struct GitRepositoryConnector: FileBackedSourceConnector {
         let range = record.configuration.commitRange?.trimmedNonEmpty ?? "HEAD"
         let logOutput = try await runner.run(
             arguments: [
-                "log", range, "--date=iso-strict", "--format=%x1e%H%x1f%an%x1f%ae%x1f%ad%x1f%s",
-                "--name-only",
+                "log", "--max-count=\(Self.maximumCommitCount)", range, "--date=iso-strict",
+                "--format=%x1e%H%x1f%an%x1f%ae%x1f%ad%x1f%s", "--name-only",
             ], at: repositoryURL)
         let trackedFilesOutput = try await runner.run(
             arguments: ["ls-files", "-z"], at: repositoryURL)

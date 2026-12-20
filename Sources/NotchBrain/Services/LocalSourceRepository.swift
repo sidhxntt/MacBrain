@@ -602,6 +602,37 @@ actor LocalSourceRepository {
         return health
     }
 
+    /// Records a completed sync that found the source identical to its
+    /// verified generation, without touching that generation's documents.
+    ///
+    /// Only the record and the health row's sync time are written.
+    /// `lastVerifiedAt` keeps the time of the commit that verified the index.
+    /// Returns nil when the source has no verified generation in the database;
+    /// the caller must then commit normally.
+    func confirmUnchangedSourceGeneration(record: ConnectorRecord) async throws -> ConnectorIndexHealth? {
+        try ensureSourceHasNotBeenRemoved(record.id)
+        guard let database,
+              var health = await verifiedIndexHealth(for: record.id) else {
+            return nil
+        }
+        health.lastSuccessfulSync = record.lastSuccessfulSync
+        health.lastError = record.lastError
+        var confirmedRecord = record
+        confirmedRecord.documentCount = health.documentCount
+        try await database.save(connectorRecord: confirmedRecord)
+        try await database.save(indexHealth: health)
+        // Actor reentrancy: a user can remove the source while SQLite writes.
+        try ensureSourceHasNotBeenRemoved(record.id)
+        verifiedIndexHealthCache[record.id] = health
+        if let index = snapshot.records.firstIndex(where: { $0.id == record.id }) {
+            snapshot.records[index] = confirmedRecord
+        } else {
+            snapshot.records.append(confirmedRecord)
+        }
+        try persist()
+        return health
+    }
+
     func allRecords() -> [ConnectorRecord] {
         snapshot.records.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
     }
@@ -629,6 +660,20 @@ actor LocalSourceRepository {
         if let database {
             try await database.save(connectorRecord: record)
         }
+    }
+
+    /// Updates the progress line of a syncing source in memory only.
+    ///
+    /// A long scan reports progress several times a second. `save` re-encodes
+    /// the whole record, including every file fingerprint, and queues behind
+    /// the database, so it is the wrong tool for that. Nothing is lost by not
+    /// persisting it: progress is meaningless after a relaunch.
+    func updateSyncProgress(id: UUID, to progress: String?) {
+        guard let index = snapshot.records.firstIndex(where: { $0.id == id }),
+              snapshot.records[index].status == .syncing else {
+            return
+        }
+        snapshot.records[index].syncProgress = progress
     }
 
     func replaceDocuments(for connectorID: UUID, with documents: [ConnectorDocument]) async throws -> Int {

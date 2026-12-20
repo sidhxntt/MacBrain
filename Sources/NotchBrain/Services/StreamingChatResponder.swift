@@ -17,6 +17,8 @@ struct StreamingChatResponder: ChatResponder {
     let queryPlanner: LocalQueryPlanner
     let connectorQueryService: ConnectorQueryService
     let systemQueryService: SystemQueryService
+    /// Opt-in, in-memory record of each answer for evaluation. `nil` in the app.
+    let retrievalTrace: RetrievalTraceSink?
 
     init(
         provider: any InferenceProvider,
@@ -31,7 +33,8 @@ struct StreamingChatResponder: ChatResponder {
         retrievalTimeout: Duration = .seconds(3),
         queryPlanner: LocalQueryPlanner = LocalQueryPlanner(),
         connectorQueryService: ConnectorQueryService? = nil,
-        systemQueryService: SystemQueryService? = nil
+        systemQueryService: SystemQueryService? = nil,
+        retrievalTrace: RetrievalTraceSink? = nil
     ) {
         self.provider = provider
         self.repository = repository
@@ -50,6 +53,7 @@ struct StreamingChatResponder: ChatResponder {
             systemProfileProvider: systemProfileProvider,
             liveContextProvider: liveContextProvider
         )
+        self.retrievalTrace = retrievalTrace
     }
 
     func respond(to prompt: String) async throws -> String {
@@ -75,12 +79,18 @@ struct StreamingChatResponder: ChatResponder {
                 Self.logger.info(
                     "plan=\(Self.planName(plan), privacy: .public)"
                 )
+                var trace = RetrievalTraceRecorder(
+                    sink: retrievalTrace,
+                    plan: plan,
+                    route: Self.planName(plan)
+                )
 
                 var evidenceScope: Set<SourceConnectorKind>?
                 var searchesEvidence = false
                 switch plan {
                 case .restricted(let response):
                     continuation.yield(response)
+                    trace.emit(terminal: "restricted", answer: response)
                     continuation.finish()
                     Self.logTerminal("restricted", startedAt: requestStartedAt)
                     return
@@ -95,6 +105,7 @@ struct StreamingChatResponder: ChatResponder {
                     )
                     guard !Task.isCancelled else { return }
                     continuation.yield(response)
+                    trace.emit(terminal: "live-ready", answer: response)
                     continuation.finish()
                     Self.logTerminal("live-ready", startedAt: requestStartedAt)
                     return
@@ -106,6 +117,7 @@ struct StreamingChatResponder: ChatResponder {
                         healthBySourceID: health
                     )
                     continuation.yield(response)
+                    trace.emit(terminal: "connector-capability", answer: response)
                     continuation.finish()
                     Self.logTerminal("connector-capability", startedAt: requestStartedAt)
                     return
@@ -115,6 +127,7 @@ struct StreamingChatResponder: ChatResponder {
                         scope: scope
                     )
                     continuation.yield(response)
+                    trace.emit(terminal: "connector-query", answer: response)
                     continuation.finish()
                     Self.logTerminal("connector-query", startedAt: requestStartedAt)
                     return
@@ -128,6 +141,7 @@ struct StreamingChatResponder: ChatResponder {
                 if searchesEvidence,
                    let response = await LocalFileReadTool(repository: repository).response(for: prompt) {
                     continuation.yield(response)
+                    trace.emit(terminal: "file-ready", answer: response)
                     continuation.finish()
                     Self.logTerminal("file-ready", startedAt: requestStartedAt)
                     return
@@ -152,6 +166,7 @@ struct StreamingChatResponder: ChatResponder {
                             timeout: retrievalTimeout,
                             sourceKinds: evidenceScope
                         )
+                        trace.rankedCandidates = lexical.rankedCandidates
                         let acceptance = EvidenceAcceptancePolicy().evaluate(
                             prompt: prompt,
                             scope: evidenceScope,
@@ -168,7 +183,9 @@ struct StreamingChatResponder: ChatResponder {
                     }
 
                     if evidenceScope != nil, retrieval.evidence.isEmpty {
-                        continuation.yield("I couldn't find matching material in the selected connected sources.")
+                        let response = "I couldn't find matching material in the selected connected sources."
+                        continuation.yield(response)
+                        trace.emit(terminal: "local-no-evidence", answer: response)
                         continuation.finish()
                         Self.logTerminal("local-no-evidence", startedAt: requestStartedAt)
                         return
@@ -184,11 +201,21 @@ struct StreamingChatResponder: ChatResponder {
                 guard case let .ready(models) = providerStatus,
                       models.contains(where: { $0.name == selectedModel }) else {
                     if !retrieval.evidence.isEmpty {
-                        continuation.yield(Self.directEvidenceFallback(retrieval.evidence))
+                        let response = Self.directEvidenceFallback(retrieval.evidence)
+                        continuation.yield(response)
+                        trace.emit(
+                            terminal: "lexical-fallback",
+                            answer: response,
+                            evidence: retrieval.evidence
+                        )
                         continuation.finish()
                         Self.logTerminal("lexical-fallback", startedAt: requestStartedAt)
                     } else {
                         continuation.yield(Self.providerUnavailableMessage)
+                        trace.emit(
+                            terminal: "provider-unavailable",
+                            answer: Self.providerUnavailableMessage
+                        )
                         continuation.finish()
                         Self.logTerminal("provider-unavailable", startedAt: requestStartedAt)
                     }
@@ -205,6 +232,7 @@ struct StreamingChatResponder: ChatResponder {
                         sourceKinds: evidenceScope,
                         lexicalFallback: retrieval
                     )
+                    trace.rankedCandidates = retrieval.rankedCandidates
                 }
 
                 let systemProfile = systemProfileProvider.currentProfile()
@@ -221,7 +249,8 @@ struct StreamingChatResponder: ChatResponder {
                     to: continuation,
                     prompt: prompt,
                     evidence: retrieval.evidence,
-                    startedAt: requestStartedAt
+                    startedAt: requestStartedAt,
+                    trace: trace
                 )
             }
             continuation.onTermination = { _ in task.cancel() }
@@ -244,32 +273,43 @@ struct StreamingChatResponder: ChatResponder {
         to continuation: AsyncThrowingStream<String, Error>.Continuation,
         prompt: String,
         evidence: [RetrievalEvidence] = [],
-        startedAt: ContinuousClock.Instant
+        startedAt: ContinuousClock.Instant,
+        trace: RetrievalTraceRecorder
     ) async {
+        var answer = ""
         do {
-            var answer = ""
             for try await token in stream {
                 try Task.checkCancellation()
                 answer.append(token)
                 if evidence.isEmpty { continuation.yield(token) }
             }
+            var traceTerminal = "ready"
+            var returnedAnswer = answer
             if !evidence.isEmpty {
                 let isComplete = !Self.requiresEveryLabeledFact(prompt)
                     || Self.includesEveryLabeledFact(answer, evidence: evidence)
                 if CitationValidator.hasValidCitation(in: answer, evidence: evidence), isComplete {
                     continuation.yield(answer)
                     let sources = CitationValidator.renderedSources(for: answer, evidence: evidence)
-                    if !sources.isEmpty { continuation.yield("\n\n" + sources) }
+                    if !sources.isEmpty {
+                        continuation.yield("\n\n" + sources)
+                        returnedAnswer += "\n\n" + sources
+                    }
                 } else {
-                    continuation.yield(Self.directEvidenceFallback(evidence))
+                    returnedAnswer = Self.directEvidenceFallback(evidence)
+                    continuation.yield(returnedAnswer)
+                    traceTerminal = "citation-fallback"
                 }
             }
+            trace.emit(terminal: traceTerminal, answer: returnedAnswer, evidence: evidence)
             continuation.finish()
             Self.logTerminal("ready", startedAt: startedAt)
         } catch is CancellationError {
+            trace.emit(terminal: "cancelled", answer: answer, evidence: evidence)
             continuation.finish(throwing: OllamaClientError.cancelled)
             Self.logTerminal("cancelled", startedAt: startedAt)
         } catch {
+            trace.emit(terminal: "failed", answer: answer, evidence: evidence)
             continuation.finish(throwing: error)
             Self.logTerminal("failed", startedAt: startedAt)
         }

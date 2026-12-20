@@ -5,7 +5,7 @@ TEST_ENV := CLANG_MODULE_CACHE_PATH=/tmp/notchbrain-clang-cache SWIFTPM_CACHE_PA
 PERMISSION_RESET ?= 0
 
 .DEFAULT_GOAL := help
-.PHONY: help start stop stop-permissions-reset permission-reset restart build test verify status logs telemetry
+.PHONY: help start stop stop-permissions-reset permission-reset restart build test eval verify status logs telemetry
 
 help:
 	@echo "NotchBrain commands:"
@@ -16,6 +16,7 @@ help:
 	@echo "  make restart    Close, rebuild, and relaunch NotchBrain"
 	@echo "  make build      Build the .app bundle without launching"
 	@echo "  make test       Run the Swift test suite"
+	@echo "  make eval       Score answers against eval/questions.local.json (see eval/README.md)"
 	@echo "  make verify     Build, launch, and verify the process"
 	@echo "  make status     Show whether NotchBrain is running"
 	@echo "  make logs       Launch and stream process logs"
@@ -49,6 +50,9 @@ build:
 
 test:
 	env $(TEST_ENV) swift test --disable-sandbox
+
+eval:
+	env $(TEST_ENV) NOTCHBRAIN_EVAL=1 swift test --disable-sandbox --filter 'NotchBrainTests.RealDataEvalTests/'
 
 verify:
 	bash $(BUILD_SCRIPT) --verify

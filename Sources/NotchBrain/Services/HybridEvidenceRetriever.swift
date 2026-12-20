@@ -75,8 +75,9 @@ actor HybridEvidenceRetriever {
     }
 
     private func makeResult(from candidates: [UUID: Candidate], limit: Int) -> EvidenceSearchResult {
-        let selected = candidates.values
+        let ranked = candidates.values
             .sorted { $0.score == $1.score ? $0.chunk.startOffset < $1.chunk.startOffset : $0.score > $1.score }
+        let selected = ranked
             .reduce(into: [Candidate]()) { selected, candidate in
                 guard selected.count < limit else { return }
                 guard selected.filter({ $0.source.id == candidate.source.id }).count < configuration.maximumEvidencePerSource else { return }
@@ -106,7 +107,19 @@ actor HybridEvidenceRetriever {
                 sourceURL: location.url
             )
         }
-        return EvidenceSearchResult(evidence: evidence, isLowConfidence: (evidence.first.map(\.score) ?? 0) < configuration.lowConfidenceThreshold)
+        return EvidenceSearchResult(
+            evidence: evidence,
+            isLowConfidence: (evidence.first.map(\.score) ?? 0) < configuration.lowConfidenceThreshold,
+            rankedCandidates: ranked.map { candidate in
+                RetrievalTraceItem(
+                    chunkID: candidate.chunk.id,
+                    documentID: candidate.document.id,
+                    sourceID: candidate.source.id,
+                    connectorKind: candidate.source.kind,
+                    documentTitle: candidate.document.title
+                )
+            }
+        )
     }
 
     private func add(_ chunks: [StoredChunk], rankWeight: Double, to candidates: inout [UUID: Candidate]) async throws {

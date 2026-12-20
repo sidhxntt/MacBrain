@@ -28,7 +28,7 @@ enum CitationValidator {
         return "### Sources\n" + evidence.map(render).joined(separator: "\n") + "\n\n"
     }
 
-    private static func citationIDs(in text: String) -> Set<String> {
+    static func citationIDs(in text: String) -> Set<String> {
         let pattern = #"\[([A-Za-z]\d+)\]"#
         guard let expression = try? NSRegularExpression(pattern: pattern) else { return [] }
         let range = NSRange(text.startIndex..., in: text)

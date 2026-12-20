@@ -1,0 +1,29 @@
+[
+  {
+    "id": "example-notes-owner",
+    "question": "Who is the decision owner in my note about Project Zebra-Example?",
+    "connector": "appleNotes",
+    "expectedItemTitle": "Project Zebra-Example",
+    "expectedFacts": ["Jane Example"],
+    "category": "lookup",
+    "notes": "Fake example. Replace with a note you actually have."
+  },
+  {
+    "id": "example-notes-source",
+    "question": "Where did you get that answer?",
+    "connector": "appleNotes",
+    "expectedItemTitle": "Project Zebra-Example",
+    "expectedFacts": [],
+    "category": "followUp",
+    "followUpOf": "example-notes-owner"
+  },
+  {
+    "id": "example-public",
+    "question": "What is Kubernetes?",
+    "connector": "",
+    "expectedItemTitle": "",
+    "expectedFacts": [],
+    "category": "public",
+    "notes": "Passes only when the answer cites no local evidence."
+  }
+]

@@ -47,6 +47,10 @@ struct RetrievalEvidence: Codable, Equatable, Identifiable, Sendable {
 struct EvidenceSearchResult: Equatable, Sendable {
     let evidence: [RetrievalEvidence]
     let isLowConfidence: Bool
+    /// Every ranked retrieval candidate before per-source and budget
+    /// truncation, best first. Identifiers and titles only; surfaced solely
+    /// through an opt-in `RetrievalTraceSink`.
+    var rankedCandidates: [RetrievalTraceItem] = []
 
     static let empty = Self(evidence: [], isLowConfidence: true)
 }

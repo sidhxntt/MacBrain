@@ -159,6 +159,47 @@ struct SourcePresentationStateTests {
             state(.needsAuthorization, lastError: "NotchBrain needs Full Disk Access to read Chrome history.")
                 == .needsAuthorization(documentCount: 0, hasSearchableIndex: false)
         )
-        #expect(state(.paused, lastError: nil) == .paused(documentCount: 0, hasSearchableIndex: false))
+        // Pausing is the user's choice, not a failure: a source that was scanned
+        // and found empty still has its verified index while paused.
+        #expect(state(.paused, lastError: nil) == .paused(documentCount: 0, hasSearchableIndex: true))
+    }
+
+    @Test
+    func pausedSourceReportsAnIndexWheneverAVerifiedGenerationIsRetained() {
+        let sourceID = UUID()
+        let timestamp = Date(timeIntervalSince1970: 1_780_000_000)
+        let record = ConnectorRecord(
+            id: sourceID,
+            kind: .books,
+            displayName: "Apple Books",
+            configuration: .init(initialSyncCompleted: true),
+            status: .paused,
+            lastSuccessfulSync: timestamp
+        )
+        func health(documentCount: Int) -> ConnectorIndexHealth {
+            ConnectorIndexHealth(
+                sourceID: sourceID,
+                documentCount: documentCount,
+                chunkCount: documentCount,
+                contentRevision: "revision-\(documentCount)",
+                initialSyncCompleted: true,
+                lastSuccessfulSync: timestamp,
+                lastVerifiedAt: timestamp
+            )
+        }
+
+        #expect(
+            ConnectorPresentationState(record: record, health: health(documentCount: 0))
+                == .paused(documentCount: 0, hasSearchableIndex: true)
+        )
+        #expect(
+            ConnectorPresentationState(record: record, health: health(documentCount: 4))
+                == .paused(documentCount: 4, hasSearchableIndex: true)
+        )
+        // Paused before any scan was verified: there is no index to speak of.
+        #expect(
+            ConnectorPresentationState(record: record, health: nil)
+                == .paused(documentCount: 0, hasSearchableIndex: false)
+        )
     }
 }

@@ -9,11 +9,15 @@ enum ConnectorPresentationState: Equatable, Sendable {
     /// whose latest sync was refused or failed: those are `needsAuthorization`
     /// and `failed`, whatever an earlier scan found.
     case empty(lastSuccessfulSync: Date?)
-    /// For the three states below, `hasSearchableIndex` is true only when a
-    /// verified generation holding at least one item is retained. A verified
-    /// generation with zero items leaves nothing to search, so it is reported
-    /// the same as no index rather than as "0 items remain searchable".
+    /// The user paused the source. `hasSearchableIndex` is true whenever a
+    /// verified generation is retained, including one that holds zero items:
+    /// pausing a source that was scanned and found empty is not a failure.
     case paused(documentCount: Int, hasSearchableIndex: Bool)
+    /// For the two states below, `hasSearchableIndex` is true only when a
+    /// verified generation holding at least one item is retained. A verified
+    /// generation with zero items leaves nothing to search, so a refused or
+    /// failed sync over it is reported the same as no index rather than as
+    /// "0 items remain searchable".
     case needsAuthorization(documentCount: Int, hasSearchableIndex: Bool)
     case failed(documentCount: Int, hasSearchableIndex: Bool)
 
@@ -52,7 +56,7 @@ enum ConnectorPresentationState: Equatable, Sendable {
         case .paused:
             self = .paused(
                 documentCount: verifiedDocumentCount,
-                hasSearchableIndex: retainsSearchableItems
+                hasSearchableIndex: verifiedHealth != nil
             )
         case .needsAuthorization:
             self = .needsAuthorization(

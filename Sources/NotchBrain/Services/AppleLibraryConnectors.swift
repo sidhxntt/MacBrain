@@ -352,8 +352,18 @@ enum BooksLibraryLocator {
             }
             do {
                 let names = try LocalLibraryFile.entryNames(inDirectory: folderURL)
-                if let name = names.filter(folder.isDatabase).sorted().first {
-                    return .found(folderURL.appending(path: name))
+                // When the folder holds more than one library database, the
+                // one Books is using is the one it wrote last; recent writes
+                // may still be in its `-wal`. The first name wins a tie.
+                let candidates = names.filter(folder.isDatabase).sorted().map { name in
+                    let url = folderURL.appending(path: name)
+                    let modified = [url, URL(fileURLWithPath: url.path + "-wal")]
+                        .compactMap { try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate }
+                        .max()
+                    return (url: url, modified: modified ?? .distantPast)
+                }
+                if let newest = candidates.max(by: { $0.modified < $1.modified }) {
+                    return .found(newest.url)
                 }
             } catch {
                 permissionDenied = permissionDenied || (error as? LocalLibraryReadFailure) == .permissionDenied

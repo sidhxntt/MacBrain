@@ -4,43 +4,222 @@ import EventKit
 import Foundation
 import Photos
 
+/// The span of events the Calendar connector indexes, and how it is split
+/// into EventKit queries.
+///
+/// `EKEventStore.predicateForEvents(withStart:end:calendars:)` only returns
+/// events within a four year timespan and shortens a longer range to its first
+/// four years, so an open-ended range matches nothing recent. The window is
+/// therefore fetched as consecutive slices of at most `maximumSliceMonths`.
+struct CalendarSyncWindow: Equatable, Sendable {
+    /// EventKit's documented limit for one predicate.
+    static let eventKitMaximumSliceMonths = 48
+
+    var pastYears: Int
+    var futureYears: Int
+    var maximumSliceMonths: Int
+
+    init(pastYears: Int = 2, futureYears: Int = 1, maximumSliceMonths: Int = 12) {
+        self.pastYears = max(0, pastYears)
+        self.futureYears = max(0, futureYears)
+        self.maximumSliceMonths = min(max(1, maximumSliceMonths), Self.eventKitMaximumSliceMonths)
+    }
+
+    /// Consecutive, non-overlapping intervals covering `pastYears` before the
+    /// start of today through `futureYears` after it. Day alignment makes
+    /// repeated syncs on one day query the same ranges.
+    func slices(around now: Date, calendar: Calendar = .current) -> [DateInterval] {
+        let today = calendar.startOfDay(for: now)
+        guard
+            let start = calendar.date(byAdding: .year, value: -pastYears, to: today),
+            let end = calendar.date(byAdding: .year, value: futureYears, to: today)
+        else { return [] }
+
+        var slices: [DateInterval] = []
+        var sliceStart = start
+        while sliceStart < end {
+            let candidate = calendar.date(byAdding: .month, value: maximumSliceMonths, to: sliceStart) ?? end
+            let sliceEnd = candidate > sliceStart ? min(candidate, end) : end
+            slices.append(DateInterval(start: sliceStart, end: sliceEnd))
+            sliceStart = sliceEnd
+        }
+        return slices
+    }
+}
+
+/// The fields of one calendar event occurrence the connector indexes.
+struct CalendarEventSnapshot: Equatable, Sendable {
+    var calendarItemIdentifier: String
+    var eventIdentifier: String?
+    /// True for an occurrence of a repeating event, which shares its
+    /// identifiers with every other occurrence.
+    var isRecurring = false
+    var title: String?
+    var calendarTitle: String
+    var startDate: Date
+    var endDate: Date
+    var location: String?
+    var attendeeNames: [String] = []
+    var notes: String?
+    var url: URL?
+    var creationDate: Date?
+    var lastModifiedDate: Date?
+}
+
+/// The calendar database as the connector sees it. Created per sync and used
+/// on one task; the production implementation wraps `EKEventStore`.
+protocol CalendarEventStoreReading {
+    /// Number of event calendars the app is allowed to see.
+    func visibleCalendarCount() -> Int
+    /// Events overlapping `interval`, in no guaranteed order. `interval` must
+    /// not exceed EventKit's four year predicate limit.
+    func events(in interval: DateInterval) -> [CalendarEventSnapshot]
+}
+
 struct CalendarConnector: SourceConnector {
+    static let noCalendarsMessage =
+        "No calendars are visible to NotchBrain. Check that the Calendar app shows at least one calendar and that NotchBrain has Full Access under Privacy & Security → Calendars, then sync again."
+
     let kind: SourceConnectorKind = .calendar
+    let window: CalendarSyncWindow
+    private let noCalendarsRecheckDelay: Duration
+    private let now: @Sendable () -> Date
+    private let requestAccess: @Sendable () async throws -> Bool
+    private let makeStore: @Sendable () -> any CalendarEventStoreReading
+
+    init(
+        window: CalendarSyncWindow = CalendarSyncWindow(),
+        noCalendarsRecheckDelay: Duration = .seconds(1),
+        now: @escaping @Sendable () -> Date = { .now },
+        requestAccess: @escaping @Sendable () async throws -> Bool = CalendarConnector.requestSystemAccess,
+        makeStore: @escaping @Sendable () -> any CalendarEventStoreReading = { EventKitCalendarStore() }
+    ) {
+        self.window = window
+        self.noCalendarsRecheckDelay = noCalendarsRecheckDelay
+        self.now = now
+        self.requestAccess = requestAccess
+        self.makeStore = makeStore
+    }
+
+    static func requestSystemAccess() async throws -> Bool {
+        try await ApplePermissionGate.shared.requestCalendarAccess()
+    }
 
     func sync(record: ConnectorRecord) async throws -> [ConnectorDocument] {
-        let granted = try await ApplePermissionGate.shared.requestCalendarAccess()
+        let granted = try await requestAccess()
         guard granted else {
             throw ConnectorError.permissionDenied(
                 "Calendar permission was not granted. Enable it in System Settings, then reauthorize."
             )
         }
 
-        let store = EKEventStore()
-        let calendars = store.calendars(for: .event)
+        // A store created after the grant sees the user's calendars; one
+        // created before it would need a reset.
+        var store = makeStore()
+        if store.visibleCalendarCount() == 0 {
+            // Look once more with a new store before reporting an error, in
+            // case the first one was asked before its calendars had loaded.
+            try await Task.sleep(for: noCalendarsRecheckDelay)
+            store = makeStore()
+        }
+        guard store.visibleCalendarCount() > 0 else {
+            // Distinct from "calendars exist but hold no events in the window",
+            // which is a successful, empty sync.
+            throw ConnectorError.sourceUnavailable(Self.noCalendarsMessage)
+        }
+
+        var seenOccurrences = Set<OccurrenceKey>()
+        var events: [CalendarEventSnapshot] = []
+        for slice in window.slices(around: now()) {
+            try Task.checkCancellation()
+            // An event that spans a slice boundary is returned by both slices.
+            for event in store.events(in: slice)
+            where seenOccurrences.insert(OccurrenceKey(event)).inserted {
+                events.append(event)
+            }
+        }
+        return Self.documents(for: events, connectorID: record.id)
+    }
+
+    static func documents(for events: [CalendarEventSnapshot], connectorID: UUID) -> [ConnectorDocument] {
+        let baseIdentifierCounts = events.reduce(into: [String: Int]()) { counts, event in
+            counts[baseIdentifier(for: event), default: 0] += 1
+        }
+        return events
+            .sorted { lhs, rhs in
+                if lhs.startDate != rhs.startDate { return lhs.startDate < rhs.startDate }
+                return lhs.calendarItemIdentifier < rhs.calendarItemIdentifier
+            }
+            .map { event in
+                let base = baseIdentifier(for: event)
+                // Occurrences of a repeating event share one identifier, so
+                // each needs its start to stay a separate document.
+                let sharesIdentifier = event.isRecurring || baseIdentifierCounts[base, default: 0] > 1
+                let externalID = sharesIdentifier ? "\(base)|\(event.startDate.ISO8601Format())" : base
+                let attendees = event.attendeeNames.joined(separator: ", ")
+                let notes = event.notes ?? ""
+                let location = event.location ?? ""
+                return ConnectorDocument(
+                    connectorID: connectorID,
+                    externalID: externalID,
+                    title: event.title ?? "Untitled event",
+                    text:
+                        "Calendar: \(event.calendarTitle)\nStart: \(event.startDate.formatted())\nEnd: \(event.endDate.formatted())\nLocation: \(location)\nAttendees: \(attendees)\n\n\(notes)",
+                    sourceLabel: "Calendar: \(event.calendarTitle)",
+                    createdAt: event.creationDate,
+                    modifiedAt: event.lastModifiedDate,
+                    metadata: [
+                        "calendar": event.calendarTitle,
+                        "start": event.startDate.ISO8601Format(),
+                        "end": event.endDate.ISO8601Format(),
+                        "location": location,
+                        "attendees": attendees,
+                        "url": event.url?.absoluteString ?? "",
+                    ]
+                )
+            }
+    }
+
+    private static func baseIdentifier(for event: CalendarEventSnapshot) -> String {
+        event.eventIdentifier ?? event.calendarItemIdentifier
+    }
+
+    private struct OccurrenceKey: Hashable {
+        let calendarItemIdentifier: String
+        let start: Date
+
+        init(_ event: CalendarEventSnapshot) {
+            calendarItemIdentifier = event.calendarItemIdentifier
+            start = event.startDate
+        }
+    }
+}
+
+/// `CalendarEventStoreReading` backed by EventKit.
+final class EventKitCalendarStore: CalendarEventStoreReading {
+    private let store = EKEventStore()
+    private lazy var calendars = store.calendars(for: .event)
+
+    func visibleCalendarCount() -> Int { calendars.count }
+
+    func events(in interval: DateInterval) -> [CalendarEventSnapshot] {
         let predicate = store.predicateForEvents(
-            withStart: .distantPast, end: .distantFuture, calendars: calendars)
+            withStart: interval.start, end: interval.end, calendars: calendars)
         return store.events(matching: predicate).map { event in
-            let identifier = event.eventIdentifier ?? event.calendarItemIdentifier
-            let attendees = event.attendees?.compactMap { $0.name }.joined(separator: ", ") ?? ""
-            let notes = event.notes ?? ""
-            let location = event.location ?? ""
-            return ConnectorDocument(
-                connectorID: record.id,
-                externalID: identifier,
-                title: event.title ?? "Untitled event",
-                text:
-                    "Calendar: \(event.calendar.title)\nStart: \(event.startDate.formatted())\nEnd: \(event.endDate.formatted())\nLocation: \(location)\nAttendees: \(attendees)\n\n\(notes)",
-                sourceLabel: "Calendar: \(event.calendar.title)",
-                createdAt: event.creationDate,
-                modifiedAt: event.lastModifiedDate,
-                metadata: [
-                    "calendar": event.calendar.title,
-                    "start": event.startDate.ISO8601Format(),
-                    "end": event.endDate.ISO8601Format(),
-                    "location": location,
-                    "attendees": attendees,
-                    "url": event.url?.absoluteString ?? "",
-                ]
+            CalendarEventSnapshot(
+                calendarItemIdentifier: event.calendarItemIdentifier,
+                eventIdentifier: event.eventIdentifier,
+                isRecurring: event.hasRecurrenceRules || event.isDetached,
+                title: event.title,
+                calendarTitle: event.calendar.title,
+                startDate: event.startDate,
+                endDate: event.endDate,
+                location: event.location,
+                attendeeNames: event.attendees?.compactMap(\.name) ?? [],
+                notes: event.notes,
+                url: event.url,
+                creationDate: event.creationDate,
+                lastModifiedDate: event.lastModifiedDate
             )
         }
     }

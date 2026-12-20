@@ -1,0 +1,104 @@
+# Answer-accuracy implementation plan
+
+Spec: `docs/plans/answer-accuracy-handoff.md` (the handoff). Section numbers below (5.1, 6.4, ...) refer to it. Read the sections your task names before you start.
+
+## Global Constraints
+
+- Swift 6, SwiftPM, macOS 14+. Zero third-party dependencies (Accelerate and other Apple frameworks are fine).
+- Source paths are `Sources/NotchBrain/...`, tests `Tests/NotchBrainTests/...`.
+- Do not rename any remaining `MacBrain` identifier: bundle ID `com.macbrain.app`, logger subsystem, `MacBrain.Ollama.*` UserDefaults keys, signing identity, `Application Support/MacBrain/macbrain.sqlite`, `Application Support/MacBrain/local-sources.json`.
+- Migrations are append-only. Never edit an existing migration. A new migration takes the next free number after the highest one in `NotchBrainDatabase.swift` at the time you start.
+- Section 7 guarantees hold: source isolation (`eligibleSourceIDs`, explicit scope narrows every path), public questions never pull local content, Ollama only on `127.0.0.1`, no source text / prompts / answers in logs, sources searchable only after verified commit. Do not weaken any assertion in `SourceAccessRetrievalTests`, `ConnectorAdversarialE2ETests`, `LexicalFirstRetrievalTests`, `EvidenceAcceptancePolicyTests`, `ProductionPromptBarrageTests`, `SourceIndexCommitTests`, `ConnectorLifecycleTests`. If your change would require it, stop and report BLOCKED with the reason.
+- Never read or print the user's personal content. The real DB lives at `~/Library/Application Support/MacBrain/macbrain.sqlite`; do not open it from tests run by `make test`.
+- Tests: `make test` must pass except the pre-existing timing-sensitive failure `ChatStoreTests.testBurstStreamingCoalescesPublishedTranscriptUpdates` (fails on the baseline commit; not yours to fix). Iterate with `swift test --disable-sandbox --filter <Suite>` (see the Makefile for the cache env vars `make test` sets).
+- When you change an existing test's assertion, list it in your report with the reason. Only the tests a task names as encoding old behaviour may change their assertions freely.
+- Index-format changes (Tasks 6 and 7) must be detected on launch and trigger re-chunking / re-embedding automatically; the user should not have to delete files.
+- Keep the provider seam clean: new query operations are typed functions with named arguments (future tool layer). Do not build any agent, tool-calling loop, or action layer.
+- Commit with conventional-commit subjects. End every commit message with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+
+## Task 1: Real-data eval harness (handoff 4b, 4c)
+
+Build an opt-in harness that scores the real pipeline against the user's own questions. No real data is needed to build it; it must also work when run later on an older commit (the baseline will be measured retroactively at this task's commit, so keep it self-contained).
+
+Requirements:
+1. **Questions file.** `eval/questions.local.json` (gitignored), plus a committed `eval/questions.example.json` with 2–3 obviously fake entries and `eval/README.md` explaining how to fill it. Generate `eval/questions.local.json` as a template of ~30 entries built from the templates in `question-to-ask.md`, with every user-specific field left as an empty string / `TODO` for the user to fill. Schema per entry: `id` (string), `question`, `connector` (connector kind string as used by the app), `expectedItemTitle` (case-insensitive substring of the document title; empty for count/capability questions), `expectedFacts` (array of strings that must appear in the answer), `category` (`lookup` | `structured` | `followUp` | `public`), optional `followUpOf` (id of the entry whose question is asked first in the same conversation), optional `notes`. `public` entries are general-knowledge questions and pass only when no local evidence is cited (leak check).
+2. **.gitignore**: add `eval/*.local.json` and `eval/results/`.
+3. **Trace seam.** Add an injectable, optional retrieval-trace sink to the answer pipeline (`StreamingChatResponder` and whatever it delegates to) that receives, per question: the plan/route, the ordered candidate list before truncation (up to 16) and the evidence list actually passed to the model, each as chunk ID + document ID + source ID + connector kind + document title, plus the terminal category and the final answer text and its citation IDs mapped to evidence. Default is nil / no-op; production behaviour unchanged. The sink must never log anything; it is an in-memory callback.
+4. **Harness.** `Tests/NotchBrainTests/RealDataEvalTests.swift`, skipped unless `NOTCHBRAIN_EVAL=1`. It copies the real DB (`macbrain.sqlite` + `-wal` + `-shm`) and `local-sources.json` from `~/Library/Application Support/MacBrain/` (overridable with `NOTCHBRAIN_EVAL_DATA_DIR`) into a temp dir and runs against the copy, so it never mutates the user's index. Chat model from `NOTCHBRAIN_LIVE_CHAT_MODEL` (default `qwen3:8b`), Ollama at `127.0.0.1`. The response cache is bypassed. Follow-up entries run in one conversation after their parent.
+5. **Scoring per question:** hit@6 and hit@16 (expected title matched within the first 6 / 16 candidates for the expected connector), evidence hit (expected item among evidence passed to the model), answer correctness (all `expectedFacts` appear after normalisation: lowercase, Unicode-fold, collapse whitespace, strip punctuation except within numbers/emails; AND a citation resolves to the expected item when `expectedItemTitle` is set), route, terminal category, latency. Entries with `TODO` fields are skipped and counted.
+6. **Output:** `eval/results/<yyyyMMdd-HHmmss>-<git short sha>.md` (summary table overall and per connector: n, hit@6, hit@16, evidence hit, answer correctness, leak failures) and a sibling `.json` with per-question metrics. The results files contain question IDs and metrics only, not answers or evidence text. Print only the summary table to the test log.
+7. `make eval` target running the harness with `NOTCHBRAIN_EVAL=1`.
+8. Unit-test the pure parts (normaliser, fact matcher, title matcher, hit@k, report rendering, questions-file decoding incl. TODO skipping) in the normal suite with synthetic data.
+9. Remove nothing from `RealBackendQuestionAcceptanceTests`.
+
+## Task 2: Fresh retrieval for follow-ups; separate attached context (handoff 5.1, 5.5)
+
+- 5.1 exactly as specified: always run fresh retrieval; for true follow-ups, retrieval query = previous user question + new question, merged; never use model output as evidence. Persist chunk IDs with assistant messages if needed (new migration, append-only) so a follow-up can re-include the original chunks alongside the fresh ones. Tighten `isGroundedFollowUp` so that a self-contained question ("when is my dentist appointment") is not treated as a follow-up (e.g. require a pronoun/deictic reference without a new content noun phrase, or a "tell me more"/"what about" opener); include tests for both directions.
+- 5.5 exactly as specified: `ChatStore.sendDraft()` passes the question and the attached context separately; planner, lexical and vector search use the question only; attached context still reaches the model prompt, labelled as user-provided context.
+- Tests encoding the old behaviour that may change: `StreamingChatResponderTests.testGroundedShortFollowUpReusesPersistedSourceCardsWithoutEmbedding`, `QueryPlanResponderTests.testCasualAndGroundedFollowUpPlansEachTerminateOnce`.
+- Keep the Task 1 trace sink working (route, candidates, evidence).
+
+## Task 3: Date in prompt, answer length, history budget, per-document cap (handoff 5.2, 5.3, 5.4)
+
+- 5.2: `SystemProfile.promptContext` adds local date (ISO and human), weekday and time, from an injectable clock.
+- 5.3: `num_predict` 1024 (update `OllamaClientTests`); bound history by characters so history + evidence + system prompt fits `num_ctx` 8192 with headroom (document the budget arithmetic in a comment, chars≈tokens×3.5 is acceptable as an estimate).
+- 5.4: replace per-connected-source cap with a per-document cap (default 2 chunks per document), pass whole chunks (no 1,000-char truncation of a 1,200-char chunk); raise `contextCharacterBudget` only as far as the budget arithmetic above allows. Update `HybridEvidenceRetrieverTests` accordingly.
+
+## Task 4: Response-cache versioning (handoff 5.6)
+
+- Add a pipeline version constant to `ResponseCacheKey` material; bump it whenever retrieval/prompting changes (document this next to the constant).
+- New migration that clears `response_cache`.
+- Do not cache prompts whose answer depends on the date (date words: today, tomorrow, yesterday, now, this/next/last week/month/year, weekday names, "upcoming", "next event", "due", "recent", "latest", "newest") nor `connector` operations that depend on `now` (nextEvent, firstDueReminder, newest).
+- Eval harness bypass from Task 1 keeps working.
+
+## Task 5: Robust embedding jobs and coverage (handoff 6.1)
+
+Not measurable on this machine yet (no populated DB); implement from the code reading, with tests that reproduce the failure mode (a large job and a failing embed call).
+- Embed in batches of 32 chunks per `/api/embed` request; persist per-batch progress so a crash resumes; retry failed jobs with exponential backoff (cap attempts, e.g. 5, then mark failed but still eligible for the backfill on next launch).
+- Backfill on launch and after each sync: chunks with no embedding for the current index identifier, or with a stale identifier, get queued.
+- Surface embedding coverage (embedded / total live chunks) per source in source health (`ConnectorIndexHealth` or equivalent) — counts only.
+- Add a diagnostics script `scripts/index-diagnostics.sh` that runs the handoff 4a aggregate queries read-only against the real DB (counts only, never content).
+
+## Task 6: Vector storage and embedding inputs (handoff 6.2, 6.3)
+
+- Store vectors as raw little-endian Float32, L2-normalised at write time. New migration; old JSON vectors are treated as stale and re-embedded via the Task 5 backfill.
+- `index_identifier` encodes model name + prefix scheme + header scheme + format version, so any change is detected and re-embedded.
+- Prefixes `search_document: ` / `search_query: ` as part of embedding-model configuration (for `nomic-embed-text`; other models get none unless configured). Verify against the current nomic-embed-text model card before hard-coding.
+- Embed a short header (title, date, connector kind) plus chunk text.
+- In-memory normalised matrix per (source revision, index identifier), invalidated on index commit; dot products with Accelerate (`vDSP`/BLAS); filter by eligible source IDs and identifier before scoring.
+- Add a micro-benchmark test (synthetic 50k × 768 vectors) asserting top-k search under 150 ms in release-ish conditions, or skip it when run in debug with a clear message; report the measured number.
+
+## Task 7: Keyword index and chunking (handoff 6.5, 6.7)
+
+- New migration rebuilding `chunks_fts` with `tokenize='porter unicode61 remove_diacritics 2'`, columns: `chunk_id UNINDEXED`, `title`, `body`, `meta` (selected metadata VALUES only: sender, recipients, attendees, location, folder, list, calendar, chat, author, url host — no keys, no IDs, no paths). Recreate the migration-12-style index on the new shadow table. Rank with weighted `bm25()` (title > meta > body is the starting point).
+- Query expression: AND-preferring with OR fallback (e.g. try all terms; if under N hits, fall back to OR), stopwords removed, prefix matching for terms ≥ 4 chars only if it measurably helps the existing tests.
+- Update all four `searchableText` insert sites.
+- `DocumentChunker`: structural splitting on headings, blank-line paragraphs, then sentences, up to the existing 1,200 limit with overlap only when a single paragraph must be split. Chunk IDs change; detect the chunker version and force a full re-index on launch (verified-generation rules still apply).
+- Carry raw BM25 scores out of the lexical search for Task 8.
+
+## Task 8: Hybrid candidate union, real scores, relevance gate, graph off (handoff 6.4, 6.6)
+
+- Gather lexical and vector candidates together for every `evidenceSearch` (scoped and unscoped), with scope/eligibility filters applied to both.
+- Fuse with reciprocal rank fusion (k=60) for ordering; keep raw BM25 and cosine on each candidate.
+- Acceptance gate and the low-confidence flag use real scores: accept a candidate set when (strong lexical match per existing `EvidenceAcceptancePolicy` rules) OR (top cosine ≥ a calibrated threshold AND the question is personal/possessive or scoped). Pick thresholds from synthetic fixtures and document them; they will be re-tuned from the eval.
+- Public questions ("What is Kubernetes?") with semantically similar local notes must still not pull local content: keep and extend the leak tests with a case where vector similarity is high but the question is generic.
+- Graph expansion disabled in ranking behind a configuration flag (default off).
+- Rerank (6.8) is out of this task.
+
+## Task 9: Date normalisation and date-phrase resolver (handoff 8, part 1)
+
+- Normalise Mail `sentDate`, Notes `modified`, Messages `date` (verify its current format from the connector code) to ISO 8601 with offset at ingestion. Parse AppleScript `date as text` output robustly across locales where the connector can request a locale-independent form instead (prefer changing the AppleScript to emit components, e.g. year/month/day/time numbers, over parsing localised text). Bump the connector/source format version so a re-sync happens.
+- `DatePhraseResolver` driven by an injected clock and calendar: today, tomorrow, yesterday, this/next/last week, weekday names (next occurrence, and "last <weekday>"), month names (with year inference), "on <date>", "between X and Y". Returns a typed `DateInterval`-like range. Thorough unit tests incl. week-start locale and year boundaries.
+
+## Task 10: Typed structured operations and scope widening (handoff 8, part 2)
+
+- New typed operations with named arguments on top of `NotchBrainDatabase.documents(...)`: events(in: range, attendee:), mail(from:, to:, in: range), messages(from:, in: range), reminders(status:, dueIn: range), notes(modifiedIn: range, folder:). Each returns typed results the responder renders with citations.
+- Planner: route questions with date phrases / person filters to these operations; widen scope detection so nouns are enough ("meeting(s)", "event", "appointment" → calendar; "email from", "mail" → mail; "texted", "message from" → messages; "todo", "reminder" → reminders).
+- Fall back to evidence search when an operation returns nothing.
+- Must respect eligibility/scope like every other path (add cases to the isolation tests rather than editing existing ones).
+
+## Task 11: Citation support check and no-evidence reply (handoff 9.1, 9.2)
+
+- 9.1: support check per cited sentence: numbers, dates, email addresses, identifiers and capitalised names must appear (normalised) in the cited excerpt(s). On failure retry once with a corrective instruction, then fall back to the existing fallback.
+- 9.2: when the question is clearly about the user's own data (possessive/personal, or scoped) and no evidence is accepted, reply deterministically that nothing was found in the connected sources (name the scope if any) instead of calling the model.
+- 9.3 only if trivial after 9.1: stream grounded answers sentence by sentence, holding back only the unverified tail. Otherwise leave and say so in the report.

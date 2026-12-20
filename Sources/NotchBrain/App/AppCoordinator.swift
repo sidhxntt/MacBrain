@@ -56,6 +56,11 @@ final class AppCoordinator {
 
     func start() {
         logger.info("Application launched")
+        // A run that died while reading a locked browser database leaves its
+        // private copy behind. Remove it now rather than at the first sync.
+        Task.detached(priority: .utility) {
+            LocalSQLiteAccess.removeAbandonedSnapshots()
+        }
         sourceLibrary.configureAutomaticIndexing(
             using: inferenceStore.provider,
             selectedEmbeddingModel: { [inferenceStore] in inferenceStore.selectedEmbeddingModel }

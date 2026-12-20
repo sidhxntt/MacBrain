@@ -330,14 +330,24 @@ enum LocalSQLiteAccess {
         do {
             return try open(databaseURL, flags: SQLITE_OPEN_READONLY, options: options, body)
         } catch let status as LocalSQLiteStatus {
-            let fileName = databaseURL.lastPathComponent
-            logger.error("SQLite read failed: \(status.diagnostic(file: fileName, stage: "live"), privacy: .public)")
+            let diagnostic = status.diagnostic(file: databaseURL.lastPathComponent, stage: "live")
             let liveFailure = liveFailure(
                 for: status,
                 databaseExists: FileManager.default.fileExists(atPath: databaseURL.path)
             )
-            guard options.copyFallback, status.warrantsSnapshot else { throw liveFailure }
-            return try withSnapshot(of: databaseURL, liveFailure: liveFailure, options: options, body)
+            guard options.copyFallback, status.warrantsSnapshot else {
+                logger.error("SQLite read failed: \(diagnostic, privacy: .public)")
+                throw liveFailure
+            }
+            do {
+                let result = try withSnapshot(of: databaseURL, liveFailure: liveFailure, options: options, body)
+                // Expected on every sync of a running browser, so not an error.
+                logger.info("SQLite read served from a private copy: \(diagnostic, privacy: .public)")
+                return result
+            } catch let failure as LocalLibraryReadFailure {
+                logger.error("SQLite read failed, and so did its private copy: \(diagnostic, privacy: .public)")
+                throw failure
+            }
         }
     }
 
@@ -461,11 +471,15 @@ enum LocalSQLiteAccess {
         )
     }
 
-    /// Runs `removeAbandonedSnapshots` the first time this process reads with
-    /// `parent`, whether or not that read ends up needing a copy.
+    /// Runs `removeAbandonedSnapshots` before a read with `parent`, whether or
+    /// not that read ends up needing a copy, until a run leaves nothing
+    /// behind. A copy that was kept because its process looked alive is
+    /// examined again on the next read rather than at the next launch.
     private static func removeAbandonedSnapshotsOnce(in parent: URL) {
-        let isFirstUse = sweptSnapshotParents.withLock { $0.insert(parent.standardizedFileURL.path).inserted }
-        if isFirstUse { removeAbandonedSnapshots(in: parent) }
+        let key = parent.standardizedFileURL.path
+        guard !sweptSnapshotParents.withLock({ $0.contains(key) }) else { return }
+        let keptACopy = removeAbandonedSnapshots(in: parent)
+        if !keptACopy { sweptSnapshotParents.withLock { _ = $0.insert(key) } }
     }
 
     /// Removes private copies whose owner did not delete them: a crash or a
@@ -476,12 +490,21 @@ enum LocalSQLiteAccess {
     /// process are in use and kept. Any other copy is removed at once unless
     /// its process is still running (a second instance mid-read), in which
     /// case it is removed once it is older than `staleSnapshotAge`.
-    static func removeAbandonedSnapshots(in parent: URL, now: Date = .now) {
+    ///
+    /// Called at app launch for the default directory and before reads.
+    /// Returns true when a copy of another process was left in place, or one
+    /// could not be removed, so that it is worth looking again later.
+    @discardableResult
+    static func removeAbandonedSnapshots(
+        in parent: URL = FileManager.default.temporaryDirectory,
+        now: Date = .now
+    ) -> Bool {
         let fileManager = FileManager.default
         guard let entries = try? fileManager.contentsOfDirectory(
             at: parent,
             includingPropertiesForKeys: [.creationDateKey]
-        ) else { return }
+        ) else { return false }
+        var keptACopy = false
         let cutoff = now.addingTimeInterval(-staleSnapshotAge)
         for entry in entries where entry.lastPathComponent.hasPrefix(snapshotDirectoryPrefix) {
             let owner = entry.lastPathComponent
@@ -494,14 +517,19 @@ enum LocalSQLiteAccess {
                 let ownerIsRunning = kill(owner, 0) == 0 || errno == EPERM
                 if ownerIsRunning {
                     let created = try? entry.resourceValues(forKeys: [.creationDateKey]).creationDate
-                    if let created, created >= cutoff { continue }
+                    if let created, created >= cutoff {
+                        keptACopy = true
+                        continue
+                    }
                 }
             }
             do {
                 try fileManager.removeItem(at: entry)
             } catch {
+                keptACopy = true
                 logCopyFailure(error, file: "abandoned-copy")
             }
         }
+        return keptACopy
     }
 }

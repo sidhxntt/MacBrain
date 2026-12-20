@@ -401,12 +401,24 @@ struct LocalSQLiteAccessTests {
         #expect(fileManager.fileExists(atPath: ownCopy.path))
         #expect(fileManager.fileExists(atPath: unrelated.path))
 
-        // The sweep runs once per process; later reads do not rescan the directory.
-        let afterFirstUse = try snapshotDirectory(named: "2147483646-\(UUID().uuidString)")
+        // A copy was kept because its process looked alive, so the directory is
+        // examined again on the next read instead of waiting for a relaunch.
+        let diedSince = try snapshotDirectory(named: "2147483646-\(UUID().uuidString)")
         _ = try LocalSQLiteAccess.withDatabase(at: url, options: noCopyOptions) { try $0.rows("SELECT 1;") }
-        #expect(fileManager.fileExists(atPath: afterFirstUse.path))
-        LocalSQLiteAccess.removeAbandonedSnapshots(in: fastOptions.snapshotParentDirectory)
-        #expect(!fileManager.fileExists(atPath: afterFirstUse.path))
+        #expect(!fileManager.fileExists(atPath: diedSince.path))
+        #expect(fileManager.fileExists(atPath: runningProcess.path))
+        #expect(LocalSQLiteAccess.removeAbandonedSnapshots(in: fastOptions.snapshotParentDirectory), "A live copy remains")
+
+        // Once a sweep leaves no other process's copy behind, reads stop rescanning.
+        try fileManager.removeItem(at: runningProcess)
+        _ = try LocalSQLiteAccess.withDatabase(at: url, options: noCopyOptions) { try $0.rows("SELECT 1;") }
+        let afterCleanSweep = try snapshotDirectory(named: "2147483646-\(UUID().uuidString)")
+        _ = try LocalSQLiteAccess.withDatabase(at: url, options: noCopyOptions) { try $0.rows("SELECT 1;") }
+        #expect(fileManager.fileExists(atPath: afterCleanSweep.path))
+        // The launch-time sweep is unconditional.
+        #expect(!LocalSQLiteAccess.removeAbandonedSnapshots(in: fastOptions.snapshotParentDirectory))
+        #expect(!fileManager.fileExists(atPath: afterCleanSweep.path))
+        #expect(fileManager.fileExists(atPath: ownCopy.path))
     }
 
     @Test("A copy that fails on a companion file or the destination is not blamed on Full Disk Access")

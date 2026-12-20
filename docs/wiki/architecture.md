@@ -2,7 +2,7 @@
 
 ## Product boundary
 
-MacBrain is a native macOS app, not a remote service. SwiftUI owns presentation; AppKit owns panel/window behavior; local actors and services own durable data, connector I/O, retrieval, and inference boundaries. The MVP is a local retrieval assistant, not an autonomous agent with invisible filesystem or external-action authority.
+NotchBrain is a native macOS app, not a remote service. SwiftUI owns presentation; AppKit owns panel/window behavior; local actors and services own durable data, connector I/O, retrieval, and inference boundaries. The MVP is a local retrieval assistant, not an autonomous agent with invisible filesystem or external-action authority.
 
 ## Runtime layers
 
@@ -31,9 +31,9 @@ Views do not parse browser databases, perform SQL, choose window level, read a c
 
 ## Persistence and consistency
 
-`MacBrainDatabase` is the single local persistence foundation. It holds connector records, sources, documents, chunks, embeddings, graph records, indexing jobs, conversations, messages, citations, memories, and migrations. FTS/vector records reference stable local IDs. Multi-record mutations use SQLite transactions; a reconciled generation preserves unchanged rows, updates changed rows, removes absent rows, and updates health as one commit.
+`NotchBrainDatabase` is the single local persistence foundation. It holds connector records, sources, documents, chunks, embeddings, graph records, indexing jobs, conversations, messages, citations, memories, and migrations. FTS/vector records reference stable local IDs. Multi-record mutations use SQLite transactions; a reconciled generation preserves unchanged rows, updates changed rows, removes absent rows, and updates health as one commit.
 
-The database target name is currently `MacBrain`; that is an implementation identifier, not the public product name. A connector failure preserves the last verified generation. Source removal deletes its retrieval state rather than leaving orphaned FTS content.
+The database target name is currently `NotchBrain`; that is an implementation identifier, not the public product name. A connector failure preserves the last verified generation. Source removal deletes its retrieval state rather than leaving orphaned FTS content.
 
 ## Concurrency and degradation
 

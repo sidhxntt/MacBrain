@@ -32,6 +32,6 @@ A fresh database migrates successfully, persists and reloads sources (including 
 ## Cache and refresh behavior
 
 - Connector configuration, prior document hashes, and indexed chunk identities persist locally.
-- A source that synced successfully within the five-minute refresh interval is not queried again when MacBrain reopens.
-- Identical connector output is a cache hit: MacBrain keeps the existing document/chunk entries instead of rebuilding the local index.
-- macOS grants Automation, Files and Folders, and Full Disk Access separately through its system permission store. MacBrain reuses a granted permission; it does not intentionally request it again on every launch.
+- A source that synced successfully within the five-minute refresh interval is not queried again when NotchBrain reopens.
+- Identical connector output is a cache hit: NotchBrain keeps the existing document/chunk entries instead of rebuilding the local index.
+- macOS grants Automation, Files and Folders, and Full Disk Access separately through its system permission store. NotchBrain reuses a granted permission; it does not intentionally request it again on every launch.

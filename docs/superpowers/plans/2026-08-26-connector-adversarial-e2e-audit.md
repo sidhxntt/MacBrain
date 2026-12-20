@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Prove and harden fact accuracy, source type, citations, freshness, permissions, and cross-source isolation for every MacBrain connector through deterministic and live end-to-end tests.
+**Goal:** Prove and harden fact accuracy, source type, citations, freshness, permissions, and cross-source isolation for every NotchBrain connector through deterministic and live end-to-end tests.
 
 **Architecture:** A pure source-scope resolver constrains explicitly named connector requests. The repository computes currently eligible source IDs and passes them through every lexical, semantic, and graph retrieval path. Retrieval evidence carries honest optional destinations, while citation cards expose connector type without fabricating file URLs. A generated controlled corpus drives the production responder for all eleven connector kinds and all six audit dimensions.
 
@@ -13,8 +13,8 @@
 ### Task 1: Explicit Connector Scope Resolver
 
 **Files:**
-- Create: `Sources/MacBrain/Services/SourceQueryScope.swift`
-- Create: `Tests/MacBrainTests/SourceQueryScopeTests.swift`
+- Create: `Sources/NotchBrain/Services/SourceQueryScope.swift`
+- Create: `Tests/NotchBrainTests/SourceQueryScopeTests.swift`
 
 - [x] **Step 1: Write parameterized failing scope tests**
 
@@ -22,7 +22,7 @@ Use Swift Testing and define explicit cases for every connector plus public-know
 
 ```swift
 import Testing
-@testable import MacBrain
+@testable import NotchBrain
 
 struct SourceQueryScopeTests {
     @Test(arguments: [
@@ -74,12 +74,12 @@ Expected: all scope and existing routing cases pass.
 ### Task 2: Authorization-Aware, Source-Scoped Retrieval
 
 **Files:**
-- Modify: `Sources/MacBrain/Services/LocalSourceRepository.swift`
-- Modify: `Sources/MacBrain/Services/HybridEvidenceRetriever.swift`
-- Modify: `Sources/MacBrain/Services/MacBrainDatabase.swift`
-- Modify: `Sources/MacBrain/Services/StreamingChatResponder.swift`
-- Modify: `Tests/MacBrainTests/HybridEvidenceRetrieverTests.swift`
-- Create: `Tests/MacBrainTests/SourceAccessRetrievalTests.swift`
+- Modify: `Sources/NotchBrain/Services/LocalSourceRepository.swift`
+- Modify: `Sources/NotchBrain/Services/HybridEvidenceRetriever.swift`
+- Modify: `Sources/NotchBrain/Services/NotchBrainDatabase.swift`
+- Modify: `Sources/NotchBrain/Services/StreamingChatResponder.swift`
+- Modify: `Tests/NotchBrainTests/HybridEvidenceRetrieverTests.swift`
+- Create: `Tests/NotchBrainTests/SourceAccessRetrievalTests.swift`
 
 - [x] **Step 1: Write failing authorization and isolation regressions**
 
@@ -140,21 +140,21 @@ For `.explicitLocal` and `.implicitLocal`, call `SourceQueryScope.resolve(prompt
 
 - [x] **Step 6: Verify retrieval behavior**
 
-Run: `swift test --filter 'SourceAccessRetrievalTests|HybridEvidenceRetrieverTests|StreamingChatResponderTests|MacBrainDatabaseTests'`
+Run: `swift test --filter 'SourceAccessRetrievalTests|HybridEvidenceRetrieverTests|StreamingChatResponderTests|NotchBrainDatabaseTests'`
 
 Expected: authorization and isolation regressions pass with all prior retrieval tests green.
 
 ### Task 3: Honest Connector-Aware Citation Cards
 
 **Files:**
-- Modify: `Sources/MacBrain/Models/RetrievalEvidence.swift`
-- Modify: `Sources/MacBrain/Services/HybridEvidenceRetriever.swift`
-- Modify: `Sources/MacBrain/Services/LocalSourceRepository.swift`
-- Modify: `Sources/MacBrain/Services/CitationValidator.swift`
-- Modify: `Sources/MacBrain/Support/ChatCitationCard.swift`
-- Modify: `Sources/MacBrain/Views/AssistantMessageContent.swift`
-- Modify: `Tests/MacBrainTests/ChatCitationCardTests.swift`
-- Modify: `Tests/MacBrainTests/HybridEvidenceRetrieverTests.swift`
+- Modify: `Sources/NotchBrain/Models/RetrievalEvidence.swift`
+- Modify: `Sources/NotchBrain/Services/HybridEvidenceRetriever.swift`
+- Modify: `Sources/NotchBrain/Services/LocalSourceRepository.swift`
+- Modify: `Sources/NotchBrain/Services/CitationValidator.swift`
+- Modify: `Sources/NotchBrain/Support/ChatCitationCard.swift`
+- Modify: `Sources/NotchBrain/Views/AssistantMessageContent.swift`
+- Modify: `Tests/NotchBrainTests/ChatCitationCardTests.swift`
+- Modify: `Tests/NotchBrainTests/HybridEvidenceRetrieverTests.swift`
 
 - [x] **Step 1: Write failing linked and unlinked citation tests**
 
@@ -212,8 +212,8 @@ Expected: all known IDs remain valid, typed cards parse, and no opaque source is
 ### Task 4: Complete Deterministic Six-Dimension Matrix
 
 **Files:**
-- Create: `Tests/MacBrainTests/ConnectorAdversarialE2ETests.swift`
-- Create: `Tests/MacBrainTests/ConnectorAdversarialFixtures.swift`
+- Create: `Tests/NotchBrainTests/ConnectorAdversarialE2ETests.swift`
+- Create: `Tests/NotchBrainTests/ConnectorAdversarialFixtures.swift`
 - Create: `Tests/StressTests/connector_adversarial_matrix.md`
 
 - [x] **Step 1: Define controlled fixtures matching all connector document shapes**
@@ -263,7 +263,7 @@ Expected: 198+ generated cases pass, every request terminates, and zero stale, u
 ### Task 5: Live Ollama Connector Quality Barrage
 
 **Files:**
-- Modify: `Tests/MacBrainTests/OllamaLiveIntegrationTests.swift`
+- Modify: `Tests/NotchBrainTests/OllamaLiveIntegrationTests.swift`
 - Modify: `Tests/StressTests/live_ollama_report.md`
 
 - [x] **Step 1: Add an opt-in controlled connector barrage**
@@ -279,7 +279,7 @@ For every grounded completion, require expected unique facts, forbid decoy/stale
 Run:
 
 ```sh
-env MACBRAIN_LIVE_OLLAMA=1 \
+env NOTCHBRAIN_LIVE_OLLAMA=1 \
   CLANG_MODULE_CACHE_PATH=/tmp/notchbrain-clang-module-cache \
   SWIFTPM_CACHE_PATH=/tmp/notchbrain-swiftpm-cache \
   swift test --filter OllamaLiveIntegrationTests
@@ -308,7 +308,7 @@ Expected: zero failures.
 
 Run: `swift test`
 
-Expected: zero failures; live-only tests skip without `MACBRAIN_LIVE_OLLAMA=1`.
+Expected: zero failures; live-only tests skip without `NOTCHBRAIN_LIVE_OLLAMA=1`.
 
 - [x] **Step 3: Run the relevant Thread Sanitizer pass**
 

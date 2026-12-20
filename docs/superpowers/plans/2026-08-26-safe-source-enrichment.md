@@ -13,8 +13,8 @@
 ### Task 1: Mail document enrichment
 
 **Files:**
-- Modify: `Sources/MacBrain/Services/AppleLibraryConnectors.swift`
-- Test: `Tests/MacBrainTests/SourceConnectorTests.swift`
+- Modify: `Sources/NotchBrain/Services/AppleLibraryConnectors.swift`
+- Test: `Tests/NotchBrainTests/SourceConnectorTests.swift`
 
 - [ ] Write a fixture test with local Mail row fields for sender, recipient, body, and sent timestamp; assert the resulting `ConnectorDocument` contains every field and has no attachment field.
 - [ ] Run `swift test --filter SourceConnectorTests/testAppleMailLocalStorePreservesHeadersAndBodyWithoutAttachments` and confirm it fails before the parser/query change.
@@ -24,8 +24,8 @@
 ### Task 2: Reminder priority
 
 **Files:**
-- Modify: `Sources/MacBrain/Services/AppleProductivityConnectors.swift`
-- Test: `Tests/MacBrainTests/SourceConnectorTests.swift`
+- Modify: `Sources/NotchBrain/Services/AppleProductivityConnectors.swift`
+- Test: `Tests/NotchBrainTests/SourceConnectorTests.swift`
 
 - [ ] Add a pure formatter test for a reminder priority label and metadata value.
 - [ ] Run its focused XCTest and confirm the expected priority field is initially absent.
@@ -35,8 +35,8 @@
 ### Task 3: Photo collection membership
 
 **Files:**
-- Modify: `Sources/MacBrain/Services/AppleProductivityConnectors.swift`
-- Test: `Tests/MacBrainTests/SourceConnectorTests.swift`
+- Modify: `Sources/NotchBrain/Services/AppleProductivityConnectors.swift`
+- Test: `Tests/NotchBrainTests/SourceConnectorTests.swift`
 
 - [ ] Add a pure collection-name formatter test for joined album names.
 - [ ] Run its focused XCTest and confirm it fails before implementation.
@@ -46,7 +46,7 @@
 ### Task 4: Regression verification
 
 **Files:**
-- Test: `Tests/MacBrainTests/SourceConnectorTests.swift`
+- Test: `Tests/NotchBrainTests/SourceConnectorTests.swift`
 
 - [ ] Run `swift test --filter 'SourceConnectorTests|BrowserProfileConnectorTests'`.
-- [ ] Run `MACBRAIN_LIVE_OLLAMA=1 swift test --disable-sandbox --jobs 1` and confirm zero failures.
+- [ ] Run `NOTCHBRAIN_LIVE_OLLAMA=1 swift test --disable-sandbox --jobs 1` and confirm zero failures.

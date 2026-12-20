@@ -1,10 +1,10 @@
-# MacBrain Documentation
+# NotchBrain Documentation
 
 ## Local AI setup
 
-MacBrain uses Ollama only through `127.0.0.1`. It never needs a hosted AI account or API key. By default it also knows a bounded local system profile—current account display name, Mac/chip, memory, macOS, disk capacity, locale, and time zone—without indexing personal content. See [Phase 04 — Ollama and Local Model Setup](./MVP/04-ollama.md) for setup, privacy boundaries, and manual acceptance steps.
+NotchBrain uses Ollama only through `127.0.0.1`. It never needs a hosted AI account or API key. By default it also knows a bounded local system profile—current account display name, Mac/chip, memory, macOS, disk capacity, locale, and time zone—without indexing personal content. See [Phase 04 — Ollama and Local Model Setup](./MVP/04-ollama.md) for setup, privacy boundaries, and manual acceptance steps.
 
-This is the self-contained source of truth for MacBrain, a native macOS, local-first AI memory and work assistant with a system-wide edge sidebar.
+This is the self-contained source of truth for NotchBrain, a native macOS, local-first AI memory and work assistant with a system-wide edge sidebar.
 
 Documentation path in this workspace: `docs/`
 
@@ -14,11 +14,12 @@ Documentation path in this workspace: `docs/`
 2. [Architecture](./architecture.md) — implementation boundaries, data flow, persistence, retrieval, and testing seams.
 3. [Privacy and security](./privacy.md) — non-negotiable data handling and permission rules.
 4. [Model support](./model-support.md) — Ollama MVP behavior, hardware limits, and future inference backends.
-5. [MVP execution](./MVP/README.md) — the ordered ten-phase build plan.
-6. [Beta metrics](./beta-metrics.md) — measurable validation and release gates.
-7. [MacBrain and Siri AI](./siri-ai-comparison.md) — product positioning and scope comparison.
-8. [Post-MVP roadmap](./superpowers/plans/2026-08-23-notch-brain-post-mvp.md) — future work, not MVP requirements.
-9. [Agentic macOS action layer](./todos/agentic-action-layer.md) — post-MVP Phase 6 plan for user-authorized system and app actions.
+5. [Local-first RAG architecture](./local-first-rag-architecture.md) — connectors, indexing, hybrid retrieval, Ollama, citations, safeguards, and trade-offs.
+6. [MVP execution](./MVP/README.md) — the ordered ten-phase build plan.
+7. [Beta metrics](./beta-metrics.md) — measurable validation and release gates.
+8. [NotchBrain and Siri AI](./siri-ai-comparison.md) — product positioning and scope comparison.
+9. [Post-MVP roadmap](./superpowers/plans/2026-08-23-notch-brain-post-mvp.md) — future work, not MVP requirements.
+10. [Agentic macOS action layer](./todos/agentic-action-layer.md) — post-MVP Phase 6 plan for user-authorized system and app actions.
 
 ## Relative MVP difficulty
 
@@ -68,8 +69,9 @@ All data stays on the Mac by default. No hosted model or silent whole-disk index
 - [Architecture](./architecture.md)
 - [Privacy](./privacy.md)
 - [Model support](./model-support.md)
+- [Local-first RAG architecture](./local-first-rag-architecture.md)
 - [Beta metrics](./beta-metrics.md)
-- [MacBrain and Siri AI](./siri-ai-comparison.md)
+- [NotchBrain and Siri AI](./siri-ai-comparison.md)
 - [MVP phase index](./MVP/README.md)
 - [MVP phases 01–10](./MVP/01-app-shell.md)
 - [MVP implementation plan](./superpowers/plans/2026-08-23-notch-brain.md)

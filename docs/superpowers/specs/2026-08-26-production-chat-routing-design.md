@@ -2,7 +2,7 @@
 
 ## Objective
 
-MacBrain must behave like a production-grade local assistant across ordinary conversation, general knowledge, writing, reasoning, coding, live macOS questions, and questions about explicitly connected local data. A prompt must never surface unrelated local evidence, block indefinitely, or remain in a pending state. Every request must terminate as a successful answer, a deliberate policy response, a cancellation, or a concise actionable failure.
+NotchBrain must behave like a production-grade local assistant across ordinary conversation, general knowledge, writing, reasoning, coding, live macOS questions, and questions about explicitly connected local data. A prompt must never surface unrelated local evidence, block indefinitely, or remain in a pending state. Every request must terminate as a successful answer, a deliberate policy response, a cancellation, or a concise actionable failure.
 
 No finite corpus can prove that every possible natural-language prompt is covered. This design therefore combines deterministic routing invariants, a broad regression corpus, metamorphic prompt variants, concurrency tests, and a representative live-Ollama soak so newly discovered failures become permanent regression cases.
 
@@ -24,14 +24,14 @@ The router is deterministic, side-effect free, and independently testable. Exist
 Routing and evidence acceptance are separate decisions:
 
 1. `casual` and `general` never query local sources. They go directly to Ollama with general-assistant instructions.
-2. `liveMac` uses fresh system providers and does not search the source index. If a live capability is unavailable, MacBrain returns a bounded explanation rather than substituting stale indexed material.
+2. `liveMac` uses fresh system providers and does not search the source index. If a live capability is unavailable, NotchBrain returns a bounded explanation rather than substituting stale indexed material.
 3. `explicitLocal` uses hybrid lexical, semantic, and graph retrieval from only connected sources.
 4. `implicitLocal` first runs a cheap lexical candidate check. Hybrid retrieval is allowed only when lexical evidence passes an absolute relevance gate. Semantic rank alone cannot activate local evidence.
 5. `restricted` returns the existing policy response without querying sources or Ollama.
 
 Retrieved evidence must pass an `EvidenceAcceptancePolicy` before it enters a prompt. Acceptance uses query-term coverage, lexical match quality, source diversity, and configured minimum scores. Rank position by itself is never treated as relevance. Empty, weak, or contradictory evidence is discarded.
 
-If accepted evidence is present, the model receives a bounded evidence context and must cite claims. If the model omits or invents citations, MacBrain returns a short, human-readable limitation with at most three concise excerpts. It must not render raw source files, HTML pages, generated code, or an unbounded evidence dump.
+If accepted evidence is present, the model receives a bounded evidence context and must cite claims. If the model omits or invents citations, NotchBrain returns a short, human-readable limitation with at most three concise excerpts. It must not render raw source files, HTML pages, generated code, or an unbounded evidence dump.
 
 ## Conversation Context
 

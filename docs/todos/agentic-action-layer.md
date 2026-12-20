@@ -2,13 +2,13 @@
 
 ## Decision
 
-MacBrain should become a local agentic layer for a user's Mac: it can understand a request, inspect permitted local context, propose a concrete action, and carry it out only within the user's approved scope. Examples include opening an app or file, revealing a source in Finder, creating a Calendar event, drafting an email, or running a narrowly-defined Git workflow.
+NotchBrain should become a local agentic layer for a user's Mac: it can understand a request, inspect permitted local context, propose a concrete action, and carry it out only within the user's approved scope. Examples include opening an app or file, revealing a source in Finder, creating a Calendar event, drafting an email, or running a narrowly-defined Git workflow.
 
 This is **post-MVP Phase 6 — Controlled Action Layer** in the [post-MVP roadmap](../superpowers/plans/2026-08-23-notch-brain-post-mvp.md). It is not the MVP's Phase 06, which remains retrieval and citations.
 
 ## Why Phase 6
 
-Agentic actions must come after MacBrain can reliably retrieve grounded evidence, cite it, maintain explicit permissions, and recover safely from failures. An agent that acts before its context is dependable is unsafe and difficult to trust.
+Agentic actions must come after NotchBrain can reliably retrieve grounded evidence, cite it, maintain explicit permissions, and recover safely from failures. An agent that acts before its context is dependable is unsafe and difficult to trust.
 
 Required preceding work:
 

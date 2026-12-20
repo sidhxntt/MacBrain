@@ -63,7 +63,7 @@ for manual testing in the running app after the **test** folder reports
 
 Then delete `temp_3.md`, choose **Sync now**, and repeat the question.
 
-**Anticipated result:** MacBrain says the local evidence does not establish a
+**Anticipated result:** NotchBrain says the local evidence does not establish a
 sync marker; it must not cite the deleted file.
 
 ## Release gate

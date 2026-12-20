@@ -1,0 +1,1660 @@
+import Foundation
+import OSLog
+import SQLite3
+
+enum DatabaseWriteFailurePoint: Sendable { case afterDocument }
+enum SourceGenerationFailurePoint: Sendable { case afterDocuments }
+
+enum NotchBrainDatabaseError: LocalizedError, Equatable, Sendable {
+    case openFailed(String)
+    case sqlite(String)
+    case unsupportedSchema(Int)
+    case injectedFailure
+
+    var errorDescription: String? {
+        switch self {
+        case .openFailed(let message), .sqlite(let message): message
+        case .unsupportedSchema(let version): "This NotchBrain database uses unsupported schema version \(version)."
+        case .injectedFailure: "Database write intentionally interrupted."
+        }
+    }
+}
+
+struct DatabaseSourceRevisionState: Sendable {
+    let records: [ConnectorRecord]
+    let health: [ConnectorIndexHealth]
+}
+
+actor NotchBrainDatabase: VectorStore {
+    static let currentSchemaVersion = 13
+
+    private let logger = Logger(subsystem: "com.macbrain.app", category: "connector-index")
+    private let connection: SQLiteConnection
+    private(set) var schemaVersion = 0
+
+    init() throws {
+        try self.init(url: NotchBrainDatabase.defaultURL())
+    }
+
+    init(url: URL) throws {
+        connection = try SQLiteConnection(url: url)
+    }
+
+    func migrate() throws {
+        let current = try connection.integer("PRAGMA user_version")
+        guard current <= Self.currentSchemaVersion else {
+            throw NotchBrainDatabaseError.unsupportedSchema(current)
+        }
+
+        for migration in migrations where migration.version > current {
+            try connection.transaction {
+                for statement in migration.statements {
+                    try connection.execute(statement)
+                }
+                try connection.execute("PRAGMA user_version = \(migration.version)")
+                try connection.execute(
+                    "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+                    [.integer(migration.version), .double(Date.now.timeIntervalSince1970)]
+                )
+            }
+        }
+        schemaVersion = try connection.integer("PRAGMA user_version")
+    }
+
+    func save(source: StoredSource) throws {
+        try ensureMigrated()
+        try connection.execute(
+            """
+            INSERT INTO sources(id, kind, display_name, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, display_name = excluded.display_name, updated_at = excluded.updated_at
+            """,
+            [.text(source.id.uuidString), .text(source.kind), .text(source.displayName), .double(source.createdAt.timeIntervalSince1970), .double(source.updatedAt.timeIntervalSince1970)]
+        )
+    }
+
+    func save(connectorRecord: ConnectorRecord) throws {
+        try save(
+            source: StoredSource(
+                id: connectorRecord.id,
+                kind: connectorRecord.kind.rawValue,
+                displayName: connectorRecord.displayName,
+                updatedAt: connectorRecord.lastSuccessfulSync ?? .now
+            )
+        )
+        try connection.execute(
+            "INSERT INTO source_records(source_id, record_json) VALUES (?, ?) ON CONFLICT(source_id) DO UPDATE SET record_json = excluded.record_json",
+            [.text(connectorRecord.id.uuidString), .blob(try JSONEncoder().encode(connectorRecord))]
+        )
+    }
+
+    func connectorRecord(id: UUID) throws -> ConnectorRecord? {
+        try ensureMigrated()
+        guard let row = try connection.row("SELECT record_json FROM source_records WHERE source_id = ?", [.text(id.uuidString)]) else { return nil }
+        return try JSONDecoder().decode(ConnectorRecord.self, from: row.data("record_json"))
+    }
+
+    func allConnectorRecords() throws -> [ConnectorRecord] {
+        try ensureMigrated()
+        return try connection.rows(
+            "SELECT record_json FROM source_records ORDER BY source_id"
+        ).map { row in
+            try JSONDecoder().decode(ConnectorRecord.self, from: row.data("record_json"))
+        }
+    }
+
+    func save(indexHealth: ConnectorIndexHealth) throws {
+        try ensureMigrated()
+        try connection.execute(
+            """
+            INSERT INTO source_index_state(
+                source_id, document_count, chunk_count, content_revision,
+                initial_sync_completed, last_successful_sync, last_verified_at, last_error
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source_id) DO UPDATE SET
+                document_count = excluded.document_count,
+                chunk_count = excluded.chunk_count,
+                content_revision = excluded.content_revision,
+                initial_sync_completed = excluded.initial_sync_completed,
+                last_successful_sync = excluded.last_successful_sync,
+                last_verified_at = excluded.last_verified_at,
+                last_error = excluded.last_error
+            """,
+            indexHealth.bindings
+        )
+    }
+
+    func indexHealth(sourceID: UUID) throws -> ConnectorIndexHealth? {
+        try ensureMigrated()
+        guard let row = try connection.row(
+            """
+            SELECT source_id, document_count, chunk_count, content_revision,
+                   initial_sync_completed, last_successful_sync, last_verified_at, last_error
+            FROM source_index_state WHERE source_id = ?
+            """,
+            [.text(sourceID.uuidString)]
+        ) else { return nil }
+        return try ConnectorIndexHealth(row: row)
+    }
+
+    func allIndexHealth() throws -> [UUID: ConnectorIndexHealth] {
+        try ensureMigrated()
+        let rows = try connection.rows(
+            """
+            SELECT source_id, document_count, chunk_count, content_revision,
+                   initial_sync_completed, last_successful_sync, last_verified_at, last_error
+            FROM source_index_state
+            """
+        )
+        return Dictionary(uniqueKeysWithValues: try rows.map { row in
+            let health = try ConnectorIndexHealth(row: row)
+            return (health.sourceID, health)
+        })
+    }
+
+    func sourceRevisionState() throws -> DatabaseSourceRevisionState {
+        try ensureMigrated()
+        return DatabaseSourceRevisionState(
+            records: try allConnectorRecords(),
+            health: Array(try allIndexHealth().values)
+        )
+    }
+
+    func verifiedIndexHealth(sourceID: UUID) throws -> ConnectorIndexHealth? {
+        try ensureMigrated()
+        guard let health = try indexHealth(sourceID: sourceID), health.isSearchable else {
+            return nil
+        }
+        let counts = try sourceIndexCounts(sourceID: sourceID)
+        guard counts.documentCount == health.documentCount,
+              counts.chunkCount == health.chunkCount,
+              counts.ftsCount == counts.chunkCount else {
+            return nil
+        }
+        return health
+    }
+
+    func sourceIndexIsIntact(sourceID: UUID, expectedDocumentCount: Int) throws -> Bool {
+        try ensureMigrated()
+        let counts = try sourceIndexCounts(sourceID: sourceID)
+        return counts.documentCount == expectedDocumentCount
+            && counts.ftsCount == counts.chunkCount
+    }
+
+    func setMetadata(_ key: String, value: String) throws {
+        try ensureMigrated()
+        try connection.execute(
+            "INSERT INTO app_metadata(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [.text(key), .text(value)]
+        )
+    }
+
+    func metadata(_ key: String) throws -> String? {
+        try ensureMigrated()
+        return try connection.row(
+            "SELECT value FROM app_metadata WHERE key = ?",
+            [.text(key)]
+        )?.text("value")
+    }
+
+    func commitSourceGeneration(
+        record: ConnectorRecord,
+        documents: [StoredDocument],
+        health: ConnectorIndexHealth,
+        failurePoint: SourceGenerationFailurePoint? = nil
+    ) throws -> ConnectorIndexHealth {
+        try ensureMigrated()
+        guard record.id == health.sourceID,
+              documents.allSatisfy({ $0.sourceID == record.id }) else {
+            throw NotchBrainDatabaseError.sqlite("A source generation contained mismatched source identifiers.")
+        }
+
+        var committedHealth = health
+        try connection.transaction {
+            // The parent row must exist before documents can satisfy their
+            // foreign key. The transaction still rolls this write back with
+            // the generation if any subsequent verification fails.
+            try save(
+                source: StoredSource(
+                    id: record.id,
+                    kind: record.kind.rawValue,
+                    displayName: record.displayName,
+                    updatedAt: record.lastSuccessfulSync ?? .now
+                )
+            )
+            try replaceSourceDocumentsInTransaction(sourceID: record.id, documents: documents)
+            if failurePoint == .afterDocuments {
+                throw NotchBrainDatabaseError.injectedFailure
+            }
+
+            let sourceBinding: [SQLiteValue] = [.text(record.id.uuidString)]
+            let documentCount = try connection.integer(
+                "SELECT COUNT(*) FROM documents WHERE source_id = ? AND is_deleted = 0",
+                sourceBinding
+            )
+            let chunkCount = try connection.integer(
+                """
+                SELECT COUNT(*)
+                FROM chunks c
+                JOIN documents d ON d.id = c.document_id
+                WHERE c.source_id = ? AND c.is_deleted = 0 AND d.is_deleted = 0
+                """,
+                sourceBinding
+            )
+            let ftsCount = try connection.integer(
+                """
+                SELECT COUNT(*)
+                FROM chunks c
+                JOIN documents d ON d.id = c.document_id
+                JOIN chunks_fts_content f ON f.c0 = c.id
+                WHERE c.source_id = ? AND c.is_deleted = 0 AND d.is_deleted = 0
+                """,
+                sourceBinding
+            )
+            guard ftsCount == chunkCount else {
+                throw NotchBrainDatabaseError.sqlite(
+                    "The source index verification found \(chunkCount) chunks but \(ftsCount) search rows."
+                )
+            }
+
+            committedHealth.documentCount = documentCount
+            committedHealth.chunkCount = chunkCount
+
+            var committedRecord = record
+            committedRecord.documentCount = documentCount
+            try save(connectorRecord: committedRecord)
+            try save(indexHealth: committedHealth)
+        }
+        return committedHealth
+    }
+
+    /// Commits a file-backed generation from its changed documents and the
+    /// complete set of external IDs observed by the scan. Unchanged document
+    /// bodies stay in SQLite and are never decoded into application memory.
+    func commitReconciledSourceGeneration(
+        record: ConnectorRecord,
+        changedDocuments: [StoredDocument],
+        presentExternalIDs: [String],
+        health: ConnectorIndexHealth
+    ) throws -> ConnectorIndexHealth {
+        try ensureMigrated()
+        guard record.id == health.sourceID,
+              changedDocuments.allSatisfy({ $0.sourceID == record.id }) else {
+            throw NotchBrainDatabaseError.sqlite("A reconciled source generation contained mismatched source identifiers.")
+        }
+
+        let presentIDs = Set(presentExternalIDs)
+        var changedByExternalID: [String: StoredDocument] = [:]
+        for document in changedDocuments {
+            changedByExternalID[document.externalID] = document
+        }
+        guard Set(changedByExternalID.keys).isSubset(of: presentIDs) else {
+            throw NotchBrainDatabaseError.sqlite("A reconciled source generation changed a document that was not present in the completed scan.")
+        }
+
+        var committedHealth = health
+        let reconciliationStartedAt = Date.now
+        try connection.transaction {
+            try save(
+                source: StoredSource(
+                    id: record.id,
+                    kind: record.kind.rawValue,
+                    displayName: record.displayName,
+                    updatedAt: record.lastSuccessfulSync ?? .now
+                )
+            )
+
+            let existingRows = try connection.rows(
+                "SELECT id, external_id, content_hash, created_at, modified_at, metadata FROM documents WHERE source_id = ? AND is_deleted = 0",
+                [.text(record.id.uuidString)]
+            )
+            let existingByExternalID = Dictionary(
+                uniqueKeysWithValues: try existingRows.map { row in
+                    (try row.text("external_id"), ExistingSourceDocument(
+                        id: try row.text("id"),
+                        contentHash: try row.text("content_hash"),
+                        createdAt: row.optionalDate("created_at"),
+                        modifiedAt: row.optionalDate("modified_at"),
+                        metadata: row.stringDictionary("metadata")
+                    ))
+                }
+            )
+
+            let removed = existingByExternalID
+                .filter { presentIDs.contains($0.key) == false }
+                .map(\.value)
+            let changed = changedByExternalID.values.filter { document in
+                guard let existing = existingByExternalID[document.externalID] else {
+                    return true
+                }
+                return Self.requiresDocumentReplacement(existing: existing, incoming: document)
+            }
+            logger.notice(
+                "Reconcile plan: \(record.kind.rawValue, privacy: .public), changed \(changed.count, privacy: .public), removed \(removed.count, privacy: .public), present \(presentIDs.count, privacy: .public), elapsed_ms \(Int(Date.now.timeIntervalSince(reconciliationStartedAt) * 1_000), privacy: .public)"
+            )
+
+            try deleteSourceDocuments(
+                removed + changed.compactMap { existingByExternalID[$0.externalID] }
+            )
+            let deletionFinishedAt = Date.now
+            logger.notice(
+                "Reconcile deletion complete: \(record.kind.rawValue, privacy: .public), elapsed_ms \(Int(deletionFinishedAt.timeIntervalSince(reconciliationStartedAt) * 1_000), privacy: .public)"
+            )
+            try insertSourceDocuments(changed)
+            let insertionFinishedAt = Date.now
+            logger.notice(
+                "Reconcile insertion complete: \(record.kind.rawValue, privacy: .public), elapsed_ms \(Int(insertionFinishedAt.timeIntervalSince(deletionFinishedAt) * 1_000), privacy: .public)"
+            )
+
+            let counts = try sourceIndexCounts(sourceID: record.id)
+            guard counts.ftsCount == counts.chunkCount else {
+                throw NotchBrainDatabaseError.sqlite(
+                    "The source index verification found \(counts.chunkCount) chunks but \(counts.ftsCount) search rows."
+                )
+            }
+
+            committedHealth.documentCount = counts.documentCount
+            committedHealth.chunkCount = counts.chunkCount
+            committedHealth.contentRevision = try sourceContentRevision(sourceID: record.id)
+
+            var committedRecord = record
+            committedRecord.documentCount = counts.documentCount
+            try save(connectorRecord: committedRecord)
+            try save(indexHealth: committedHealth)
+        }
+        logger.notice(
+            "Reconcile verified: \(record.kind.rawValue, privacy: .public), documents \(committedHealth.documentCount, privacy: .public), chunks \(committedHealth.chunkCount, privacy: .public), elapsed_ms \(Int(Date.now.timeIntervalSince(reconciliationStartedAt) * 1_000), privacy: .public)"
+        )
+        return committedHealth
+    }
+
+    func source(id: UUID) throws -> StoredSource? {
+        try ensureMigrated()
+        guard let row = try connection.row("SELECT id, kind, display_name, created_at, updated_at FROM sources WHERE id = ?", [.text(id.uuidString)]) else { return nil }
+        return StoredSource(
+            id: try row.uuid("id"),
+            kind: try row.text("kind"),
+            displayName: try row.text("display_name"),
+            createdAt: try row.date("created_at"),
+            updatedAt: try row.date("updated_at")
+        )
+    }
+
+    func remove(sourceID: UUID) throws {
+        try ensureMigrated()
+        try connection.transaction {
+            // FTS5 virtual tables do not participate in SQLite foreign-key
+            // cascades. Remove their rows before the source cascade removes the
+            // chunks they reference, so deleted source text is not retained.
+            try connection.execute(
+                """
+                DELETE FROM chunks_fts
+                WHERE rowid IN (
+                    SELECT f.id
+                    FROM chunks c
+                    JOIN documents d ON d.id = c.document_id
+                    JOIN chunks_fts_content f ON f.c0 = c.id
+                    WHERE d.source_id = ?
+                )
+                """,
+                [.text(sourceID.uuidString)]
+            )
+            try connection.execute("DELETE FROM sources WHERE id = ?", [.text(sourceID.uuidString)])
+        }
+    }
+
+    func replace(
+        document: StoredDocument,
+        chunks: [StoredChunk],
+        embeddings: [StoredEmbedding],
+        failurePoint: DatabaseWriteFailurePoint? = nil
+    ) throws {
+        try ensureMigrated()
+        try connection.transaction {
+            let oldChunkIDs = try connection.rows("SELECT id FROM chunks WHERE document_id = ?", [.text(document.id.uuidString)])
+                .compactMap { try? $0.text("id") }
+            for chunkID in oldChunkIDs {
+                try deleteGraphFacts(provenanceChunkID: chunkID)
+                try deleteFTSRow(chunkID: chunkID)
+            }
+            try connection.execute("DELETE FROM chunks WHERE document_id = ?", [.text(document.id.uuidString)])
+
+            try connection.execute(
+                """
+                INSERT INTO documents(id, source_id, external_id, title, text, source_label, content_hash, created_at, modified_at, is_deleted, metadata)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET source_id = excluded.source_id, external_id = excluded.external_id, title = excluded.title,
+                    text = excluded.text, source_label = excluded.source_label, content_hash = excluded.content_hash,
+                    created_at = excluded.created_at, modified_at = excluded.modified_at, is_deleted = excluded.is_deleted, metadata = excluded.metadata
+                """,
+                document.bindings
+            )
+            if failurePoint == .afterDocument { throw NotchBrainDatabaseError.injectedFailure }
+
+            for chunk in chunks {
+                try connection.execute(
+                    "INSERT INTO chunks(id, document_id, source_id, text, start_offset, end_offset, page_number, line_start, line_end, is_deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                    chunk.bindings
+                )
+                try connection.execute(
+                    "INSERT INTO chunks_fts(chunk_id, normalized_text) VALUES (?, ?)",
+                    [.text(chunk.id.uuidString), .text(searchableText(for: chunk, document: document))]
+                )
+            }
+            for embedding in embeddings { try insert(embedding) }
+        }
+    }
+
+    func replaceSourceDocuments(sourceID: UUID, documents: [StoredDocument]) throws {
+        try ensureMigrated()
+        try connection.transaction {
+            try replaceSourceDocumentsInTransaction(sourceID: sourceID, documents: documents)
+        }
+    }
+
+    /// Merges a connector batch without rebuilding its unchanged documents and
+    /// FTS rows. Batched connectors call this for every changed page so their
+    /// terminal page never has to rewrite an entire large source.
+    func upsertSourceDocuments(sourceID: UUID, documents: [StoredDocument]) throws {
+        try ensureMigrated()
+        guard !documents.isEmpty else { return }
+        try connection.transaction {
+            let existingRows = try connection.rows(
+                "SELECT id, external_id, content_hash, created_at, modified_at, metadata FROM documents WHERE source_id = ?",
+                [.text(sourceID.uuidString)]
+            )
+            let existingByExternalID = Dictionary(
+                uniqueKeysWithValues: try existingRows.map { row in
+                    (try row.text("external_id"), ExistingSourceDocument(
+                        id: try row.text("id"),
+                        contentHash: try row.text("content_hash"),
+                        createdAt: row.optionalDate("created_at"),
+                        modifiedAt: row.optionalDate("modified_at"),
+                        metadata: row.stringDictionary("metadata")
+                    ))
+                }
+            )
+            let changed = documents.filter { document in
+                guard let existing = existingByExternalID[document.externalID] else { return true }
+                return existing.contentHash != document.contentHash
+                    || existing.createdAt != document.createdAt
+                    || existing.modifiedAt != document.modifiedAt
+                    || existing.metadata != document.metadata
+            }
+
+            for document in changed {
+                if let existing = existingByExternalID[document.externalID] {
+                    let chunkIDs = try connection.rows("SELECT id FROM chunks WHERE document_id = ?", [.text(existing.id)])
+                        .compactMap { try? $0.text("id") }
+                    for chunkID in chunkIDs {
+                        try deleteGraphFacts(provenanceChunkID: chunkID)
+                        try deleteFTSRow(chunkID: chunkID)
+                    }
+                    try connection.execute("DELETE FROM documents WHERE id = ?", [.text(existing.id)])
+                }
+
+                try connection.execute(
+                    "INSERT INTO documents(id, source_id, external_id, title, text, source_label, content_hash, created_at, modified_at, is_deleted, metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    document.bindings
+                )
+                for chunk in DocumentChunker().chunks(for: document) {
+                    try connection.execute(
+                        "INSERT INTO chunks(id, document_id, source_id, text, start_offset, end_offset, page_number, line_start, line_end, is_deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                        chunk.bindings
+                    )
+                    try connection.execute(
+                        "INSERT INTO chunks_fts(chunk_id, normalized_text) VALUES (?, ?)",
+                        [.text(chunk.id.uuidString), .text(searchableText(for: chunk, document: document))]
+                    )
+                }
+            }
+        }
+    }
+
+    func document(id: UUID) throws -> StoredDocument? {
+        try ensureMigrated()
+        guard let row = try connection.row("SELECT id, source_id, external_id, title, text, source_label, content_hash, created_at, modified_at, is_deleted, metadata FROM documents WHERE id = ?", [.text(id.uuidString)]) else { return nil }
+        return try StoredDocument(row: row)
+    }
+
+    func documents(sourceID: UUID) throws -> [StoredDocument] {
+        try ensureMigrated()
+        return try connection.rows(
+            """
+            SELECT id, source_id, external_id, title, text, source_label, content_hash,
+                   created_at, modified_at, is_deleted, metadata
+            FROM documents
+            WHERE source_id = ? AND is_deleted = 0
+            ORDER BY external_id
+            """,
+            [.text(sourceID.uuidString)]
+        ).map(StoredDocument.init(row:))
+    }
+
+    func documentCount(sourceIDs: Set<UUID>) throws -> Int {
+        try ensureMigrated()
+        guard !sourceIDs.isEmpty else { return 0 }
+        let orderedSourceIDs = sourceIDs.sorted { $0.uuidString < $1.uuidString }
+        let placeholders = Array(repeating: "?", count: orderedSourceIDs.count)
+            .joined(separator: ",")
+        return try connection.integer(
+            "SELECT COUNT(*) FROM documents WHERE is_deleted = 0 AND source_id IN (\(placeholders))",
+            orderedSourceIDs.map { .text($0.uuidString) }
+        )
+    }
+
+    func documents(
+        sourceIDs: Set<UUID>,
+        ascending: Bool,
+        limit: Int
+    ) throws -> [StoredDocument] {
+        try ensureMigrated()
+        guard !sourceIDs.isEmpty else { return [] }
+        let orderedSourceIDs = sourceIDs.sorted { $0.uuidString < $1.uuidString }
+        let placeholders = Array(repeating: "?", count: orderedSourceIDs.count)
+            .joined(separator: ",")
+        let direction = ascending ? "ASC" : "DESC"
+        let rows = try connection.rows(
+            """
+            SELECT id, source_id, external_id, title, text, source_label, content_hash,
+                   created_at, modified_at, is_deleted, metadata
+            FROM documents
+            WHERE is_deleted = 0 AND source_id IN (\(placeholders))
+            ORDER BY COALESCE(modified_at, created_at, 0) \(direction), external_id ASC
+            LIMIT ?
+            """,
+            orderedSourceIDs.map { .text($0.uuidString) }
+                + [.integer(min(max(limit, 1), 100))]
+        )
+        return try rows.map(StoredDocument.init(row:))
+    }
+
+    func documents(
+        sourceIDs: Set<UUID>,
+        metadataDateKey: String,
+        after: Date?,
+        metadataEquals: [String: String],
+        ascending: Bool,
+        limit: Int
+    ) throws -> [StoredDocument] {
+        try ensureMigrated()
+        guard !sourceIDs.isEmpty else { return [] }
+        guard Self.isSafeMetadataKey(metadataDateKey),
+              metadataEquals.keys.allSatisfy(Self.isSafeMetadataKey) else {
+            throw NotchBrainDatabaseError.sqlite("A structured source query used an invalid metadata key.")
+        }
+
+        let orderedSourceIDs = sourceIDs.sorted { $0.uuidString < $1.uuidString }
+        let placeholders = Array(repeating: "?", count: orderedSourceIDs.count)
+            .joined(separator: ",")
+        let datePath = "$.\(metadataDateKey)"
+        let dateExpression = "json_extract(CAST(metadata AS TEXT), ?)"
+        var predicates = [
+            "is_deleted = 0",
+            "source_id IN (\(placeholders))",
+            "\(dateExpression) IS NOT NULL",
+            "\(dateExpression) != ''",
+        ]
+        var bindings = orderedSourceIDs.map { SQLiteValue.text($0.uuidString) }
+        bindings.append(.text(datePath))
+        bindings.append(.text(datePath))
+        if let after {
+            predicates.append("\(dateExpression) > ?")
+            bindings.append(.text(datePath))
+            bindings.append(.text(after.ISO8601Format()))
+        }
+        for (key, value) in metadataEquals.sorted(by: { $0.key < $1.key }) {
+            predicates.append("json_extract(CAST(metadata AS TEXT), ?) = ?")
+            bindings.append(.text("$.\(key)"))
+            bindings.append(.text(value))
+        }
+        let direction = ascending ? "ASC" : "DESC"
+        bindings.append(.text(datePath))
+        bindings.append(.integer(min(max(limit, 1), 100)))
+
+        let rows = try connection.rows(
+            """
+            SELECT id, source_id, external_id, title, text, source_label, content_hash,
+                   created_at, modified_at, is_deleted, metadata
+            FROM documents
+            WHERE \(predicates.joined(separator: " AND "))
+            ORDER BY \(dateExpression) \(direction), external_id ASC
+            LIMIT ?
+            """,
+            bindings
+        )
+        return try rows.map(StoredDocument.init(row:))
+    }
+
+    func searchChunks(
+        matching query: String,
+        limit: Int = 10,
+        matchAllTerms: Bool = true,
+        sourceIDs: Set<UUID>? = nil
+    ) throws -> [StoredChunk] {
+        try ensureMigrated()
+        if sourceIDs?.isEmpty == true { return [] }
+        let expression = matchAllTerms ? query.searchExpression : query.broadSearchExpression
+        guard !expression.isEmpty else { return [] }
+        let orderedSourceIDs = sourceIDs?.sorted { $0.uuidString < $1.uuidString } ?? []
+        let sourceClause = orderedSourceIDs.isEmpty
+            ? ""
+            : " AND c.source_id IN (\(Array(repeating: "?", count: orderedSourceIDs.count).joined(separator: ",")))"
+        let rows = try connection.rows(
+            """
+            SELECT c.id, c.document_id, c.source_id, c.text, c.start_offset, c.end_offset, c.page_number, c.line_start, c.line_end
+            FROM chunks_fts
+            JOIN chunks c ON c.id = chunks_fts.chunk_id
+            WHERE chunks_fts MATCH ? AND c.is_deleted = 0\(sourceClause)
+            ORDER BY rank
+            LIMIT ?
+            """,
+            [.text(expression)]
+                + orderedSourceIDs.map { .text($0.uuidString) }
+                + [.integer(limit)]
+        )
+        return try rows.map(StoredChunk.init(row:))
+    }
+
+    func searchDocuments(
+        matching query: String,
+        limit: Int = 5,
+        sourceIDs: Set<UUID>? = nil
+    ) throws -> [StoredDocument] {
+        try ensureMigrated()
+        if sourceIDs?.isEmpty == true { return [] }
+        let expression = query.searchExpression
+        guard !expression.isEmpty else { return [] }
+        let orderedSourceIDs = sourceIDs?.sorted { $0.uuidString < $1.uuidString } ?? []
+        let sourceClause = orderedSourceIDs.isEmpty
+            ? ""
+            : " AND d.source_id IN (\(Array(repeating: "?", count: orderedSourceIDs.count).joined(separator: ",")))"
+        let rows = try connection.rows(
+            """
+            SELECT d.id, d.source_id, d.external_id, d.title, d.text, d.source_label, d.content_hash,
+                   d.created_at, d.modified_at, d.is_deleted, d.metadata
+            FROM chunks_fts
+            JOIN chunks c ON c.id = chunks_fts.chunk_id
+            JOIN documents d ON d.id = c.document_id
+            WHERE chunks_fts MATCH ? AND c.is_deleted = 0 AND d.is_deleted = 0\(sourceClause)
+            ORDER BY rank
+            LIMIT ?
+            """,
+            [.text(expression)]
+                + orderedSourceIDs.map { .text($0.uuidString) }
+                + [.integer(limit)]
+        )
+        return try rows.map(StoredDocument.init(row:))
+    }
+
+    func upsert(_ embedding: StoredEmbedding) throws {
+        try ensureMigrated()
+        try insert(embedding)
+    }
+
+    func nearest(to vector: [Float], limit: Int) throws -> [UUID] {
+        try nearestChunks(to: vector, limit: limit).map(\.id)
+    }
+
+    func nearestChunks(
+        to vector: [Float],
+        limit: Int,
+        sourceIDs: Set<UUID>? = nil
+    ) throws -> [StoredChunk] {
+        try ensureMigrated()
+        guard !vector.isEmpty, sourceIDs?.isEmpty != true else { return [] }
+        let orderedSourceIDs = sourceIDs?.sorted { $0.uuidString < $1.uuidString } ?? []
+        let sourceClause = orderedSourceIDs.isEmpty
+            ? ""
+            : " WHERE c.source_id IN (\(Array(repeating: "?", count: orderedSourceIDs.count).joined(separator: ",")))"
+        let embeddings = try connection.rows(
+            "SELECT e.chunk_id, e.vector FROM embeddings e JOIN chunks c ON c.id = e.chunk_id\(sourceClause)",
+            orderedSourceIDs.map { .text($0.uuidString) }
+        )
+        let scored = try embeddings.compactMap { row -> (UUID, Double)? in
+            let chunkID = try row.uuid("chunk_id")
+            let stored = try JSONDecoder().decode([Float].self, from: try row.data("vector"))
+            return (chunkID, cosineSimilarity(vector, stored))
+        }
+        let bestIDs = scored.sorted { $0.1 > $1.1 }.prefix(limit).map(\.0)
+        return try bestIDs.compactMap { id in
+            guard let row = try connection.row("SELECT id, document_id, source_id, text, start_offset, end_offset, page_number, line_start, line_end FROM chunks WHERE id = ? AND is_deleted = 0", [.text(id.uuidString)]) else { return nil }
+            return try StoredChunk(row: row)
+        }
+    }
+
+    /// Returns a small, secondary evidence set that shares an extracted entity with direct matches.
+    /// Direct FTS/vector candidates remain primary; this becomes useful after graph extraction runs.
+    func graphRelatedChunks(
+        to chunkIDs: [UUID],
+        limit: Int = 4,
+        sourceIDs: Set<UUID>? = nil
+    ) throws -> [StoredChunk] {
+        try ensureMigrated()
+        guard !chunkIDs.isEmpty, sourceIDs?.isEmpty != true else { return [] }
+        let placeholders = Array(repeating: "?", count: chunkIDs.count).joined(separator: ",")
+        let orderedSourceIDs = sourceIDs?.sorted { $0.uuidString < $1.uuidString } ?? []
+        let sourceClause = orderedSourceIDs.isEmpty
+            ? ""
+            : " AND c.source_id IN (\(Array(repeating: "?", count: orderedSourceIDs.count).joined(separator: ",")))"
+        let rows = try connection.rows(
+            """
+            SELECT DISTINCT c.id, c.document_id, c.source_id, c.text, c.start_offset, c.end_offset, c.page_number, c.line_start, c.line_end
+            FROM mentions seed
+            JOIN mentions related ON related.entity_id = seed.entity_id
+            JOIN chunks c ON c.id = related.chunk_id
+            JOIN documents d ON d.id = c.document_id
+            WHERE seed.chunk_id IN (\(placeholders))
+              AND c.is_deleted = 0 AND d.is_deleted = 0
+              \(sourceClause)
+            LIMIT ?
+            """,
+            chunkIDs.map { .text($0.uuidString) }
+                + orderedSourceIDs.map { .text($0.uuidString) }
+                + [.integer(limit)]
+        )
+        return try rows.map(StoredChunk.init(row:))
+    }
+
+    func remove(chunkID: UUID) throws {
+        try ensureMigrated()
+        try connection.transaction {
+            try deleteGraphFacts(provenanceChunkID: chunkID.uuidString)
+            try connection.execute("DELETE FROM embeddings WHERE chunk_id = ?", [.text(chunkID.uuidString)])
+            try deleteFTSRow(chunkID: chunkID.uuidString)
+            try connection.execute("DELETE FROM chunks WHERE id = ?", [.text(chunkID.uuidString)])
+        }
+    }
+
+    func save(conversation: StoredConversation, messages: [StoredMessage]) throws {
+        try ensureMigrated()
+        try connection.transaction {
+            try connection.execute(
+                """
+                INSERT INTO conversations(id, title, greeting, model_identifier, created_at, updated_at, is_archived, is_pinned)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET title = excluded.title, greeting = excluded.greeting, model_identifier = excluded.model_identifier, updated_at = excluded.updated_at, is_archived = excluded.is_archived, is_pinned = excluded.is_pinned
+                """,
+                [.text(conversation.id.uuidString), .text(conversation.title), .text(conversation.greeting), .text(conversation.modelIdentifier), .double(conversation.createdAt.timeIntervalSince1970), .double(conversation.updatedAt.timeIntervalSince1970), .integer(conversation.isArchived ? 1 : 0), .integer(conversation.isPinned ? 1 : 0)]
+            )
+            try connection.execute("DELETE FROM messages WHERE conversation_id = ?", [.text(conversation.id.uuidString)])
+            for message in messages { try insert(message) }
+        }
+    }
+
+    func conversation(id: UUID) throws -> StoredConversation? {
+        try ensureMigrated()
+        guard let row = try connection.row("SELECT id, title, greeting, model_identifier, created_at, updated_at, is_archived, is_pinned FROM conversations WHERE id = ?", [.text(id.uuidString)]) else { return nil }
+        return try StoredConversation(row: row)
+    }
+
+    func conversations() throws -> [StoredConversation] {
+        try ensureMigrated()
+        return try connection.rows("SELECT id, title, greeting, model_identifier, created_at, updated_at, is_archived, is_pinned FROM conversations ORDER BY updated_at DESC").map(StoredConversation.init(row:))
+    }
+
+    func messages(conversationID: UUID) throws -> [StoredMessage] {
+        try ensureMigrated()
+        return try connection.rows(
+            "SELECT id, conversation_id, role, text, created_at, grounding_source_ids FROM messages WHERE conversation_id = ? ORDER BY created_at",
+            [.text(conversationID.uuidString)]
+        ).map(StoredMessage.init(row:))
+    }
+
+    func cachedResponse(for key: String) throws -> String? {
+        try ensureMigrated()
+        guard let row = try connection.row(
+            "SELECT response FROM response_cache WHERE cache_key = ?",
+            [.text(key)]
+        ) else { return nil }
+        try connection.execute(
+            "UPDATE response_cache SET accessed_at = ? WHERE cache_key = ?",
+            [.double(Date.now.timeIntervalSince1970), .text(key)]
+        )
+        return try row.text("response")
+    }
+
+    func saveCachedResponse(_ response: String, key: String, model: String, sourceRevision: String) throws {
+        try ensureMigrated()
+        let now = Date.now.timeIntervalSince1970
+        try connection.execute(
+            """
+            INSERT INTO response_cache(cache_key, response, model, source_revision, created_at, accessed_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(cache_key) DO UPDATE SET response = excluded.response, model = excluded.model,
+                source_revision = excluded.source_revision, accessed_at = excluded.accessed_at
+            """,
+            [.text(key), .text(response), .text(model), .text(sourceRevision), .double(now), .double(now)]
+        )
+        try connection.execute(
+            "DELETE FROM response_cache WHERE cache_key NOT IN (SELECT cache_key FROM response_cache ORDER BY accessed_at DESC LIMIT 500)"
+        )
+    }
+
+    func replaceConversations(_ conversations: [(conversation: StoredConversation, messages: [StoredMessage])]) throws {
+        try ensureMigrated()
+        try connection.transaction {
+            try connection.execute("DELETE FROM messages")
+            try connection.execute("DELETE FROM conversations")
+            for entry in conversations {
+                try insert(entry.conversation)
+                for message in entry.messages { try insert(message) }
+            }
+        }
+    }
+
+    func save(memory: StoredMemory) throws {
+        try ensureMigrated()
+        try connection.execute(
+            """
+            INSERT INTO memories(id, owner_id, text, created_at, updated_at) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET owner_id = excluded.owner_id, text = excluded.text, updated_at = excluded.updated_at
+            """,
+            [.text(memory.id.uuidString), .text(memory.ownerID), .text(memory.text), .double(memory.createdAt.timeIntervalSince1970), .double(memory.updatedAt.timeIntervalSince1970)]
+        )
+    }
+
+    func memories(ownerID: String) throws -> [StoredMemory] {
+        try ensureMigrated()
+        return try connection.rows("SELECT id, owner_id, text, created_at, updated_at FROM memories WHERE owner_id = ? ORDER BY created_at", [.text(ownerID)]).map {
+            StoredMemory(id: try $0.uuid("id"), ownerID: try $0.text("owner_id"), text: try $0.text("text"), createdAt: try $0.date("created_at"), updatedAt: try $0.date("updated_at"))
+        }
+    }
+
+    func remove(memoryID: UUID) throws {
+        try ensureMigrated()
+        try connection.execute("DELETE FROM memories WHERE id = ?", [.text(memoryID.uuidString)])
+    }
+
+    func removeAllMemories(ownerID: String) throws {
+        try ensureMigrated()
+        try connection.execute("DELETE FROM memories WHERE owner_id = ?", [.text(ownerID)])
+    }
+
+    func replaceGraph(for sourceID: UUID, entities: [StoredEntity], aliases: [String: UUID], mentions: [StoredMention], relationships: [StoredRelationship]) throws {
+        try ensureMigrated()
+        try connection.transaction {
+            let entityIDs = try connection.rows("SELECT id FROM entities WHERE source_id = ?", [.text(sourceID.uuidString)]).compactMap { try? $0.text("id") }
+            for entityID in entityIDs { try connection.execute("DELETE FROM entities WHERE id = ?", [.text(entityID)]) }
+            for entity in entities {
+                try connection.execute("INSERT INTO entities(id, source_id, type, name, created_at) VALUES (?, ?, ?, ?, ?)", [.text(entity.id.uuidString), .text(sourceID.uuidString), .text(entity.type), .text(entity.name), .double(entity.createdAt.timeIntervalSince1970)])
+            }
+            for (alias, entityID) in aliases { try connection.execute("INSERT INTO entity_aliases(entity_id, alias) VALUES (?, ?)", [.text(entityID.uuidString), .text(alias)]) }
+            for mention in mentions { try connection.execute("INSERT INTO mentions(id, entity_id, chunk_id, start_offset, end_offset, confidence) VALUES (?, ?, ?, ?, ?, ?)", [.text(mention.id.uuidString), .text(mention.entityID.uuidString), .text(mention.chunkID.uuidString), .integer(mention.startOffset), .integer(mention.endOffset), .double(mention.confidence)]) }
+            for relationship in relationships { try connection.execute("INSERT INTO relationships(id, from_entity_id, to_entity_id, type, provenance_chunk_id, confidence) VALUES (?, ?, ?, ?, ?, ?)", [.text(relationship.id.uuidString), .text(relationship.fromEntityID.uuidString), .text(relationship.toEntityID.uuidString), .text(relationship.type), relationship.provenanceChunkID.map { .text($0.uuidString) } ?? .null, .double(relationship.confidence)]) }
+        }
+    }
+
+    /// Stores independently inspectable, source-backed graph facts. Aliases below the
+    /// high-confidence threshold remain recorded but are never used for automatic lookup.
+    func save(graph mutation: GraphMutation) throws {
+        try ensureMigrated()
+        try connection.transaction {
+            for entity in mutation.entities {
+                try connection.execute("INSERT INTO entities(id, source_id, type, name, created_at, confidence) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, confidence = excluded.confidence", [.text(entity.id.uuidString), .text(entity.sourceID.uuidString), .text(entity.type.rawValue), .text(entity.name), .double(Date.now.timeIntervalSince1970), .double(entity.confidence)])
+            }
+            for alias in mutation.aliases { try connection.execute("INSERT INTO entity_aliases(entity_id, alias, confidence) VALUES (?, ?, ?) ON CONFLICT(entity_id, alias) DO UPDATE SET confidence = excluded.confidence", [.text(alias.entityID.uuidString), .text(alias.value), .double(alias.confidence)]) }
+            for mention in mutation.mentions { try connection.execute("INSERT INTO mentions(id, entity_id, chunk_id, start_offset, end_offset, confidence) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET confidence = excluded.confidence", [.text(mention.id.uuidString), .text(mention.entityID.uuidString), .text(mention.provenanceChunkID.uuidString), .integer(mention.startOffset), .integer(mention.endOffset), .double(mention.confidence)]) }
+            for relationship in mutation.relationships { try connection.execute("INSERT INTO relationships(id, from_entity_id, to_entity_id, type, provenance_chunk_id, confidence) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET confidence = excluded.confidence", [.text(relationship.id.uuidString), .text(relationship.fromEntityID.uuidString), .text(relationship.toEntityID.uuidString), .text(relationship.type.rawValue), .text(relationship.provenanceChunkID.uuidString), .double(relationship.confidence)]) }
+        }
+    }
+
+    func entity(matching name: String) throws -> GraphEntity? {
+        try ensureMigrated()
+        guard let row = try connection.row("SELECT id, source_id, type, name, confidence FROM entities WHERE lower(name) = lower(?) UNION SELECT e.id, e.source_id, e.type, e.name, e.confidence FROM entities e JOIN entity_aliases a ON a.entity_id = e.id WHERE lower(a.alias) = lower(?) AND a.confidence >= 0.8 LIMIT 1", [.text(name), .text(name)]) else { return nil }
+        return try graphEntity(row)
+    }
+
+    func expandGraph(fromChunkIDs chunkIDs: [UUID], maximumDepth: Int = 1, maximumResults: Int = 8) throws -> [GraphEvidence] {
+        try ensureMigrated()
+        guard !chunkIDs.isEmpty, maximumDepth > 0, maximumResults > 0 else { return [] }
+        var frontier = Set(chunkIDs.map(\.uuidString)); var visited = Set<String>(); var evidence: [GraphEvidence] = []
+        for _ in 0..<maximumDepth where evidence.count < maximumResults {
+            let entityIDs = try frontier.flatMap { id in try connection.rows("SELECT entity_id FROM mentions WHERE chunk_id = ?", [.text(id)]).map { try $0.text("entity_id") } }
+            guard !entityIDs.isEmpty else { break }
+            frontier.removeAll()
+            for entityID in entityIDs where visited.insert(entityID).inserted {
+                for row in try connection.rows("SELECT r.id, r.from_entity_id, r.to_entity_id, r.type, r.provenance_chunk_id, r.confidence, f.source_id AS from_source_id, f.type AS from_type, f.name AS from_name, f.confidence AS from_confidence, t.source_id AS to_source_id, t.type AS to_type, t.name AS to_name, t.confidence AS to_confidence FROM relationships r JOIN entities f ON f.id = r.from_entity_id JOIN entities t ON t.id = r.to_entity_id WHERE r.from_entity_id = ? OR r.to_entity_id = ? ORDER BY r.confidence DESC LIMIT ?", [.text(entityID), .text(entityID), .integer(maximumResults - evidence.count)]) {
+                    let relation = GraphRelationship(id: try row.uuid("id"), fromEntityID: try row.uuid("from_entity_id"), toEntityID: try row.uuid("to_entity_id"), type: GraphRelationshipType(rawValue: try row.text("type")) ?? .relatedTo, provenanceChunkID: try row.uuid("provenance_chunk_id"), confidence: try row.double("confidence"))
+                    let from = GraphEntity(id: relation.fromEntityID, sourceID: try row.uuid("from_source_id"), type: GraphEntityType(rawValue: try row.text("from_type")) ?? .topic, name: try row.text("from_name"), confidence: try row.double("from_confidence"))
+                    let to = GraphEntity(id: relation.toEntityID, sourceID: try row.uuid("to_source_id"), type: GraphEntityType(rawValue: try row.text("to_type")) ?? .topic, name: try row.text("to_name"), confidence: try row.double("to_confidence"))
+                    evidence.append(GraphEvidence(relationship: relation, from: from, to: to)); frontier.insert(relation.provenanceChunkID.uuidString)
+                    if evidence.count == maximumResults { break }
+                }
+            }
+        }
+        return evidence
+    }
+
+    func graphEvidence(matching query: String, maximumResults: Int = 4) throws -> [GraphEvidence] {
+        try ensureMigrated()
+        let tokens = query.split { !$0.isLetter && !$0.isNumber }.map(String.init).filter { $0.count > 1 }
+        guard !tokens.isEmpty else { return [] }
+        let entities = try tokens.compactMap { try entity(matching: $0) }
+        guard !entities.isEmpty else { return [] }
+        let seedChunkIDs = try entities.flatMap { entity in try connection.rows("SELECT chunk_id FROM mentions WHERE entity_id = ?", [.text(entity.id.uuidString)]).map { try $0.uuid("chunk_id") } }
+        return try expandGraph(fromChunkIDs: seedChunkIDs, maximumDepth: 1, maximumResults: maximumResults)
+    }
+
+    func save(job: IndexingJob) throws {
+        try ensureMigrated()
+        try connection.execute(
+            "INSERT INTO indexing_jobs(id, source_id, state, detail, created_at, updated_at, kind, chunk_ids, attempts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET state = excluded.state, detail = excluded.detail, kind = excluded.kind, chunk_ids = excluded.chunk_ids, attempts = excluded.attempts, updated_at = excluded.updated_at",
+            [
+                .text(job.id.uuidString), .text(job.sourceID.uuidString), .text(job.state.rawValue),
+                job.detail.map(SQLiteValue.text) ?? .null, .double(job.createdAt.timeIntervalSince1970),
+                .double(job.updatedAt.timeIntervalSince1970), .text(job.kind.rawValue),
+                .blob(try JSONEncoder().encode(job.chunkIDs)), .integer(job.attempts)
+            ]
+        )
+    }
+
+    func indexingJobs(sourceID: UUID) throws -> [IndexingJob] {
+        try ensureMigrated()
+        return try connection.rows(
+            "SELECT id, source_id, state, detail, created_at, updated_at, kind, chunk_ids, attempts FROM indexing_jobs WHERE source_id = ? ORDER BY created_at",
+            [.text(sourceID.uuidString)]
+        ).map(IndexingJob.init(row:))
+    }
+
+    func pendingIndexingJobs() throws -> [IndexingJob] {
+        try ensureMigrated()
+        return try connection.rows(
+            "SELECT id, source_id, state, detail, created_at, updated_at, kind, chunk_ids, attempts FROM indexing_jobs WHERE state IN ('pending', 'processing') ORDER BY created_at",
+            []
+        ).map(IndexingJob.init(row:))
+    }
+
+    func chunks(ids: [UUID]) throws -> [StoredChunk] {
+        try ensureMigrated()
+        return try ids.compactMap { id in
+            guard let row = try connection.row(
+                "SELECT id, document_id, source_id, text, start_offset, end_offset, page_number, line_start, line_end FROM chunks WHERE id = ? AND is_deleted = 0",
+                [.text(id.uuidString)]
+            ) else { return nil }
+            return try StoredChunk(row: row)
+        }
+    }
+
+    func chunkIDs(sourceID: UUID, documentExternalIDs: Set<String>) throws -> [UUID] {
+        try ensureMigrated()
+        guard !documentExternalIDs.isEmpty else { return [] }
+        let rows = try connection.rows(
+            "SELECT c.id, d.external_id FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.source_id = ? AND c.is_deleted = 0",
+            [.text(sourceID.uuidString)]
+        )
+        return try rows.compactMap { row in
+            documentExternalIDs.contains(try row.text("external_id")) ? try row.uuid("id") : nil
+        }
+    }
+
+    private static func requiresDocumentReplacement(
+        existing: ExistingSourceDocument,
+        incoming: StoredDocument
+    ) -> Bool {
+        existing.contentHash != incoming.contentHash
+            || existing.createdAt != incoming.createdAt
+            || existing.modifiedAt != incoming.modifiedAt
+            || existing.metadata != incoming.metadata
+    }
+
+    private func deleteSourceDocument(_ existing: ExistingSourceDocument) throws {
+        try deleteSourceDocuments([existing])
+    }
+
+    private func deleteSourceDocuments(_ documents: [ExistingSourceDocument]) throws {
+        guard !documents.isEmpty else { return }
+        try connection.withPreparedStatement(
+            """
+            DELETE FROM chunks_fts
+            WHERE rowid IN (
+                SELECT f.id
+                FROM chunks c
+                JOIN chunks_fts_content f ON f.c0 = c.id
+                WHERE c.document_id = ?
+            )
+            """
+        ) { deleteFTS in
+            try connection.withPreparedStatement(
+                "DELETE FROM relationships WHERE provenance_chunk_id IN (SELECT id FROM chunks WHERE document_id = ?)"
+            ) { deleteRelationships in
+                try connection.withPreparedStatement(
+                    "DELETE FROM mentions WHERE chunk_id IN (SELECT id FROM chunks WHERE document_id = ?)"
+                ) { deleteMentions in
+                    try connection.withPreparedStatement(
+                        "DELETE FROM documents WHERE id = ?"
+                    ) { deleteDocument in
+                        for document in documents {
+                            let binding: [SQLiteValue] = [.text(document.id)]
+                            try deleteFTS(binding)
+                            try deleteRelationships(binding)
+                            try deleteMentions(binding)
+                            try deleteDocument(binding)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func insertSourceDocument(_ document: StoredDocument) throws {
+        try insertSourceDocuments([document])
+    }
+
+    private func insertSourceDocuments(_ documents: [StoredDocument]) throws {
+        guard !documents.isEmpty else { return }
+        try connection.withPreparedStatement(
+            "INSERT INTO documents(id, source_id, external_id, title, text, source_label, content_hash, created_at, modified_at, is_deleted, metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        ) { insertDocument in
+            try connection.withPreparedStatement(
+                "INSERT INTO chunks(id, document_id, source_id, text, start_offset, end_offset, page_number, line_start, line_end, is_deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)"
+            ) { insertChunk in
+                try connection.withPreparedStatement(
+                    "INSERT INTO chunks_fts(chunk_id, normalized_text) VALUES (?, ?)"
+                ) { insertFTS in
+                    for document in documents {
+                        try insertDocument(document.bindings)
+                        for chunk in DocumentChunker().chunks(for: document) {
+                            try insertChunk(chunk.bindings)
+                            try insertFTS([
+                                .text(chunk.id.uuidString),
+                                .text(searchableText(for: chunk, document: document))
+                            ])
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func sourceContentRevision(sourceID: UUID) throws -> String {
+        let entries = try connection.rows(
+            "SELECT external_id, content_hash, created_at, modified_at, metadata FROM documents WHERE source_id = ? AND is_deleted = 0",
+            [.text(sourceID.uuidString)]
+        ).map { row in
+            SourceContentRevisionEntry(
+                externalID: try row.text("external_id"),
+                contentHash: try row.text("content_hash"),
+                createdAt: row.optionalDate("created_at"),
+                modifiedAt: row.optionalDate("modified_at"),
+                metadata: row.stringDictionary("metadata")
+            )
+        }
+        return SourceContentRevision.digest(entries)
+    }
+
+    private func replaceSourceDocumentsInTransaction(
+        sourceID: UUID,
+        documents: [StoredDocument]
+    ) throws {
+        let existingRows = try connection.rows(
+            "SELECT id, external_id, content_hash, created_at, modified_at, metadata FROM documents WHERE source_id = ?",
+            [.text(sourceID.uuidString)]
+        )
+        let existingByExternalID = Dictionary(
+            uniqueKeysWithValues: try existingRows.map { row in
+                (try row.text("external_id"), ExistingSourceDocument(
+                    id: try row.text("id"),
+                    contentHash: try row.text("content_hash"),
+                    createdAt: row.optionalDate("created_at"),
+                    modifiedAt: row.optionalDate("modified_at"),
+                    metadata: row.stringDictionary("metadata")
+                ))
+            }
+        )
+        let incomingExternalIDs = Set(documents.map(\.externalID))
+        let removed = existingByExternalID
+            .filter { !incomingExternalIDs.contains($0.key) }
+            .map(\.value)
+        let changed = documents.filter { document in
+            guard let existing = existingByExternalID[document.externalID] else { return true }
+            return existing.contentHash != document.contentHash
+                || existing.createdAt != document.createdAt
+                || existing.modifiedAt != document.modifiedAt
+                || existing.metadata != document.metadata
+        }
+
+        for existing in removed + changed.compactMap({ existingByExternalID[$0.externalID] }) {
+            let chunkIDs = try connection.rows(
+                "SELECT id FROM chunks WHERE document_id = ?",
+                [.text(existing.id)]
+            ).compactMap { try? $0.text("id") }
+            for chunkID in chunkIDs {
+                try deleteGraphFacts(provenanceChunkID: chunkID)
+                try deleteFTSRow(chunkID: chunkID)
+            }
+            try connection.execute(
+                "DELETE FROM documents WHERE id = ?",
+                [.text(existing.id)]
+            )
+        }
+
+        for document in changed {
+            try connection.execute(
+                "INSERT INTO documents(id, source_id, external_id, title, text, source_label, content_hash, created_at, modified_at, is_deleted, metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                document.bindings
+            )
+            for chunk in DocumentChunker().chunks(for: document) {
+                try connection.execute(
+                    "INSERT INTO chunks(id, document_id, source_id, text, start_offset, end_offset, page_number, line_start, line_end, is_deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                    chunk.bindings
+                )
+                try connection.execute(
+                    "INSERT INTO chunks_fts(chunk_id, normalized_text) VALUES (?, ?)",
+                    [
+                        .text(chunk.id.uuidString),
+                        .text(searchableText(for: chunk, document: document))
+                    ]
+                )
+            }
+        }
+    }
+
+    private func sourceIndexCounts(sourceID: UUID) throws -> SourceIndexCounts {
+        let sourceBinding: [SQLiteValue] = [.text(sourceID.uuidString)]
+        return try SourceIndexCounts(
+            documentCount: connection.integer(
+                "SELECT COUNT(*) FROM documents WHERE source_id = ? AND is_deleted = 0",
+                sourceBinding
+            ),
+            chunkCount: connection.integer(
+                """
+                SELECT COUNT(*)
+                FROM chunks c
+                JOIN documents d ON d.id = c.document_id
+                WHERE c.source_id = ? AND c.is_deleted = 0 AND d.is_deleted = 0
+                """,
+                sourceBinding
+            ),
+            ftsCount: connection.integer(
+                """
+                SELECT COUNT(*)
+                FROM chunks c
+                JOIN documents d ON d.id = c.document_id
+                JOIN chunks_fts_content f ON f.c0 = c.id
+                WHERE c.source_id = ? AND c.is_deleted = 0 AND d.is_deleted = 0
+                """,
+                sourceBinding
+            )
+        )
+    }
+
+    private func deleteFTSRow(chunkID: String) throws {
+        try connection.execute(
+            "DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM chunks_fts_content WHERE c0 = ?)",
+            [.text(chunkID)]
+        )
+    }
+
+    private func insert(_ embedding: StoredEmbedding) throws {
+        try connection.execute(
+            "INSERT INTO embeddings(chunk_id, vector, index_identifier, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(chunk_id) DO UPDATE SET vector = excluded.vector, index_identifier = excluded.index_identifier, updated_at = excluded.updated_at",
+            [.text(embedding.chunkID.uuidString), .blob(try JSONEncoder().encode(embedding.vector)), .text(embedding.indexIdentifier), .double(embedding.updatedAt.timeIntervalSince1970)]
+        )
+    }
+
+    private func deleteGraphFacts(provenanceChunkID: String) throws {
+        try connection.execute("DELETE FROM relationships WHERE provenance_chunk_id = ?", [.text(provenanceChunkID)])
+        try connection.execute("DELETE FROM mentions WHERE chunk_id = ?", [.text(provenanceChunkID)])
+    }
+
+    private func deleteGraphFacts(provenanceChunkID: UUID) throws { try deleteGraphFacts(provenanceChunkID: provenanceChunkID.uuidString) }
+    private func graphEntity(_ row: SQLiteRow) throws -> GraphEntity { try GraphEntity(id: row.uuid("id"), sourceID: row.uuid("source_id"), type: GraphEntityType(rawValue: row.text("type")) ?? .topic, name: row.text("name"), confidence: row.double("confidence")) }
+
+    private func insert(_ conversation: StoredConversation) throws {
+        try connection.execute(
+            "INSERT INTO conversations(id, title, greeting, model_identifier, created_at, updated_at, is_archived, is_pinned) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [.text(conversation.id.uuidString), .text(conversation.title), .text(conversation.greeting), .text(conversation.modelIdentifier), .double(conversation.createdAt.timeIntervalSince1970), .double(conversation.updatedAt.timeIntervalSince1970), .integer(conversation.isArchived ? 1 : 0), .integer(conversation.isPinned ? 1 : 0)]
+        )
+    }
+
+    private func insert(_ message: StoredMessage) throws {
+        try connection.execute(
+            "INSERT INTO messages(id, conversation_id, role, text, created_at, grounding_source_ids) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                .text(message.id.uuidString),
+                .text(message.conversationID.uuidString),
+                .text(message.role.rawValue),
+                .text(message.text),
+                .double(message.createdAt.timeIntervalSince1970),
+                .blob(try JSONEncoder().encode(message.groundingSourceIDs))
+            ]
+        )
+    }
+
+    private func searchableText(for chunk: StoredChunk, document: StoredDocument) -> String {
+        let location = [
+            document.externalID,
+            document.metadata["path"] ?? "",
+            document.metadata["relativePath"] ?? ""
+        ]
+        let metadata = document.metadata
+            .sorted { $0.key < $1.key }
+            .flatMap { [$0.key, $0.value] }
+        return ([document.title, document.sourceLabel] + location + metadata + [chunk.text])
+            .joined(separator: " ")
+            .normalizedForSearch
+    }
+
+    nonisolated private static func isSafeMetadataKey(_ key: String) -> Bool {
+        !key.isEmpty && key.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
+    }
+
+    private func ensureMigrated() throws {
+        if schemaVersion != Self.currentSchemaVersion { try migrate() }
+    }
+
+    private static func defaultURL() -> URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("MacBrain", isDirectory: true)
+            .appendingPathComponent("macbrain.sqlite")
+    }
+}
+
+private struct ExistingSourceDocument {
+    let id: String
+    let contentHash: String
+    let createdAt: Date?
+    let modifiedAt: Date?
+    let metadata: [String: String]
+}
+
+private struct SourceIndexCounts {
+    let documentCount: Int
+    let chunkCount: Int
+    let ftsCount: Int
+}
+
+private struct DatabaseMigration {
+    let version: Int
+    let statements: [String]
+}
+
+private let migrations: [DatabaseMigration] = [
+    DatabaseMigration(version: 1, statements: [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at REAL NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS sources (id TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL, display_name TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY NOT NULL, source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE, external_id TEXT NOT NULL, title TEXT NOT NULL, text TEXT NOT NULL, source_label TEXT NOT NULL, content_hash TEXT NOT NULL, created_at REAL, modified_at REAL, is_deleted INTEGER NOT NULL DEFAULT 0, metadata BLOB NOT NULL, UNIQUE(source_id, external_id))",
+        "CREATE TABLE IF NOT EXISTS chunks (id TEXT PRIMARY KEY NOT NULL, document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE, source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE, text TEXT NOT NULL, start_offset INTEGER NOT NULL, end_offset INTEGER NOT NULL, page_number INTEGER, line_start INTEGER, line_end INTEGER, is_deleted INTEGER NOT NULL DEFAULT 0)",
+        "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(chunk_id UNINDEXED, normalized_text)",
+        "CREATE TABLE IF NOT EXISTS embeddings (chunk_id TEXT PRIMARY KEY NOT NULL REFERENCES chunks(id) ON DELETE CASCADE, vector BLOB NOT NULL, index_identifier TEXT NOT NULL, updated_at REAL NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL, greeting TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL, is_archived INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY NOT NULL, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE, role TEXT NOT NULL, text TEXT NOT NULL, created_at REAL NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY NOT NULL, owner_id TEXT NOT NULL, text TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS entities (id TEXT PRIMARY KEY NOT NULL, source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE, type TEXT NOT NULL, name TEXT NOT NULL, created_at REAL NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS entity_aliases (entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE, alias TEXT NOT NULL, PRIMARY KEY(entity_id, alias))",
+        "CREATE TABLE IF NOT EXISTS mentions (id TEXT PRIMARY KEY NOT NULL, entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE, chunk_id TEXT NOT NULL REFERENCES chunks(id) ON DELETE CASCADE, start_offset INTEGER NOT NULL, end_offset INTEGER NOT NULL, confidence REAL NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS relationships (id TEXT PRIMARY KEY NOT NULL, from_entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE, to_entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE, type TEXT NOT NULL, provenance_chunk_id TEXT REFERENCES chunks(id) ON DELETE SET NULL, confidence REAL NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS indexing_jobs (id TEXT PRIMARY KEY NOT NULL, source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE, state TEXT NOT NULL, detail TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL)"
+    ]),
+    DatabaseMigration(version: 2, statements: [
+        "CREATE INDEX IF NOT EXISTS documents_source_hash_index ON documents(source_id, content_hash)",
+        "CREATE INDEX IF NOT EXISTS documents_modified_index ON documents(modified_at)",
+        "CREATE INDEX IF NOT EXISTS chunks_source_index ON chunks(source_id)",
+        "CREATE INDEX IF NOT EXISTS messages_conversation_time_index ON messages(conversation_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS memories_owner_time_index ON memories(owner_id, updated_at)",
+        "CREATE INDEX IF NOT EXISTS entities_name_index ON entities(name)",
+        "CREATE INDEX IF NOT EXISTS relationships_endpoints_index ON relationships(from_entity_id, to_entity_id)",
+        "CREATE INDEX IF NOT EXISTS jobs_source_state_index ON indexing_jobs(source_id, state)"
+    ]),
+    DatabaseMigration(version: 3, statements: [
+        "ALTER TABLE conversations ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0"
+    ]),
+    DatabaseMigration(version: 4, statements: [
+        "CREATE TABLE IF NOT EXISTS source_records (source_id TEXT PRIMARY KEY NOT NULL REFERENCES sources(id) ON DELETE CASCADE, record_json BLOB NOT NULL)"
+    ]),
+    DatabaseMigration(version: 5, statements: [
+        "ALTER TABLE indexing_jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'embedding'",
+        "ALTER TABLE indexing_jobs ADD COLUMN chunk_ids BLOB",
+        "ALTER TABLE indexing_jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0"
+    ]),
+    DatabaseMigration(version: 6, statements: [
+        "CREATE TABLE IF NOT EXISTS response_cache (cache_key TEXT PRIMARY KEY NOT NULL, response TEXT NOT NULL, model TEXT NOT NULL, source_revision TEXT NOT NULL, created_at REAL NOT NULL, accessed_at REAL NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS response_cache_accessed_index ON response_cache(accessed_at)"
+    ]),
+    DatabaseMigration(version: 7, statements: [
+        "DELETE FROM chunks_fts",
+        "INSERT INTO chunks_fts(chunk_id, normalized_text) SELECT c.id, lower(d.title || ' ' || d.source_label || ' ' || d.external_id || ' ' || CAST(d.metadata AS TEXT) || ' ' || c.text) FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.is_deleted = 0 AND d.is_deleted = 0"
+    ]),
+    DatabaseMigration(version: 8, statements: [
+        "ALTER TABLE conversations ADD COLUMN model_identifier TEXT NOT NULL DEFAULT 'local'"
+    ]),
+    DatabaseMigration(version: 9, statements: [
+        "ALTER TABLE entities ADD COLUMN confidence REAL NOT NULL DEFAULT 1.0",
+        "ALTER TABLE entity_aliases ADD COLUMN confidence REAL NOT NULL DEFAULT 1.0",
+        "CREATE INDEX IF NOT EXISTS mentions_chunk_index ON mentions(chunk_id)",
+        "CREATE INDEX IF NOT EXISTS relationships_provenance_index ON relationships(provenance_chunk_id)"
+    ]),
+    DatabaseMigration(version: 10, statements: [
+        "ALTER TABLE messages ADD COLUMN grounding_source_ids BLOB NOT NULL DEFAULT X'5B5D'"
+    ]),
+    DatabaseMigration(version: 11, statements: [
+        "CREATE TABLE IF NOT EXISTS source_index_state (source_id TEXT PRIMARY KEY NOT NULL REFERENCES sources(id) ON DELETE CASCADE, document_count INTEGER NOT NULL, chunk_count INTEGER NOT NULL, content_revision TEXT NOT NULL, initial_sync_completed INTEGER NOT NULL, last_successful_sync REAL, last_verified_at REAL, last_error TEXT)",
+        "CREATE TABLE IF NOT EXISTS app_metadata (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)"
+    ]),
+    DatabaseMigration(version: 12, statements: [
+        "CREATE INDEX IF NOT EXISTS chunks_fts_content_chunk_id_index ON chunks_fts_content(c0)"
+    ]),
+    DatabaseMigration(version: 13, statements: [
+        "CREATE INDEX IF NOT EXISTS chunks_document_index ON chunks(document_id)"
+    ])
+]
+
+private enum SQLiteValue {
+    case integer(Int)
+    case double(Double)
+    case text(String)
+    case blob(Data)
+    case null
+}
+
+private final class SQLiteConnection: @unchecked Sendable {
+    private var handle: OpaquePointer?
+
+    init(url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var database: OpaquePointer?
+        guard sqlite3_open_v2(url.path, &database, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK, let database else {
+            throw NotchBrainDatabaseError.openFailed("NotchBrain could not open its local database.")
+        }
+        handle = database
+        // Connector scans deliberately fan out in parallel, while SQLite permits
+        // one writer at a time. Wait within the connector's bounded sync window
+        // instead of failing the losing writer immediately with `database is locked`.
+        guard sqlite3_busy_timeout(database, 120_000) == SQLITE_OK else {
+            throw NotchBrainDatabaseError.openFailed("NotchBrain could not configure its local database.")
+        }
+        try execute("PRAGMA foreign_keys = ON")
+        try execute("PRAGMA journal_mode = WAL")
+    }
+
+    deinit { sqlite3_close(handle) }
+
+    func transaction(_ body: () throws -> Void) throws {
+        try execute("BEGIN IMMEDIATE")
+        do {
+            try body()
+            try execute("COMMIT")
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
+
+    func execute(_ sql: String, _ values: [SQLiteValue] = []) throws {
+        let statement = try prepare(sql)
+        defer { sqlite3_finalize(statement) }
+        try bind(values, to: statement)
+        while true {
+            let state = sqlite3_step(statement)
+            if state == SQLITE_DONE { return }
+            guard state == SQLITE_ROW else { throw error() }
+        }
+    }
+
+    func withPreparedStatement<Result>(
+        _ sql: String,
+        _ body: (_ execute: ([SQLiteValue]) throws -> Void) throws -> Result
+    ) throws -> Result {
+        let statement = try prepare(sql)
+        defer { sqlite3_finalize(statement) }
+        let execute: ([SQLiteValue]) throws -> Void = { [self] values in
+            guard sqlite3_reset(statement) == SQLITE_OK,
+                  sqlite3_clear_bindings(statement) == SQLITE_OK else {
+                throw error()
+            }
+            try bind(values, to: statement)
+            while true {
+                let state = sqlite3_step(statement)
+                if state == SQLITE_DONE { return }
+                guard state == SQLITE_ROW else { throw error() }
+            }
+        }
+        return try body(execute)
+    }
+
+    func row(_ sql: String, _ values: [SQLiteValue] = []) throws -> SQLiteRow? {
+        try rows(sql, values).first
+    }
+
+    func rows(_ sql: String, _ values: [SQLiteValue] = []) throws -> [SQLiteRow] {
+        let statement = try prepare(sql)
+        defer { sqlite3_finalize(statement) }
+        try bind(values, to: statement)
+        var result: [SQLiteRow] = []
+        while true {
+            let state = sqlite3_step(statement)
+            if state == SQLITE_DONE { return result }
+            guard state == SQLITE_ROW else { throw error() }
+            var values: [String: SQLiteValue] = [:]
+            for index in 0..<sqlite3_column_count(statement) {
+                let name = String(cString: sqlite3_column_name(statement, index))
+                switch sqlite3_column_type(statement, index) {
+                case SQLITE_INTEGER: values[name] = .integer(Int(sqlite3_column_int64(statement, index)))
+                case SQLITE_FLOAT: values[name] = .double(sqlite3_column_double(statement, index))
+                case SQLITE_TEXT: values[name] = .text(String(cString: sqlite3_column_text(statement, index)))
+                case SQLITE_BLOB:
+                    let bytes = sqlite3_column_blob(statement, index)
+                    values[name] = .blob(Data(bytes: bytes!, count: Int(sqlite3_column_bytes(statement, index))))
+                default: values[name] = .null
+                }
+            }
+            result.append(SQLiteRow(values: values))
+        }
+    }
+
+    func integer(_ sql: String, _ values: [SQLiteValue] = []) throws -> Int {
+        guard let row = try row(sql, values), let value = row.values.values.first else { return 0 }
+        switch value { case .integer(let number): return number; case .double(let number): return Int(number); default: return 0 }
+    }
+
+    private func prepare(_ sql: String) throws -> OpaquePointer {
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, sql, -1, &statement, nil) == SQLITE_OK, let statement else { throw error() }
+        return statement
+    }
+
+    private func bind(_ values: [SQLiteValue], to statement: OpaquePointer) throws {
+        for (offset, value) in values.enumerated() {
+            let index = Int32(offset + 1)
+            let result: Int32
+            switch value {
+            case .integer(let number): result = sqlite3_bind_int64(statement, index, sqlite3_int64(number))
+            case .double(let number): result = sqlite3_bind_double(statement, index, number)
+            case .text(let text): result = sqlite3_bind_text(statement, index, text, -1, SQLITE_TRANSIENT)
+            case .blob(let data): result = data.withUnsafeBytes { sqlite3_bind_blob(statement, index, $0.baseAddress, Int32(data.count), SQLITE_TRANSIENT) }
+            case .null: result = sqlite3_bind_null(statement, index)
+            }
+            guard result == SQLITE_OK else { throw error() }
+        }
+    }
+
+    private func error() -> NotchBrainDatabaseError {
+        NotchBrainDatabaseError.sqlite(handle.map { String(cString: sqlite3_errmsg($0)) } ?? "NotchBrain database error.")
+    }
+}
+
+private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+private struct SQLiteRow {
+    fileprivate let values: [String: SQLiteValue]
+
+    func text(_ name: String) throws -> String {
+        guard case .text(let value)? = values[name] else { throw NotchBrainDatabaseError.sqlite("Missing text value \(name).") }
+        return value
+    }
+
+    func integer(_ name: String) throws -> Int {
+        switch values[name] { case .integer(let value): return value; case .double(let value): return Int(value); default: throw NotchBrainDatabaseError.sqlite("Missing integer value \(name).") }
+    }
+
+    func double(_ name: String) throws -> Double {
+        switch values[name] { case .double(let value): return value; case .integer(let value): return Double(value); default: throw NotchBrainDatabaseError.sqlite("Missing number value \(name).") }
+    }
+
+    func data(_ name: String) throws -> Data {
+        guard case .blob(let value)? = values[name] else { throw NotchBrainDatabaseError.sqlite("Missing binary value \(name).") }
+        return value
+    }
+
+    func uuid(_ name: String) throws -> UUID {
+        guard let value = UUID(uuidString: try text(name)) else { throw NotchBrainDatabaseError.sqlite("Invalid UUID value \(name).") }
+        return value
+    }
+
+    func date(_ name: String) throws -> Date { Date(timeIntervalSince1970: try double(name)) }
+
+    func optionalInteger(_ name: String) -> Int? { try? integer(name) }
+
+    func optionalDate(_ name: String) -> Date? {
+        guard let value = values[name] else { return nil }
+        switch value {
+        case .double(let seconds): return Date(timeIntervalSince1970: seconds)
+        case .integer(let seconds): return Date(timeIntervalSince1970: Double(seconds))
+        default: return nil
+        }
+    }
+
+    func stringDictionary(_ name: String) -> [String: String] {
+        guard let data = try? data(name) else { return [:] }
+        return (try? JSONDecoder().decode([String: String].self, from: data)) ?? [:]
+    }
+}
+
+private extension ConnectorIndexHealth {
+    var bindings: [SQLiteValue] {
+        [
+            .text(sourceID.uuidString),
+            .integer(documentCount),
+            .integer(chunkCount),
+            .text(contentRevision),
+            .integer(initialSyncCompleted ? 1 : 0),
+            lastSuccessfulSync.map { .double($0.timeIntervalSince1970) } ?? .null,
+            lastVerifiedAt.map { .double($0.timeIntervalSince1970) } ?? .null,
+            lastError.map(SQLiteValue.text) ?? .null,
+        ]
+    }
+
+    init(row: SQLiteRow) throws {
+        let lastError: String?
+        if case .text(let value)? = row.values["last_error"] {
+            lastError = value
+        } else {
+            lastError = nil
+        }
+        self.init(
+            sourceID: try row.uuid("source_id"),
+            documentCount: try row.integer("document_count"),
+            chunkCount: try row.integer("chunk_count"),
+            contentRevision: try row.text("content_revision"),
+            initialSyncCompleted: try row.integer("initial_sync_completed") != 0,
+            lastSuccessfulSync: row.optionalDate("last_successful_sync"),
+            lastVerifiedAt: row.optionalDate("last_verified_at"),
+            lastError: lastError
+        )
+    }
+}
+
+private extension StoredDocument {
+    var bindings: [SQLiteValue] {
+        [.text(id.uuidString), .text(sourceID.uuidString), .text(externalID), .text(title), .text(text), .text(sourceLabel), .text(contentHash), createdAt.map { .double($0.timeIntervalSince1970) } ?? .null, modifiedAt.map { .double($0.timeIntervalSince1970) } ?? .null, .integer(isDeleted ? 1 : 0), .blob((try? JSONEncoder().encode(metadata)) ?? Data())]
+    }
+
+    init(row: SQLiteRow) throws {
+        self.init(id: try row.uuid("id"), sourceID: try row.uuid("source_id"), externalID: try row.text("external_id"), title: try row.text("title"), text: try row.text("text"), sourceLabel: try row.text("source_label"), createdAt: row.values["created_at"].flatMap { if case .double(let value) = $0 { Date(timeIntervalSince1970: value) } else { nil } }, modifiedAt: row.values["modified_at"].flatMap { if case .double(let value) = $0 { Date(timeIntervalSince1970: value) } else { nil } }, isDeleted: try row.integer("is_deleted") != 0, metadata: (try? JSONDecoder().decode([String: String].self, from: row.data("metadata"))) ?? [:])
+    }
+}
+
+private extension StoredChunk {
+    var bindings: [SQLiteValue] {
+        [.text(id.uuidString), .text(documentID.uuidString), .text(sourceID.uuidString), .text(text), .integer(startOffset), .integer(endOffset), pageNumber.map(SQLiteValue.integer) ?? .null, lineStart.map(SQLiteValue.integer) ?? .null, lineEnd.map(SQLiteValue.integer) ?? .null]
+    }
+
+    init(row: SQLiteRow) throws {
+        self.init(id: try row.uuid("id"), documentID: try row.uuid("document_id"), sourceID: try row.uuid("source_id"), text: try row.text("text"), startOffset: try row.integer("start_offset"), endOffset: try row.integer("end_offset"), pageNumber: row.optionalInteger("page_number"), lineStart: row.optionalInteger("line_start"), lineEnd: row.optionalInteger("line_end"))
+    }
+}
+
+private extension IndexingJob {
+    init(row: SQLiteRow) throws {
+        guard let kind = IndexingJobKind(rawValue: try row.text("kind")),
+              let state = IndexingJobState(rawValue: try row.text("state")) else {
+            throw NotchBrainDatabaseError.sqlite("Unknown indexing job state.")
+        }
+        self.init(
+            id: try row.uuid("id"),
+            sourceID: try row.uuid("source_id"),
+            kind: kind,
+            state: state,
+            chunkIDs: row.values["chunk_ids"].flatMap { value in
+                if case .blob(let data) = value { return try? JSONDecoder().decode([UUID].self, from: data) }
+                return nil
+            } ?? [],
+            attempts: row.optionalInteger("attempts") ?? 0,
+            detail: row.values["detail"].flatMap { if case .text(let value) = $0 { value } else { nil } },
+            createdAt: try row.date("created_at"),
+            updatedAt: try row.date("updated_at")
+        )
+    }
+}
+
+private extension StoredConversation {
+    init(row: SQLiteRow) throws {
+        self.init(id: try row.uuid("id"), title: try row.text("title"), greeting: try row.text("greeting"), modelIdentifier: try row.text("model_identifier"), createdAt: try row.date("created_at"), updatedAt: try row.date("updated_at"), isArchived: try row.integer("is_archived") != 0, isPinned: try row.integer("is_pinned") != 0)
+    }
+}
+
+private extension StoredMessage {
+    init(row: SQLiteRow) throws {
+        guard let role = StoredMessageRole(rawValue: try row.text("role")) else {
+            throw NotchBrainDatabaseError.sqlite("Unknown stored message role.")
+        }
+        self.init(
+            id: try row.uuid("id"),
+            conversationID: try row.uuid("conversation_id"),
+            role: role,
+            text: try row.text("text"),
+            createdAt: try row.date("created_at"),
+            groundingSourceIDs: (try? JSONDecoder().decode([String].self, from: row.data("grounding_source_ids"))) ?? []
+        )
+    }
+}
+
+private extension String {
+    var normalizedForSearch: String { folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current) }
+
+    var searchExpression: String {
+        searchTerms.joined(separator: " AND ")
+    }
+
+    var broadSearchExpression: String {
+        searchTerms.joined(separator: " OR ")
+    }
+
+    private var searchTerms: [String] {
+        split { !$0.isLetter && !$0.isNumber }
+            .map(String.init)
+            .filter { token in
+                let normalized = token.normalizedForSearch.lowercased()
+                return normalized.count > 1 && !Self.searchStopWords.contains(normalized)
+            }
+            .map { "\"\($0.replacingOccurrences(of: "\"", with: ""))\"" }
+    }
+
+    private static let searchStopWords: Set<String> = [
+        "a", "an", "and", "are", "about", "can", "could", "do", "does", "for", "from", "give", "how",
+        "i", "in", "is", "it", "me", "my", "of", "on", "please", "show", "tell", "that", "the", "there",
+        "this", "to", "what", "whats", "when", "where", "which", "who", "why", "with", "would", "you", "your",
+        "did", "was", "were", "search", "find", "look", "read", "use", "according"
+    ]
+}
+
+private func cosineSimilarity(_ lhs: [Float], _ rhs: [Float]) -> Double {
+    guard lhs.count == rhs.count, !lhs.isEmpty else { return -.infinity }
+    let dot = zip(lhs, rhs).reduce(Float.zero) { $0 + $1.0 * $1.1 }
+    let lhsLength = sqrt(lhs.reduce(Float.zero) { $0 + $1 * $1 })
+    let rhsLength = sqrt(rhs.reduce(Float.zero) { $0 + $1 * $1 })
+    guard lhsLength > 0, rhsLength > 0 else { return -.infinity }
+    return Double(dot / (lhsLength * rhsLength))
+}

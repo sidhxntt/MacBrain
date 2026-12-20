@@ -1,25 +1,25 @@
-APP_NAME := MacBrain
+APP_NAME := NotchBrain
 BUNDLE_ID := com.macbrain.app
 BUILD_SCRIPT := script/build_and_run.sh
-TEST_ENV := CLANG_MODULE_CACHE_PATH=/tmp/macbrain-clang-cache SWIFTPM_CACHE_PATH=/tmp/macbrain-swiftpm-cache
+TEST_ENV := CLANG_MODULE_CACHE_PATH=/tmp/notchbrain-clang-cache SWIFTPM_CACHE_PATH=/tmp/notchbrain-swiftpm-cache
 PERMISSION_RESET ?= 0
 
 .DEFAULT_GOAL := help
 .PHONY: help start stop stop-permissions-reset permission-reset restart build test verify status logs telemetry
 
 help:
-	@echo "MacBrain commands:"
-	@echo "  make start      Build and launch MacBrain"
-	@echo "  make stop       Close MacBrain"
-	@echo "  make stop PERMISSION_RESET=1  Close MacBrain and reset its macOS consent decisions"
+	@echo "NotchBrain commands:"
+	@echo "  make start      Build and launch NotchBrain"
+	@echo "  make stop       Close NotchBrain"
+	@echo "  make stop PERMISSION_RESET=1  Close NotchBrain and reset its macOS consent decisions"
 	@echo "  make stop-permissions-reset    Alias for the permission-reset stop command"
-	@echo "  make restart    Close, rebuild, and relaunch MacBrain"
+	@echo "  make restart    Close, rebuild, and relaunch NotchBrain"
 	@echo "  make build      Build the .app bundle without launching"
 	@echo "  make test       Run the Swift test suite"
 	@echo "  make verify     Build, launch, and verify the process"
-	@echo "  make status     Show whether MacBrain is running"
+	@echo "  make status     Show whether NotchBrain is running"
 	@echo "  make logs       Launch and stream process logs"
-	@echo "  make telemetry  Launch and stream MacBrain telemetry"
+	@echo "  make telemetry  Launch and stream NotchBrain telemetry"
 
 start:
 	bash $(BUILD_SCRIPT)
@@ -27,9 +27,9 @@ start:
 stop:
 	@if pgrep -x "$(APP_NAME)" >/dev/null; then \
 		pkill -TERM -x "$(APP_NAME)"; \
-		echo "MacBrain closed"; \
+		echo "NotchBrain closed"; \
 	else \
-		echo "MacBrain is not running"; \
+		echo "NotchBrain is not running"; \
 	fi
 	@if [ "$(PERMISSION_RESET)" = "1" ]; then \
 		$(MAKE) --no-print-directory permission-reset; \
@@ -40,7 +40,7 @@ stop-permissions-reset:
 
 permission-reset:
 	@/usr/bin/tccutil reset All "$(BUNDLE_ID)"
-	@echo "MacBrain permissions reset. The next make start will request supported app permissions again."
+	@echo "NotchBrain permissions reset. The next make start will request supported app permissions again."
 
 restart: stop start
 
@@ -55,9 +55,9 @@ verify:
 
 status:
 	@if pgrep -x "$(APP_NAME)" >/dev/null; then \
-		echo "MacBrain is running"; \
+		echo "NotchBrain is running"; \
 	else \
-		echo "MacBrain is not running"; \
+		echo "NotchBrain is not running"; \
 	fi
 
 logs:

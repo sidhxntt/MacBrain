@@ -16,7 +16,7 @@ Examples of recognized forms include “Can you read my Apple Notes?”, “Do y
 
 For each named connector:
 
-- no record: explain that it is not connected and that MacBrain can use it after the user connects and authorizes it;
+- no record: explain that it is not connected and that NotchBrain can use it after the user connects and authorizes it;
 - `ready` or `syncing`: confirm that it is connected locally and can be searched, noting when synchronization is in progress;
 - `needsAuthorization`: state that it is connected but macOS permission is required, without exposing retained content;
 - `paused`: state that synchronization is paused; already indexed material remains searchable, but new changes require resuming sync;

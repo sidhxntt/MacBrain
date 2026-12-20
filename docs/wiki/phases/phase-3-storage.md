@@ -6,7 +6,7 @@ Sources, chunks, FTS rows, vectors, jobs, conversations, citations, and memories
 
 ## Treatment
 
-`MacBrainDatabase` is an actor-backed SQLite foundation with ordered migrations and explicit transactions. `LocalSourceRepository` commits source generations and health together; FTS rows are removed explicitly where foreign-key cascades cannot manage a virtual table. Chat sessions and memories are distinct durable record types.
+`NotchBrainDatabase` is an actor-backed SQLite foundation with ordered migrations and explicit transactions. `LocalSourceRepository` commits source generations and health together; FTS rows are removed explicitly where foreign-key cascades cannot manage a virtual table. Chat sessions and memories are distinct durable record types.
 
 ## Verification and boundary
 

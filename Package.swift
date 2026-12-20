@@ -2,14 +2,14 @@
 import PackageDescription
 
 let package = Package(
-    name: "MacBrain",
+    name: "NotchBrain",
     platforms: [.macOS(.v14)],
     products: [
-        .executable(name: "MacBrain", targets: ["MacBrain"])
+        .executable(name: "NotchBrain", targets: ["NotchBrain"])
     ],
     targets: [
         .executableTarget(
-            name: "MacBrain",
+            name: "NotchBrain",
             linkerSettings: [
                 .linkedLibrary("sqlite3"),
                 .linkedFramework("EventKit"),
@@ -19,6 +19,6 @@ let package = Package(
                 .linkedFramework("IOKit")
             ]
         ),
-        .testTarget(name: "MacBrainTests", dependencies: ["MacBrain"])
+        .testTarget(name: "NotchBrainTests", dependencies: ["NotchBrain"])
     ]
 )

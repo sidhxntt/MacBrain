@@ -2,7 +2,7 @@
 
 ## Outcome
 
-MacBrain offers local read-only connectors for Apple productivity data, but creates and syncs them only after the user explicitly selects a connector and confirms the action. macOS remains the permission authority; a denied or unavailable source is visible in connector health and does not prevent other sources from working.
+NotchBrain offers local read-only connectors for Apple productivity data, but creates and syncs them only after the user explicitly selects a connector and confirms the action. macOS remains the permission authority; a denied or unavailable source is visible in connector health and does not prevent other sources from working.
 
 ## Sources
 

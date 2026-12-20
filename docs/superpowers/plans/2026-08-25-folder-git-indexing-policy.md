@@ -13,8 +13,8 @@
 ### Task 1: Verify selected-file policy
 
 **Files:**
-- Modify: `Tests/MacBrainTests/SourceConnectorTests.swift:7-30`
-- Modify: `Sources/MacBrain/Services/LocalFileIndexer.swift:12-75`
+- Modify: `Tests/NotchBrainTests/SourceConnectorTests.swift:7-30`
+- Modify: `Sources/NotchBrain/Services/LocalFileIndexer.swift:12-75`
 
 - [x] **Step 1: Write failing Folder connector test**
 
@@ -27,7 +27,7 @@ func testFolderIndexesHiddenAndSecretFilesWhileSkippingDependencyAndBuildDirecto
 
 - [x] **Step 2: Run test to verify it fails**
 
-Run: `env CLANG_MODULE_CACHE_PATH=/tmp/macbrain-clang-cache SWIFTPM_MODULECACHE_OVERRIDE=/tmp/macbrain-swiftpm-cache swift test --disable-sandbox --filter SourceConnectorTests/testFolderIndexesHiddenAndSecretFilesWhileSkippingDependencyAndBuildDirectories`
+Run: `env CLANG_MODULE_CACHE_PATH=/tmp/notchbrain-clang-cache SWIFTPM_MODULECACHE_OVERRIDE=/tmp/notchbrain-swiftpm-cache swift test --disable-sandbox --filter SourceConnectorTests/testFolderIndexesHiddenAndSecretFilesWhileSkippingDependencyAndBuildDirectories`
 
 Expected: failure because `.env`, hidden files, and credential files are skipped.
 
@@ -50,7 +50,7 @@ Expected: PASS.
 ### Task 2: Document selection policy in connector UI
 
 **Files:**
-- Modify: `Sources/MacBrain/Models/SourceConnector.swift:75-76`
+- Modify: `Sources/NotchBrain/Models/SourceConnector.swift:75-76`
 - Modify: `docs/superpowers/specs/2026-08-25-folder-and-git-connectors-design.md`
 
 - [x] **Step 1: Update Folder and Git connector copy**
@@ -69,8 +69,8 @@ Replace the old hidden/credential exclusion statement with the same explicit inc
 Run:
 
 ```bash
-env CLANG_MODULE_CACHE_PATH=/tmp/macbrain-clang-cache SWIFTPM_MODULECACHE_OVERRIDE=/tmp/macbrain-swiftpm-cache swift test --disable-sandbox
+env CLANG_MODULE_CACHE_PATH=/tmp/notchbrain-clang-cache SWIFTPM_MODULECACHE_OVERRIDE=/tmp/notchbrain-swiftpm-cache swift test --disable-sandbox
 bash script/build_and_run.sh --bundle
 ```
 
-Expected: all tests pass and `dist/MacBrain.app` is rebuilt without launching.
+Expected: all tests pass and `dist/NotchBrain.app` is rebuilt without launching.

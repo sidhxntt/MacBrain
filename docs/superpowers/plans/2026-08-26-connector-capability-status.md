@@ -13,7 +13,7 @@
 ### Task 1: Reproduce the capability-question failure
 
 **Files:**
-- Create: `Tests/MacBrainTests/LocalSourceCapabilityResponderTests.swift`
+- Create: `Tests/NotchBrainTests/LocalSourceCapabilityResponderTests.swift`
 
 - [x] **Step 1: Write the failing end-to-end responder tests**
 
@@ -24,8 +24,8 @@ Create a Swift Testing suite with an in-memory temporary repository and a comple
 Run:
 
 ```sh
-env CLANG_MODULE_CACHE_PATH=/tmp/macbrain-clang-module-cache \
-  SWIFTPM_CACHE_PATH=/tmp/macbrain-swiftpm-cache \
+env CLANG_MODULE_CACHE_PATH=/tmp/notchbrain-clang-module-cache \
+  SWIFTPM_CACHE_PATH=/tmp/notchbrain-swiftpm-cache \
   swift test --filter LocalSourceCapabilityResponderTests
 ```
 
@@ -34,8 +34,8 @@ Expected: the disconnected case fails because the current responder returns `I c
 ### Task 2: Implement deterministic connector capability responses
 
 **Files:**
-- Create: `Sources/MacBrain/Services/LocalSourceCapabilityResponder.swift`
-- Modify: `Sources/MacBrain/Services/StreamingChatResponder.swift`
+- Create: `Sources/NotchBrain/Services/LocalSourceCapabilityResponder.swift`
+- Modify: `Sources/NotchBrain/Services/StreamingChatResponder.swift`
 
 - [x] **Step 1: Add the pure capability responder**
 
@@ -77,8 +77,8 @@ Run the Task 1 command. Expected: all status and content-boundary cases pass.
 - [x] **Step 1: Run routing and streaming regressions**
 
 ```sh
-env CLANG_MODULE_CACHE_PATH=/tmp/macbrain-clang-module-cache \
-  SWIFTPM_CACHE_PATH=/tmp/macbrain-swiftpm-cache \
+env CLANG_MODULE_CACHE_PATH=/tmp/notchbrain-clang-module-cache \
+  SWIFTPM_CACHE_PATH=/tmp/notchbrain-swiftpm-cache \
   swift test --filter 'LocalSourceCapabilityResponderTests|ChatQueryIntentRouterTests|StreamingChatResponderTests'
 ```
 
@@ -87,8 +87,8 @@ Expected: zero failures.
 - [x] **Step 2: Run the full deterministic suite**
 
 ```sh
-env CLANG_MODULE_CACHE_PATH=/tmp/macbrain-clang-module-cache \
-  SWIFTPM_CACHE_PATH=/tmp/macbrain-swiftpm-cache swift test
+env CLANG_MODULE_CACHE_PATH=/tmp/notchbrain-clang-module-cache \
+  SWIFTPM_CACHE_PATH=/tmp/notchbrain-swiftpm-cache swift test
 ```
 
 Expected: zero failures; opt-in live Ollama checks skip unless enabled.

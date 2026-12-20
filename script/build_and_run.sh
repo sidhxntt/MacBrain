@@ -2,9 +2,9 @@
 set -euo pipefail
 
 MODE="${1:-run}"
-APP_NAME="MacBrain"
+APP_NAME="NotchBrain"
 BUNDLE_ID="com.macbrain.app"
-LOCAL_SIGNING_IDENTITY="${MACBRAIN_SIGNING_IDENTITY:-MacBrain Local Code Signing}"
+LOCAL_SIGNING_IDENTITY="${NOTCHBRAIN_SIGNING_IDENTITY:-MacBrain Local Code Signing}"
 MIN_SYSTEM_VERSION="14.0"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -15,8 +15,8 @@ APP_MACOS="$APP_CONTENTS/MacOS"
 APP_RESOURCES="$APP_CONTENTS/Resources"
 APP_BINARY="$APP_MACOS/$APP_NAME"
 INFO_PLIST="$APP_CONTENTS/Info.plist"
-CLANG_CACHE_DIR="/tmp/macbrain-clang-cache"
-SWIFTPM_CACHE_DIR="/tmp/macbrain-swiftpm-cache"
+CLANG_CACHE_DIR="/tmp/notchbrain-clang-cache"
+SWIFTPM_CACHE_DIR="/tmp/notchbrain-swiftpm-cache"
 
 pkill -x "$APP_NAME" >/dev/null 2>&1 || true
 
@@ -40,15 +40,15 @@ cat >"$INFO_PLIST" <<PLIST
 <dict>
   <key>CFBundleExecutable</key><string>$APP_NAME</string>
   <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
-  <key>CFBundleName</key><string>MacBrain</string>
+  <key>CFBundleName</key><string>NotchBrain</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSUIElement</key><true/>
   <key>LSMinimumSystemVersion</key><string>$MIN_SYSTEM_VERSION</string>
-  <key>NSAppleEventsUsageDescription</key><string>MacBrain uses Automation to sync Apple Notes and Apple Mail locally on this Mac.</string>
-  <key>NSCalendarsFullAccessUsageDescription</key><string>MacBrain reads your Calendar locally to recall work context.</string>
-  <key>NSRemindersFullAccessUsageDescription</key><string>MacBrain reads your Reminders locally to recall work context.</string>
-  <key>NSContactsUsageDescription</key><string>MacBrain reads Contacts locally to identify people in your work context.</string>
-  <key>NSPhotoLibraryUsageDescription</key><string>MacBrain reads Photos metadata locally to recall work context; it does not import original media.</string>
+  <key>NSAppleEventsUsageDescription</key><string>NotchBrain uses Automation to sync Apple Notes and Apple Mail locally on this Mac.</string>
+  <key>NSCalendarsFullAccessUsageDescription</key><string>NotchBrain reads your Calendar locally to recall work context.</string>
+  <key>NSRemindersFullAccessUsageDescription</key><string>NotchBrain reads your Reminders locally to recall work context.</string>
+  <key>NSContactsUsageDescription</key><string>NotchBrain reads Contacts locally to identify people in your work context.</string>
+  <key>NSPhotoLibraryUsageDescription</key><string>NotchBrain reads Photos metadata locally to recall work context; it does not import original media.</string>
   <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict>
 </plist>

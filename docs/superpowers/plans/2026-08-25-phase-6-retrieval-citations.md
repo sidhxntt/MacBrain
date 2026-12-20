@@ -13,9 +13,9 @@
 ### Task 1: Model evidence and retrieve hybrid candidates
 
 **Files:**
-- Create: `Sources/MacBrain/Models/RetrievalEvidence.swift`
-- Create: `Sources/MacBrain/Services/HybridEvidenceRetriever.swift`
-- Test: `Tests/MacBrainTests/HybridEvidenceRetrieverTests.swift`
+- Create: `Sources/NotchBrain/Models/RetrievalEvidence.swift`
+- Create: `Sources/NotchBrain/Services/HybridEvidenceRetriever.swift`
+- Test: `Tests/NotchBrainTests/HybridEvidenceRetrieverTests.swift`
 
 - [ ] **Step 1: Write failing retrieval tests** for exact FTS matches, semantic vector matches, confidence thresholds, adjacent duplicate chunks, source diversity, recency ordering, and the context character budget.
 - [ ] **Step 2: Run `swift test --filter HybridEvidenceRetrieverTests`** and confirm failure because the retriever does not yet exist.
@@ -25,8 +25,8 @@
 ### Task 2: Make local source retrieval available to chat
 
 **Files:**
-- Modify: `Sources/MacBrain/Services/LocalSourceRepository.swift`
-- Test: `Tests/MacBrainTests/HybridEvidenceRetrieverTests.swift`
+- Modify: `Sources/NotchBrain/Services/LocalSourceRepository.swift`
+- Test: `Tests/NotchBrainTests/HybridEvidenceRetrieverTests.swift`
 
 - [ ] **Step 1: Add a failing repository integration test** that indexes documents and requests evidence through the repository.
 - [ ] **Step 2: Run the focused tests** and confirm the integration API is unavailable.
@@ -36,10 +36,10 @@
 ### Task 3: Ground streamed answers with validated citations
 
 **Files:**
-- Modify: `Sources/MacBrain/Services/StreamingChatResponder.swift`
-- Create: `Sources/MacBrain/Services/CitationValidator.swift`
-- Test: `Tests/MacBrainTests/StreamingChatResponderTests.swift`
-- Test: `Tests/MacBrainTests/CitationValidatorTests.swift`
+- Modify: `Sources/NotchBrain/Services/StreamingChatResponder.swift`
+- Create: `Sources/NotchBrain/Services/CitationValidator.swift`
+- Test: `Tests/NotchBrainTests/StreamingChatResponderTests.swift`
+- Test: `Tests/NotchBrainTests/CitationValidatorTests.swift`
 
 - [ ] **Step 1: Add failing tests** that assert prompts list `[S1]` evidence, cite-only instructions, explicit uncertainty for weak retrieval, and that invalid model citation IDs are stripped while valid IDs remain clickable Markdown links.
 - [ ] **Step 2: Run those focused tests** and confirm they fail before the feature exists.

@@ -13,11 +13,11 @@
 ### Task 1: Replace complete-question phrase routing with composable query plans
 
 **Files:**
-- Create: `Sources/MacBrain/Models/LocalQueryPlan.swift`
-- Create: `Sources/MacBrain/Services/SourceVocabulary.swift`
-- Create: `Sources/MacBrain/Services/LocalQueryPlanner.swift`
-- Modify: `Sources/MacBrain/Services/SourceQueryScope.swift`
-- Create: `Tests/MacBrainTests/LocalQueryPlannerTests.swift`
+- Create: `Sources/NotchBrain/Models/LocalQueryPlan.swift`
+- Create: `Sources/NotchBrain/Services/SourceVocabulary.swift`
+- Create: `Sources/NotchBrain/Services/LocalQueryPlanner.swift`
+- Modify: `Sources/NotchBrain/Services/SourceQueryScope.swift`
+- Create: `Tests/NotchBrainTests/LocalQueryPlannerTests.swift`
 
 - [x] **Step 1: Write failing parameterized planner tests**
 
@@ -25,7 +25,7 @@ Cover paraphrases, omitted “my,” multiple sources, public questions, follow-
 
 ```swift
 import Testing
-@testable import MacBrain
+@testable import NotchBrain
 
 struct LocalQueryPlannerTests {
     @Test(arguments: [
@@ -112,9 +112,9 @@ Expected: planner and compatibility routing tests pass.
 ### Task 2: Add authorized structured document queries to SQLite
 
 **Files:**
-- Create: `Sources/MacBrain/Models/ConnectorQueryResult.swift`
-- Modify: `Sources/MacBrain/Services/MacBrainDatabase.swift`
-- Create: `Tests/MacBrainTests/ConnectorStructuredQueryTests.swift`
+- Create: `Sources/NotchBrain/Models/ConnectorQueryResult.swift`
+- Modify: `Sources/NotchBrain/Services/NotchBrainDatabase.swift`
+- Create: `Tests/NotchBrainTests/ConnectorStructuredQueryTests.swift`
 
 - [x] **Step 1: Write failing count/order/date tests**
 
@@ -168,9 +168,9 @@ Run the Step 2 command. Expected: all count/order/date and authorization cases p
 ### Task 3: Execute and render structured connector plans
 
 **Files:**
-- Create: `Sources/MacBrain/Services/ConnectorQueryService.swift`
-- Modify: `Sources/MacBrain/Services/LocalSourceRepository.swift`
-- Create: `Tests/MacBrainTests/ConnectorQueryServiceTests.swift`
+- Create: `Sources/NotchBrain/Services/ConnectorQueryService.swift`
+- Modify: `Sources/NotchBrain/Services/LocalSourceRepository.swift`
+- Create: `Tests/NotchBrainTests/ConnectorQueryServiceTests.swift`
 
 - [x] **Step 1: Write direct-answer tests**
 
@@ -206,10 +206,10 @@ Expected: all structured responses pass with zero provider calls.
 ### Task 4: Make lexical evidence the reliable first retrieval stage
 
 **Files:**
-- Modify: `Sources/MacBrain/Services/HybridEvidenceRetriever.swift`
-- Modify: `Sources/MacBrain/Services/StreamingChatResponder.swift`
-- Modify: `Sources/MacBrain/Services/EvidenceAcceptancePolicy.swift`
-- Create: `Tests/MacBrainTests/LexicalFirstRetrievalTests.swift`
+- Modify: `Sources/NotchBrain/Services/HybridEvidenceRetriever.swift`
+- Modify: `Sources/NotchBrain/Services/StreamingChatResponder.swift`
+- Modify: `Sources/NotchBrain/Services/EvidenceAcceptancePolicy.swift`
+- Create: `Tests/NotchBrainTests/LexicalFirstRetrievalTests.swift`
 
 - [x] **Step 1: Reproduce general-route bypass and semantic-timeout loss**
 
@@ -255,9 +255,9 @@ Expected: strong natural matches ground, weak public prompts do not inject local
 ### Task 5: Integrate the query planner into the responder
 
 **Files:**
-- Modify: `Sources/MacBrain/Services/StreamingChatResponder.swift`
-- Modify: `Sources/MacBrain/App/AppCoordinator.swift`
-- Create: `Tests/MacBrainTests/QueryPlanResponderTests.swift`
+- Modify: `Sources/NotchBrain/Services/StreamingChatResponder.swift`
+- Modify: `Sources/NotchBrain/App/AppCoordinator.swift`
+- Create: `Tests/NotchBrainTests/QueryPlanResponderTests.swift`
 
 - [x] **Step 1: Write one terminal-path test per plan**
 
@@ -282,13 +282,13 @@ Expected: all plan paths terminate and existing provenance/isolation behavior re
 ### Task 6: Expand typed, fresh read-only system facts
 
 **Files:**
-- Modify: `Sources/MacBrain/Models/LiveMacSnapshot.swift`
-- Modify: `Sources/MacBrain/Models/SystemProfile.swift`
-- Modify: `Sources/MacBrain/Services/LocalSystemProfileProvider.swift`
-- Modify: `Sources/MacBrain/Services/LiveMacContextProvider.swift`
-- Create: `Sources/MacBrain/Services/SystemQueryService.swift`
-- Modify: `Sources/MacBrain/Services/LiveMacQueryRouter.swift`
-- Create: `Tests/MacBrainTests/SystemQueryServiceTests.swift`
+- Modify: `Sources/NotchBrain/Models/LiveMacSnapshot.swift`
+- Modify: `Sources/NotchBrain/Models/SystemProfile.swift`
+- Modify: `Sources/NotchBrain/Services/LocalSystemProfileProvider.swift`
+- Modify: `Sources/NotchBrain/Services/LiveMacContextProvider.swift`
+- Create: `Sources/NotchBrain/Services/SystemQueryService.swift`
+- Modify: `Sources/NotchBrain/Services/LiveMacQueryRouter.swift`
+- Create: `Tests/NotchBrainTests/SystemQueryServiceTests.swift`
 
 - [x] **Step 1: Write supported-domain and unsupported-maximum tests**
 
@@ -331,9 +331,9 @@ Expected: all supported domains and limitation cases pass.
 ### Task 7: Tie cache behavior to authoritative revisions and dynamic plans
 
 **Files:**
-- Modify: `Sources/MacBrain/Services/LocalSourceRepository.swift`
-- Modify: `Sources/MacBrain/Services/ResponseCachingResponder.swift`
-- Modify: `Tests/MacBrainTests/ResponseCachingResponderTests.swift`
+- Modify: `Sources/NotchBrain/Services/LocalSourceRepository.swift`
+- Modify: `Sources/NotchBrain/Services/ResponseCachingResponder.swift`
+- Modify: `Tests/NotchBrainTests/ResponseCachingResponderTests.swift`
 
 - [x] **Step 1: Write failing revision/access/dynamic tests**
 

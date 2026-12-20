@@ -16,19 +16,19 @@ Context capture is explicit, visible, scoped to the next request by default, bou
 
 ## Local source connectors
 
-MacBrain connects a source only after the user selects it and confirms its consent flow. The first successful connection immediately indexes the source's existing content and marks it searchable only after a complete source generation has been committed. While MacBrain is running, each connected source is refreshed approximately every five minutes. Concurrent refresh requests share the same committed result, and queries continue to use the last verified generation until a replacement is committed. It remains local-only and does not send source content to a cloud service.
+NotchBrain connects a source only after the user selects it and confirms its consent flow. The first successful connection immediately indexes the source's existing content and marks it searchable only after a complete source generation has been committed. While NotchBrain is running, each connected source is refreshed approximately every five minutes. Concurrent refresh requests share the same committed result, and queries continue to use the last verified generation until a replacement is committed. It remains local-only and does not send source content to a cloud service.
 
-- **Apple Notes:** opt-in. MacBrain asks macOS for Automation access and then indexes Notes accounts and folders available on this Mac.
-- **Apple Mail:** opt-in. MacBrain asks macOS for Automation access and then indexes locally available Mail accounts and mailboxes, preserving sender, recipients, subject, sent date, Mail message/thread identifier, and source provenance.
-- **Apple Calendar:** opt-in. MacBrain requests Calendar access and indexes events across local calendars.
-- **Apple Reminders:** opt-in. MacBrain requests Reminders access and indexes lists, completion state, due dates, and notes.
-- **Apple Contacts:** opt-in. MacBrain requests Contacts access and indexes names, organization, role, email, phone, and web-address fields; it does not read contact notes.
-- **Browser Profiles:** disabled until you explicitly select **Browser Profiles** and confirm. MacBrain then discovers known, supported local profile roots for installed browsers and keeps only those selected browser profiles in its local refresh loop. It does not enable unrelated application integrations.
-- **Messages:** opt-in. MacBrain indexes local message text and conversation provenance. macOS may require Full Disk Access.
-- **Photos metadata:** opt-in. MacBrain requests Photos access and indexes metadata such as media type, dates, dimensions, favorite status, and available location; it does not copy original photo or video files.
-- **Apple Books:** opt-in. MacBrain indexes locally stored book title, author, and library-path metadata. macOS may require Full Disk Access.
+- **Apple Notes:** opt-in. NotchBrain asks macOS for Automation access and then indexes Notes accounts and folders available on this Mac.
+- **Apple Mail:** opt-in. NotchBrain asks macOS for Automation access and then indexes locally available Mail accounts and mailboxes, preserving sender, recipients, subject, sent date, Mail message/thread identifier, and source provenance.
+- **Apple Calendar:** opt-in. NotchBrain requests Calendar access and indexes events across local calendars.
+- **Apple Reminders:** opt-in. NotchBrain requests Reminders access and indexes lists, completion state, due dates, and notes.
+- **Apple Contacts:** opt-in. NotchBrain requests Contacts access and indexes names, organization, role, email, phone, and web-address fields; it does not read contact notes.
+- **Browser Profiles:** disabled until you explicitly select **Browser Profiles** and confirm. NotchBrain then discovers known, supported local profile roots for installed browsers and keeps only those selected browser profiles in its local refresh loop. It does not enable unrelated application integrations.
+- **Messages:** opt-in. NotchBrain indexes local message text and conversation provenance. macOS may require Full Disk Access.
+- **Photos metadata:** opt-in. NotchBrain requests Photos access and indexes metadata such as media type, dates, dimensions, favorite status, and available location; it does not copy original photo or video files.
+- **Apple Books:** opt-in. NotchBrain indexes locally stored book title, author, and library-path metadata. macOS may require Full Disk Access.
 - **Meeting transcripts:** user explicitly chooses one `.txt`, `.md`, `.srt`, or `.vtt` file. Caption timestamps are discarded before search.
-- **Git repositories:** user explicitly chooses one local repository. MacBrain reads local branches and selected commit range metadata, including authors, changed files, and issue or pull-request references found in commit subjects.
+- **Git repositories:** user explicitly chooses one local repository. NotchBrain reads local branches and selected commit range metadata, including authors, changed files, and issue or pull-request references found in commit subjects.
 
 Each source shows its health, item count, last successful sync, and permission failure state. A connected source is queryable only when its local SQLite index records a verified committed generation or a verified empty result. On restart, that database state remains authoritative. Pausing retains already indexed local content but blocks future syncs. If permission is revoked, the source is excluded from retrieval until reauthorization and a successful sync. Reauthorization retries the same source. Deleting a source removes its configuration and all indexed documents from local retrieval; stale legacy state cannot recreate it.
 

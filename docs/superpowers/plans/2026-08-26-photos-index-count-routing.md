@@ -13,7 +13,7 @@
 ### Task 1: Reproduce the phrase-routing defect
 
 **Files:**
-- Modify: `Tests/MacBrainTests/LocalQueryPlannerTests.swift`
+- Modify: `Tests/NotchBrainTests/LocalQueryPlannerTests.swift`
 
 - [ ] **Step 1: Write the failing planner test**
 
@@ -56,7 +56,7 @@ Expected: all planner cases pass, including the screenshot prompt.
 ### Task 2: Prove the response is correct rather than merely nonempty
 
 **Files:**
-- Modify: `Tests/MacBrainTests/QueryPlanResponderTests.swift`
+- Modify: `Tests/NotchBrainTests/QueryPlanResponderTests.swift`
 
 - [ ] **Step 1: Write failing end-to-end tests**
 

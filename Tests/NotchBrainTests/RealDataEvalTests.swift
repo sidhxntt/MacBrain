@@ -44,7 +44,7 @@ final class RealDataEvalTests: XCTestCase {
         } catch let skip as RealDataEvalSkip {
             throw XCTSkip(skip.description)
         }
-        print(EvalReportRenderer.summaryTable(result.report.summary))
+        print(EvalReportRenderer.summaryTables(result.report))
         print("Results: \(result.markdownURL.path)")
     }
 

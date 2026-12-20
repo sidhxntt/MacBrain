@@ -12,15 +12,36 @@ struct ConnectorQueryService: Sendable {
         self.now = now
     }
 
+    /// A rendered connector answer and the documents it lists, if any.
+    struct Answer: Sendable {
+        let text: String
+        let documents: [ConnectorDocument]
+    }
+
     func response(
         for operation: ConnectorQueryOperation,
         scope: Set<SourceConnectorKind>?
     ) async -> String {
+        await answer(for: operation, scope: scope).text
+    }
+
+    func answer(
+        for operation: ConnectorQueryOperation,
+        scope: Set<SourceConnectorKind>?
+    ) async -> Answer {
         let execution = await repository.executeConnectorQuery(
             operation,
             scope: scope,
             now: now()
         )
+        var documents = [ConnectorDocument]()
+        if case .result(let result, _) = execution, result.operation != .count {
+            documents = result.documents
+        }
+        return Answer(text: Self.text(for: execution), documents: documents)
+    }
+
+    private static func text(for execution: ConnectorQueryExecution) -> String {
         switch execution {
         case .result(let result, let sourceKinds):
             return Self.render(result, sourceKinds: sourceKinds)

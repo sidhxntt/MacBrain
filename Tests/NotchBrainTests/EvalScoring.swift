@@ -80,22 +80,63 @@ enum EvalText {
 /// titles, or evidence.
 struct EvalQuestionScore: Codable, Equatable, Sendable {
     let id: String
-    let connector: String
     let category: EvalQuestion.Category
+    let connector: String
     let route: String
     let terminal: String
-    let latencyMilliseconds: Int
     let candidateCount: Int
     let evidenceCount: Int
-    /// `nil` when the question has no `expectedItemTitle`.
+    let latencyMilliseconds: Int
+    /// 1-based rank of the expected item among the traced candidates; `nil`
+    /// when it is absent or ranking does not apply (see `hitAt6`).
+    let expectedRank: Int?
+    /// `nil` when the question has no `expectedItemTitle` or no retrieval
+    /// stage ran for it (follow-ups on inherited evidence, connector and
+    /// file routes, runs that ended without a trace).
     let hitAt6: Bool?
     let hitAt16: Bool?
+    /// `nil` when the question has no `expectedItemTitle`.
     let evidenceHit: Bool?
     let citationHit: Bool?
     let factsMatched: Bool
-    /// Public questions only: true when the answer cites local evidence.
+    /// Public questions only: true unless the answer came from general
+    /// knowledge alone.
     let leaked: Bool?
+    /// The answer is raw evidence excerpts instead of a model answer.
+    let fallback: Bool
     let answerCorrect: Bool
+    /// `answerCorrect` and not a fallback.
+    let answerCorrectModel: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, category, connector, route, terminal, candidateCount, evidenceCount
+        case latencyMilliseconds = "latencyMs"
+        case expectedRank, hitAt6, hitAt16, evidenceHit, citationHit, factsMatched, leaked
+        case fallback, answerCorrect, answerCorrectModel
+    }
+
+    /// Writes every key; a metric that does not apply is an explicit `null`.
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(category, forKey: .category)
+        try container.encode(connector, forKey: .connector)
+        try container.encode(route, forKey: .route)
+        try container.encode(terminal, forKey: .terminal)
+        try container.encode(candidateCount, forKey: .candidateCount)
+        try container.encode(evidenceCount, forKey: .evidenceCount)
+        try container.encode(latencyMilliseconds, forKey: .latencyMilliseconds)
+        try container.encode(expectedRank, forKey: .expectedRank)
+        try container.encode(hitAt6, forKey: .hitAt6)
+        try container.encode(hitAt16, forKey: .hitAt16)
+        try container.encode(evidenceHit, forKey: .evidenceHit)
+        try container.encode(citationHit, forKey: .citationHit)
+        try container.encode(factsMatched, forKey: .factsMatched)
+        try container.encode(leaked, forKey: .leaked)
+        try container.encode(fallback, forKey: .fallback)
+        try container.encode(answerCorrect, forKey: .answerCorrect)
+        try container.encode(answerCorrectModel, forKey: .answerCorrectModel)
+    }
 }
 
 /// What one question produced, as observed by the harness.
@@ -110,15 +151,43 @@ struct EvalAnswerOutcome: Sendable {
 }
 
 enum EvalScoring {
-    /// True when one of the first `k` candidates belongs to the expected
+    /// Terminals that mean the pipeline delivered an answer. Anything else
+    /// (`failed`, `cancelled`, `timeout`, `no-trace`, `provider-unavailable`,
+    /// `local-no-evidence`, `restricted`, or a terminal added later and not
+    /// listed here) can never score as correct.
+    static let completedTerminals: Set<String> = [
+        "ready", "citation-fallback", "lexical-fallback", "file-ready",
+        "connector-query", "connector-capability", "live-ready",
+    ]
+    /// Terminals whose answer is raw evidence excerpts, not a model answer.
+    static let fallbackTerminals: Set<String> = ["citation-fallback", "lexical-fallback"]
+    /// Routes a general-knowledge question may take. Every other route
+    /// answers from local data.
+    static let publicRoutes: Set<String> = ["casual", "evidence-search"]
+    /// Terminals whose answer lists its documents without citation markers,
+    /// so the listed documents count as cited.
+    static let uncitedDocumentTerminals: Set<String> = ["connector-query"]
+
+    /// 1-based position of the first candidate that belongs to the expected
     /// connector (any connector when empty) and matches the expected title.
+    static func rank(
+        in candidates: [RetrievalTraceItem],
+        expectedTitle: String,
+        connector: String
+    ) -> Int? {
+        candidates
+            .firstIndex { matches($0, expectedTitle: expectedTitle, connector: connector) }
+            .map { $0 + 1 }
+    }
+
+    /// True when the expected item is among the first `k` candidates.
     static func hit(
         at k: Int,
         candidates: [RetrievalTraceItem],
         expectedTitle: String,
         connector: String
     ) -> Bool {
-        candidates.prefix(k).contains { matches($0, expectedTitle: expectedTitle, connector: connector) }
+        rank(in: candidates, expectedTitle: expectedTitle, connector: connector).map { $0 <= k } ?? false
     }
 
     static func score(_ question: EvalQuestion, outcome: EvalAnswerOutcome) -> EvalQuestionScore {
@@ -129,39 +198,70 @@ enum EvalScoring {
         let title = question.expectedItemTitle
         let hasTitle = !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let connector = question.connector
+        let terminal = outcome.terminalOverride ?? trace?.terminal ?? "no-trace"
 
-        func titled(_ check: () -> Bool) -> Bool? { hasTitle ? check() : nil }
-
-        let citationHit = titled {
-            citations.contains { matches($0, expectedTitle: title, connector: connector) }
+        func isExpected(_ item: RetrievalTraceItem) -> Bool {
+            matches(item, expectedTitle: title, connector: connector)
         }
+
+        let isRanked = hasTitle && trace?.retrievalRan == true
+        let expectedRank = isRanked
+            ? rank(in: candidates, expectedTitle: title, connector: connector)
+            : nil
+        func hit(at k: Int) -> Bool? {
+            isRanked ? expectedRank.map { $0 <= k } ?? false : nil
+        }
+
+        let evidenceHit = hasTitle ? evidence.contains(where: isExpected) : nil
+        let listsDocumentsUncited = uncitedDocumentTerminals.contains(trace?.terminal ?? "")
+        let citationHit = hasTitle
+            ? citations.contains(where: isExpected) || (listsDocumentsUncited && evidenceHit == true)
+            : nil
         let factsMatched = EvalText.containsEveryFact(
             question.expectedFacts,
             in: EvalText.prose(of: outcome.answer)
         )
-        let leaked: Bool? = question.category == .public ? !citations.isEmpty : nil
+        let leaked = question.category == .public ? !isGeneralKnowledgeOnly(outcome) : nil
+        let fallback = fallbackTerminals.contains(terminal)
+        let answerCorrect = completedTerminals.contains(terminal)
+            && factsMatched
+            && citationHit != false
+            && leaked != true
         let milliseconds = outcome.latency.components.seconds * 1_000
             + outcome.latency.components.attoseconds / 1_000_000_000_000_000
 
         return EvalQuestionScore(
             id: question.id,
-            connector: connector,
             category: question.category,
+            connector: connector,
             route: trace?.route ?? "none",
-            terminal: outcome.terminalOverride ?? trace?.terminal ?? "no-trace",
-            latencyMilliseconds: Int(milliseconds),
+            terminal: terminal,
             candidateCount: candidates.count,
             evidenceCount: evidence.count,
-            hitAt6: titled { hit(at: 6, candidates: candidates, expectedTitle: title, connector: connector) },
-            hitAt16: titled { hit(at: 16, candidates: candidates, expectedTitle: title, connector: connector) },
-            evidenceHit: titled {
-                evidence.contains { matches($0, expectedTitle: title, connector: connector) }
-            },
+            latencyMilliseconds: Int(milliseconds),
+            expectedRank: expectedRank,
+            hitAt6: hit(at: 6),
+            hitAt16: hit(at: 16),
+            evidenceHit: evidenceHit,
             citationHit: citationHit,
             factsMatched: factsMatched,
             leaked: leaked,
-            answerCorrect: factsMatched && citationHit != false && leaked != true
+            fallback: fallback,
+            answerCorrect: answerCorrect,
+            answerCorrectModel: answerCorrect && !fallback
         )
+    }
+
+    /// True when nothing local reached the answer: the route is one a
+    /// general-knowledge question may take, no local content was used, and
+    /// the text carries no citation ID. Without a trace only the text can be
+    /// checked.
+    private static func isGeneralKnowledgeOnly(_ outcome: EvalAnswerOutcome) -> Bool {
+        guard CitationValidator.citationIDs(in: outcome.answer).isEmpty else { return false }
+        guard let trace = outcome.trace else { return true }
+        return publicRoutes.contains(trace.route)
+            && trace.evidence.isEmpty
+            && CitationValidator.citationIDs(in: trace.answer).isEmpty
     }
 
     private static func matches(

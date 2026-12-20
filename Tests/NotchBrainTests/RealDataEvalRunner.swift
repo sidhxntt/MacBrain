@@ -17,6 +17,11 @@ struct RealDataEvalConfiguration: Sendable {
     /// Short git revision used in the results file name.
     let revision: String
     var questionTimeout: Duration = .seconds(180)
+    /// How long a timed-out question waits for its cancelled responder to
+    /// hand over the trace before it is scored without one.
+    var traceGracePeriod: Duration = .seconds(2)
+    /// Where the temporary copy of the data directory is created.
+    var workRoot: URL = FileManager.default.temporaryDirectory
 }
 
 struct RealDataEvalResult: Sendable {
@@ -39,8 +44,8 @@ struct RealDataEvalRunner {
         let plan = try loadPlan()
         try checkDataDirectory()
 
-        let workDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("notchbrain-eval-" + UUID().uuidString, isDirectory: true)
+        EvalWorkDirectory.sweepStale(in: configuration.workRoot)
+        let workDirectory = try EvalWorkDirectory.create(in: configuration.workRoot)
         defer { try? FileManager.default.removeItem(at: workDirectory) }
         try copyDataDirectory(to: workDirectory)
 
@@ -57,17 +62,22 @@ struct RealDataEvalRunner {
         }
         try await checkProvider()
 
-        let traces = EvalTraceBox()
         let chatModel = configuration.chatModel
         let embeddingModel = configuration.embeddingModel
-        let responder = StreamingChatResponder(
-            provider: provider,
-            repository: repository,
-            selectedModel: { chatModel },
-            selectedEmbeddingModel: { embeddingModel },
-            fallback: LocalMockChatResponder(),
-            retrievalTrace: { traces.record($0) }
-        )
+        let provider = provider
+        // One responder and one sink per question: a responder cancelled by
+        // the watchdog may emit its trace late, and that trace must never be
+        // read as the next question's.
+        let makeResponder: @Sendable (EvalTraceBox) -> StreamingChatResponder = { traces in
+            StreamingChatResponder(
+                provider: provider,
+                repository: repository,
+                selectedModel: { chatModel },
+                selectedEmbeddingModel: { embeddingModel },
+                fallback: LocalMockChatResponder(),
+                retrievalTrace: { traces.record($0) }
+            )
+        }
 
         var scores = [EvalQuestionScore]()
         for conversation in plan.conversations {
@@ -77,8 +87,7 @@ struct RealDataEvalRunner {
                 let outcome = await ask(
                     turn.question.question,
                     conversation: history,
-                    responder: responder,
-                    traces: traces
+                    makeResponder: makeResponder
                 )
                 scores.append(EvalScoring.score(turn.question, outcome: outcome))
                 historyAfterTurn.append(history + [
@@ -129,18 +138,16 @@ struct RealDataEvalRunner {
     }
 
     private func copyDataDirectory(to destination: URL) throws {
-        let fileManager = FileManager.default
-        try fileManager.createDirectory(at: destination, withIntermediateDirectories: true)
-        let names = [
-            Self.databaseFileName,
-            Self.databaseFileName + "-wal",
-            Self.databaseFileName + "-shm",
-            Self.sourcesFileName,
-        ]
-        for name in names {
-            let source = configuration.dataDirectory.appendingPathComponent(name)
-            guard fileManager.fileExists(atPath: source.path) else { continue }
-            try fileManager.copyItem(at: source, to: destination.appendingPathComponent(name))
+        try EvalDatabaseSnapshot.copy(
+            from: configuration.dataDirectory.appendingPathComponent(Self.databaseFileName),
+            to: destination.appendingPathComponent(Self.databaseFileName)
+        )
+        let sources = configuration.dataDirectory.appendingPathComponent(Self.sourcesFileName)
+        if FileManager.default.fileExists(atPath: sources.path) {
+            try FileManager.default.copyItem(
+                at: sources,
+                to: destination.appendingPathComponent(Self.sourcesFileName)
+            )
         }
     }
 
@@ -156,10 +163,10 @@ struct RealDataEvalRunner {
     private func ask(
         _ prompt: String,
         conversation: [ChatMessage],
-        responder: StreamingChatResponder,
-        traces: EvalTraceBox
+        makeResponder: @Sendable (EvalTraceBox) -> StreamingChatResponder
     ) async -> EvalAnswerOutcome {
-        traces.reset()
+        let traces = EvalTraceBox()
+        let responder = makeResponder(traces)
         let startedAt = ContinuousClock.now
         let collector = Task {
             var answer = ""
@@ -186,6 +193,9 @@ struct RealDataEvalRunner {
         let latency = startedAt.duration(to: .now)
         watchdog.cancel()
         let timedOut = await watchdog.value
+        if timedOut {
+            await traces.waitForTrace(upTo: configuration.traceGracePeriod)
+        }
         return EvalAnswerOutcome(
             trace: traces.last,
             answer: answer,
@@ -218,7 +228,7 @@ struct RealDataEvalRunner {
     }
 }
 
-/// In-memory trace sink for one question at a time.
+/// In-memory trace sink for one question.
 final class EvalTraceBox: @unchecked Sendable {
     private let lock = NSLock()
     private var traces = [RetrievalTrace]()
@@ -227,11 +237,67 @@ final class EvalTraceBox: @unchecked Sendable {
         lock.withLock { traces.append(trace) }
     }
 
-    func reset() {
-        lock.withLock { traces.removeAll() }
-    }
-
     var last: RetrievalTrace? {
         lock.withLock { traces.last }
+    }
+
+    /// Returns once a trace has been recorded or `duration` has passed.
+    func waitForTrace(upTo duration: Duration) async {
+        let deadline = ContinuousClock.now + duration
+        while last == nil, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+    }
+}
+
+/// The temporary directory holding one run's copy of the data directory.
+/// The copy is personal data, so a run removes it when it ends and the next
+/// run removes whatever a crashed run left behind.
+enum EvalWorkDirectory {
+    static let prefix = "notchbrain-eval-"
+    /// A directory without an owner process ID in its name (written by an
+    /// earlier harness version) counts as abandoned after this long.
+    static let unownedMaximumAge: TimeInterval = 6 * 60 * 60
+
+    /// Creates `notchbrain-eval-<pid>-<uuid>`, readable by the user only.
+    static func create(in root: URL) throws -> URL {
+        let directory = root.appendingPathComponent(
+            "\(prefix)\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        return directory
+    }
+
+    /// Removes work directories whose owning process is gone. Directories of
+    /// live processes (a concurrent run) and anything not named like a work
+    /// directory are left alone.
+    static func sweepStale(
+        in root: URL,
+        now: Date = .now,
+        isProcessAlive: (Int32) -> Bool = { kill($0, 0) == 0 || errno == EPERM }
+    ) {
+        let fileManager = FileManager.default
+        let names = (try? fileManager.contentsOfDirectory(atPath: root.path)) ?? []
+        for name in names where name.hasPrefix(prefix) {
+            let directory = root.appendingPathComponent(name, isDirectory: true)
+            let suffix = String(name.dropFirst(prefix.count))
+            let isStale: Bool
+            if UUID(uuidString: suffix) != nil {
+                let created = (try? fileManager.attributesOfItem(atPath: directory.path)[.creationDate]) as? Date
+                isStale = created.map { now.timeIntervalSince($0) > unownedMaximumAge } ?? false
+            } else if let separator = suffix.firstIndex(of: "-"),
+                      let owner = Int32(suffix[..<separator]),
+                      UUID(uuidString: String(suffix[suffix.index(after: separator)...])) != nil {
+                isStale = !isProcessAlive(owner)
+            } else {
+                isStale = false
+            }
+            if isStale { try? fileManager.removeItem(at: directory) }
+        }
     }
 }

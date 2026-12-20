@@ -3,7 +3,7 @@ import Foundation
 
 /// One entry of `eval/questions.local.json`. See `eval/README.md`.
 struct EvalQuestion: Codable, Equatable, Sendable {
-    enum Category: String, Codable, Sendable {
+    enum Category: String, Codable, CaseIterable, Sendable {
         case lookup
         case structured
         case followUp
@@ -50,13 +50,15 @@ struct EvalQuestion: Codable, Equatable, Sendable {
         return followUpOf
     }
 
-    /// True when a user-specific field still holds the `TODO` placeholder or
-    /// is blank where a value is required. `notes` is free text and ignored.
+    /// True when a field is exactly the `TODO` placeholder, a required field
+    /// is blank, or a non-public entry has nothing to check (no expected
+    /// title and no expected facts). `notes` is free text and ignored.
     var isUnfilled: Bool {
         let fields = [id, question, connector, expectedItemTitle] + expectedFacts + [followUpOf ?? ""]
-        if fields.contains(where: { $0.contains(Self.placeholder) }) { return true }
+        if fields.contains(where: { $0.trimmed == Self.placeholder }) { return true }
         if id.trimmed.isEmpty || question.trimmed.isEmpty { return true }
-        return expectedFacts.contains { $0.trimmed.isEmpty }
+        if expectedFacts.contains(where: { $0.trimmed.isEmpty }) { return true }
+        return category != .public && expectedItemTitle.trimmed.isEmpty && expectedFacts.isEmpty
     }
 }
 
@@ -64,7 +66,7 @@ struct EvalQuestion: Codable, Equatable, Sendable {
 /// and the entries skipped (by ID only).
 struct EvalQuestionPlan: Equatable, Sendable {
     enum SkipReason: String, Codable, Sendable {
-        /// A field still holds `TODO` or is blank.
+        /// A field is `TODO` or blank, or the entry has nothing to check.
         case unfilled
         /// Unknown connector kind or duplicate ID.
         case invalid

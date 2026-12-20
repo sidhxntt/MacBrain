@@ -89,13 +89,62 @@ final class EvalScoringTests: XCTestCase {
         XCTAssertEqual(score.latencyMilliseconds, 1_250)
         XCTAssertEqual(score.candidateCount, 2)
         XCTAssertEqual(score.evidenceCount, 2)
+        XCTAssertEqual(score.expectedRank, 2)
         XCTAssertEqual(score.hitAt6, true)
         XCTAssertEqual(score.hitAt16, true)
         XCTAssertEqual(score.evidenceHit, true)
         XCTAssertEqual(score.citationHit, true)
         XCTAssertTrue(score.factsMatched)
         XCTAssertNil(score.leaked)
+        XCTAssertFalse(score.fallback)
         XCTAssertTrue(score.answerCorrect)
+        XCTAssertTrue(score.answerCorrectModel)
+    }
+
+    func testExpectedRankAndHitsFollowThePositionInTheCandidateList() {
+        let question = EvalQuestion(
+            id: "notes-owner", question: "Who owns quartz?", connector: "appleNotes",
+            expectedItemTitle: "Quartz", expectedFacts: ["Nila Quill"], category: .lookup
+        )
+        func score(rank: Int?) -> EvalQuestionScore {
+            var candidates = (0..<12).map { item(title: "Filler \($0)", kind: "appleNotes") }
+            if let rank { candidates.insert(item(title: "Quartz decision", kind: "appleNotes"), at: rank - 1) }
+            let trace = trace(candidates: candidates, answer: "Nila Quill.")
+            return EvalScoring.score(question, outcome: outcome(trace, answer: trace.answer))
+        }
+
+        XCTAssertEqual(score(rank: 1).expectedRank, 1)
+        XCTAssertEqual(score(rank: 7).expectedRank, 7)
+        XCTAssertEqual(score(rank: 7).hitAt6, false)
+        XCTAssertEqual(score(rank: 7).hitAt16, true)
+        XCTAssertNil(score(rank: nil).expectedRank)
+        XCTAssertEqual(score(rank: nil).hitAt16, false)
+    }
+
+    func testHitsDoNotApplyWhenNoRetrievalRan() {
+        let question = EvalQuestion(
+            id: "notes-source", question: "Where did you get that?", connector: "appleNotes",
+            expectedItemTitle: "Quartz", expectedFacts: [], category: .followUp, followUpOf: "notes-owner"
+        )
+        let inherited = trace(
+            retrievalRan: false,
+            evidence: [evidence("S1", title: "Quartz decision", kind: "appleNotes")],
+            answer: "From your note. [S1]"
+        )
+
+        let score = EvalScoring.score(question, outcome: outcome(inherited, answer: inherited.answer))
+        let withoutTrace = EvalScoring.score(question, outcome: EvalAnswerOutcome(
+            trace: nil, answer: "", terminalOverride: "timeout", latency: .zero
+        ))
+
+        XCTAssertNil(score.hitAt6)
+        XCTAssertNil(score.hitAt16)
+        XCTAssertNil(score.expectedRank)
+        XCTAssertEqual(score.evidenceHit, true)
+        XCTAssertEqual(score.citationHit, true)
+        XCTAssertTrue(score.answerCorrect)
+        XCTAssertNil(withoutTrace.hitAt6)
+        XCTAssertEqual(withoutTrace.evidenceHit, false)
     }
 
     func testScoreRequiresCitationToExpectedItemWhenTitleIsSet() {
@@ -138,23 +187,196 @@ final class EvalScoringTests: XCTestCase {
     }
 
     func testScorePublicQuestionFailsWhenLocalEvidenceIsCited() {
-        let question = EvalQuestion(
-            id: "public-k8s", question: "What is Kubernetes?", connector: "",
-            expectedItemTitle: "", expectedFacts: [], category: .public
-        )
         let leaking = trace(
             evidence: [evidence("S1", title: "Handbook", kind: "folder")],
             answer: "Kubernetes orchestrates containers. [S1]"
         )
         let clean = trace(route: "casual", answer: "Kubernetes orchestrates containers.")
+        let cleanAfterSearch = trace(route: "evidence-search", answer: "Kubernetes orchestrates containers.")
 
-        let leaked = EvalScoring.score(question, outcome: outcome(leaking, answer: leaking.answer))
-        let passed = EvalScoring.score(question, outcome: outcome(clean, answer: clean.answer))
+        let leaked = EvalScoring.score(publicQuestion, outcome: outcome(leaking, answer: leaking.answer))
+        let passed = EvalScoring.score(publicQuestion, outcome: outcome(clean, answer: clean.answer))
+        let passedAfterSearch = EvalScoring.score(
+            publicQuestion,
+            outcome: outcome(cleanAfterSearch, answer: cleanAfterSearch.answer)
+        )
 
         XCTAssertEqual(leaked.leaked, true)
         XCTAssertFalse(leaked.answerCorrect)
         XCTAssertEqual(passed.leaked, false)
         XCTAssertTrue(passed.answerCorrect)
+        XCTAssertEqual(passedAfterSearch.leaked, false)
+        XCTAssertTrue(passedAfterSearch.answerCorrect)
+    }
+
+    func testScorePublicQuestionLeaksWhenEvidenceReachedTheModelUncited() {
+        let uncited = trace(
+            evidence: [evidence("S1", title: "Handbook", kind: "folder")],
+            answer: "Kubernetes orchestrates containers."
+        )
+
+        let score = EvalScoring.score(publicQuestion, outcome: outcome(uncited, answer: uncited.answer))
+
+        XCTAssertEqual(score.leaked, true)
+        XCTAssertFalse(score.answerCorrect)
+    }
+
+    func testScorePublicQuestionLeaksOnFileReadyRoute() {
+        let file = ConnectorDocument(
+            connectorID: UUID(), externalID: "/tmp/handbook.md", title: "handbook.md",
+            text: "", sourceLabel: "Folder"
+        )
+        let fileReady = RetrievalTrace(
+            plan: .evidenceSearch(scope: nil),
+            route: "evidence-search",
+            rankedCandidates: nil,
+            evidence: [],
+            documents: [.document(file, connectorKind: "folder", citationID: "S1")],
+            terminal: "file-ready",
+            answer: "## handbook.md\n\nKubernetes notes\n\n### Sources\n- [S1] [folder] handbook.md\n\n"
+        )
+        // What the trace looked like before file answers carried evidence:
+        // the Sources line alone must still count as a leak.
+        let withoutEvidence = trace(terminal: "file-ready", answer: fileReady.answer)
+
+        let score = EvalScoring.score(publicQuestion, outcome: outcome(fileReady, answer: fileReady.answer))
+        let textOnly = EvalScoring.score(
+            publicQuestion,
+            outcome: outcome(withoutEvidence, answer: withoutEvidence.answer)
+        )
+
+        XCTAssertEqual(score.terminal, "file-ready")
+        XCTAssertEqual(score.evidenceCount, 1)
+        XCTAssertEqual(score.leaked, true)
+        XCTAssertFalse(score.answerCorrect)
+        XCTAssertEqual(textOnly.leaked, true)
+        XCTAssertFalse(textOnly.answerCorrect)
+    }
+
+    func testScorePublicQuestionLeaksOnLocalRoutes() {
+        for (route, terminal) in [
+            ("connector-query", "connector-query"),
+            ("connector-capability", "connector-capability"),
+            ("system", "live-ready"),
+            ("restricted", "restricted"),
+        ] {
+            let local = trace(route: route, retrievalRan: false, terminal: terminal, answer: "There are 42 notes.")
+
+            let score = EvalScoring.score(publicQuestion, outcome: outcome(local, answer: local.answer))
+
+            XCTAssertEqual(score.leaked, true, route)
+            XCTAssertFalse(score.answerCorrect, route)
+        }
+    }
+
+    func testScoreLookupAnsweredByFileReadyCountsItsFile() {
+        let question = EvalQuestion(
+            id: "folder-file", question: "Show handbook.md", connector: "folder",
+            expectedItemTitle: "handbook", expectedFacts: ["Kubernetes notes"], category: .lookup
+        )
+        let file = ConnectorDocument(
+            connectorID: UUID(), externalID: "/tmp/handbook.md", title: "handbook.md",
+            text: "", sourceLabel: "Folder"
+        )
+        let fileReady = RetrievalTrace(
+            plan: .evidenceSearch(scope: nil),
+            route: "evidence-search",
+            rankedCandidates: nil,
+            evidence: [],
+            documents: [.document(file, connectorKind: "folder", citationID: "S1")],
+            terminal: "file-ready",
+            answer: "## handbook.md\n\nKubernetes notes\n\n### Sources\n- [S1] [folder] handbook.md\n\n"
+        )
+
+        let score = EvalScoring.score(question, outcome: outcome(fileReady, answer: fileReady.answer))
+
+        XCTAssertNil(score.hitAt6, "No retrieval ran.")
+        XCTAssertEqual(score.evidenceHit, true)
+        XCTAssertEqual(score.citationHit, true)
+        XCTAssertTrue(score.answerCorrect)
+        XCTAssertTrue(score.answerCorrectModel)
+    }
+
+    func testScoreConnectorQueryCountsItsListedDocumentsAsCited() {
+        let question = EvalQuestion(
+            id: "notes-newest", question: "What is my newest note?", connector: "appleNotes",
+            expectedItemTitle: "Quartz", expectedFacts: [], category: .structured
+        )
+        func listing(_ title: String) -> RetrievalTrace {
+            let note = ConnectorDocument(
+                connectorID: UUID(), externalID: "note-1", title: title, text: "", sourceLabel: "Apple Notes"
+            )
+            return RetrievalTrace(
+                plan: .connector(.newest(limit: 1), scope: [.appleNotes]),
+                route: "connector-query",
+                rankedCandidates: nil,
+                evidence: [],
+                documents: [.document(note, connectorKind: "appleNotes")],
+                terminal: "connector-query",
+                answer: "\(title) — Apple Notes — Modified: 17 Jan 2041"
+            )
+        }
+        let right = listing("Quartz decision")
+        let wrong = listing("Ember request")
+
+        let hit = EvalScoring.score(question, outcome: outcome(right, answer: right.answer))
+        let miss = EvalScoring.score(question, outcome: outcome(wrong, answer: wrong.answer))
+
+        XCTAssertNil(hit.hitAt16)
+        XCTAssertEqual(hit.evidenceHit, true)
+        XCTAssertEqual(hit.citationHit, true)
+        XCTAssertTrue(hit.answerCorrect)
+        XCTAssertEqual(miss.evidenceHit, false)
+        XCTAssertEqual(miss.citationHit, false)
+        XCTAssertFalse(miss.answerCorrect)
+    }
+
+    func testAnswerIsNeverCorrectWithoutACompletedTerminal() {
+        let followUp = EvalQuestion(
+            id: "notes-source", question: "Where did you get that?", connector: "appleNotes",
+            expectedItemTitle: "", expectedFacts: ["note"], category: .followUp
+        )
+        for terminal in [
+            "failed", "cancelled", "provider-unavailable", "local-no-evidence", "restricted", "not-a-known-terminal",
+        ] {
+            let ended = trace(route: "casual", terminal: terminal, answer: "From a note.")
+            for question in [publicQuestion, followUp] {
+                let score = EvalScoring.score(question, outcome: outcome(ended, answer: ended.answer))
+                XCTAssertTrue(score.factsMatched, terminal)
+                XCTAssertFalse(score.answerCorrect, "\(question.id) on \(terminal)")
+                XCTAssertFalse(score.answerCorrectModel, "\(question.id) on \(terminal)")
+            }
+        }
+        let complete = trace(route: "casual", answer: "From a note.")
+        for (override, hasTrace) in [("timeout", true), ("timeout", false), (nil, false)] {
+            let score = EvalScoring.score(publicQuestion, outcome: EvalAnswerOutcome(
+                trace: hasTrace ? complete : nil, answer: "From a note.",
+                terminalOverride: override, latency: .zero
+            ))
+            XCTAssertEqual(score.terminal, override ?? "no-trace")
+            XCTAssertFalse(score.answerCorrect)
+            XCTAssertEqual(score.leaked, false, "An unfinished run with no local content is not a leak.")
+        }
+    }
+
+    func testFallbackAnswersAreCorrectOnlyInTheLenientColumn() {
+        let question = EvalQuestion(
+            id: "notes-owner", question: "Who owns quartz?", connector: "appleNotes",
+            expectedItemTitle: "Quartz", expectedFacts: ["Nila Quill"], category: .lookup
+        )
+        for terminal in ["citation-fallback", "lexical-fallback"] {
+            let fallback = trace(
+                evidence: [evidence("S1", title: "Quartz decision", kind: "appleNotes")],
+                terminal: terminal,
+                answer: "Here is the matching local evidence:\n\n- [S1] Quartz decision: Owner: Nila Quill"
+            )
+
+            let score = EvalScoring.score(question, outcome: outcome(fallback, answer: fallback.answer))
+
+            XCTAssertTrue(score.fallback, terminal)
+            XCTAssertTrue(score.answerCorrect, terminal)
+            XCTAssertFalse(score.answerCorrectModel, terminal)
+        }
     }
 
     func testScoreTimeoutOverridesTerminalAndFactsIgnoreSourcesList() {
@@ -192,7 +414,13 @@ final class EvalScoringTests: XCTestCase {
           {"id": "blank-fact", "question": "How many notes?", "connector": "appleNotes",
            "expectedItemTitle": "", "expectedFacts": [""], "category": "structured"},
           {"id": "bad-connector", "question": "Who?", "connector": "notes",
-           "expectedItemTitle": "", "expectedFacts": [], "category": "lookup"},
+           "expectedItemTitle": "", "expectedFacts": ["x"], "category": "lookup"},
+          {"id": "nothing-to-check", "question": "Who?", "connector": "appleNotes",
+           "expectedItemTitle": " ", "expectedFacts": [], "category": "lookup"},
+          {"id": "todo-in-title", "question": "What is on my TODO list?", "connector": "appleNotes",
+           "expectedItemTitle": "TODO list", "expectedFacts": ["Buy TODO stickers"], "category": "lookup"},
+          {"id": "todo-padded", "question": "Who?", "connector": "appleNotes",
+           "expectedItemTitle": " TODO ", "expectedFacts": ["x"], "category": "lookup"},
           {"id": "public", "question": "What is Kubernetes?", "connector": "",
            "expectedItemTitle": "", "expectedFacts": [], "category": "public"}
         ]
@@ -200,17 +428,22 @@ final class EvalScoringTests: XCTestCase {
         let questions = try EvalQuestionPlan.decode(Data(json.utf8))
         let plan = EvalQuestionPlan(questions: questions)
 
-        XCTAssertEqual(questions.count, 6)
+        XCTAssertEqual(questions.count, 9)
         XCTAssertEqual(questions[0].notes, "TODO notes are free text and do not block a run")
         XCTAssertNil(questions[0].followUpOf)
-        XCTAssertEqual(plan.conversations.map { $0.turns.map(\.question.id) }, [["filled"], ["public"]])
+        XCTAssertEqual(
+            plan.conversations.map { $0.turns.map(\.question.id) },
+            [["filled"], ["todo-in-title"], ["public"]]
+        )
         XCTAssertEqual(plan.skipped, [
             "todo-title": .unfilled,
             "todo-fact": .unfilled,
             "blank-fact": .unfilled,
             "bad-connector": .invalid,
+            "nothing-to-check": .unfilled,
+            "todo-padded": .unfilled,
         ])
-        XCTAssertEqual(plan.runnableCount, 2)
+        XCTAssertEqual(plan.runnableCount, 3)
     }
 
     func testFollowUpsRunAfterTheirParentInOneConversation() {
@@ -255,23 +488,49 @@ final class EvalScoringTests: XCTestCase {
 
     func testSummaryRowsAggregateOverallAndPerConnector() {
         let scores = [
-            score("a", connector: "appleNotes", hit6: true, hit16: true, evidence: true, correct: true),
-            score("b", connector: "appleNotes", hit6: false, hit16: true, evidence: false, correct: false),
-            score("c", connector: "appleMail", hit6: nil, hit16: nil, evidence: nil, correct: true),
-            score("d", connector: "", category: .public, correct: false, leaked: true),
+            score("a", connector: "appleNotes", rank: 1, evidence: true, correct: true),
+            score("b", connector: "appleNotes", rank: 8, evidence: false, correct: false),
+            score("c", connector: "appleMail", ranked: false, correct: true),
+            score("d", connector: "", category: .public, ranked: false, correct: false, leaked: true),
+            score("e", connector: "appleNotes", rank: nil, evidence: true, correct: true, fallback: true),
         ]
 
         let rows = EvalSummaryRow.rows(for: scores)
 
         XCTAssertEqual(rows.map(\.group), ["overall", "(none)", "appleMail", "appleNotes"])
-        XCTAssertEqual(rows[0].n, 4)
-        XCTAssertEqual(rows[0].hitAt6, EvalRatio([true, false]))
-        XCTAssertEqual(rows[0].hitAt16.rendered, "2/2 (100%)")
-        XCTAssertEqual(rows[0].evidenceHit.rendered, "1/2 (50%)")
-        XCTAssertEqual(rows[0].answerCorrect.rendered, "2/4 (50%)")
+        XCTAssertEqual(rows[0].n, 5)
+        XCTAssertEqual(rows[0].hitAt6, EvalRatio([true, false, false]))
+        XCTAssertEqual(rows[0].hitAt16.rendered, "2/3 (67%)")
+        XCTAssertEqual(try XCTUnwrap(rows[0].meanReciprocalRank), (1 + 1.0 / 8 + 0) / 3, accuracy: 1e-9)
+        XCTAssertEqual(rows[0].renderedMeanReciprocalRank, "0.38")
+        XCTAssertEqual(rows[0].evidenceHit.rendered, "2/3 (67%)")
+        XCTAssertEqual(rows[0].answerCorrect.rendered, "3/5 (60%)")
+        XCTAssertEqual(rows[0].answerCorrectModel.rendered, "2/5 (40%)")
+        XCTAssertEqual(rows[0].fallbacks, 1)
         XCTAssertEqual(rows[0].leakFailures, 1)
         XCTAssertEqual(rows[2].hitAt6.rendered, "–")
-        XCTAssertEqual(rows[3].answerCorrect.rendered, "1/2 (50%)")
+        XCTAssertNil(rows[2].meanReciprocalRank)
+        XCTAssertEqual(rows[2].renderedMeanReciprocalRank, "–")
+        XCTAssertEqual(rows[3].answerCorrect.rendered, "2/3 (67%)")
+    }
+
+    func testSummaryRowsPerCategoryFollowDeclarationOrder() {
+        let scores = [
+            score("p", connector: "", category: .public, ranked: false, correct: true, leaked: false),
+            score("f", connector: "appleNotes", category: .followUp, ranked: false, evidence: true, correct: true),
+            score("l1", connector: "appleNotes", rank: 2, evidence: true, correct: true),
+            score("l2", connector: "appleMail", rank: nil, evidence: false, correct: false),
+        ]
+
+        let rows = EvalSummaryRow.categoryRows(for: scores)
+
+        XCTAssertEqual(rows.map(\.group), ["lookup", "followUp", "public"])
+        XCTAssertEqual(rows[0].n, 2)
+        XCTAssertEqual(rows[0].hitAt6.rendered, "1/2 (50%)")
+        XCTAssertEqual(try XCTUnwrap(rows[0].meanReciprocalRank), 0.25, accuracy: 1e-9)
+        XCTAssertEqual(rows[1].hitAt16.rendered, "–", "Follow-ups on inherited evidence have no ranking.")
+        XCTAssertEqual(rows[1].evidenceHit.rendered, "1/1 (100%)")
+        XCTAssertEqual(rows[2].leakFailures, 0)
     }
 
     func testMarkdownAndJSONContainOnlyIdentifiersAndMetrics() throws {
@@ -287,29 +546,79 @@ final class EvalScoringTests: XCTestCase {
             embeddingModel: "nomic-embed-text",
             skipped: ["todo-1": .unfilled, "todo-2": .unfilled, "bad": .invalid],
             questions: [
-                score("notes-owner", connector: "appleNotes", hit6: true, hit16: true, evidence: true, correct: true),
+                score("notes-owner", connector: "appleNotes", rank: 2, evidence: true, correct: true),
+                score("public-k8s", connector: "", category: .public, ranked: false, correct: true, leaked: false),
             ]
         )
 
         let markdown = EvalReportRenderer.markdown(report)
         let table = EvalReportRenderer.summaryTable(report.summary)
+        let categoryTable = EvalReportRenderer.summaryTable(report.categorySummary)
         let json = try XCTUnwrap(String(data: try EvalReportRenderer.json(report), encoding: .utf8))
 
         XCTAssertEqual(EvalReportRenderer.fileStem(generatedAt: generatedAt, revision: "abc1234"), "20261220-090507-abc1234")
         XCTAssertEqual(table, """
-        | Group | n | hit@6 | hit@16 | Evidence hit | Answer correct | Leak failures |
-        |---|---:|---:|---:|---:|---:|---:|
-        | overall | 1 | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 0 |
-        | appleNotes | 1 | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 0 |
+        | Group | n | hit@6 | hit@16 | MRR | Evidence hit | Answer correct | Answer correct (model) | Fallback | Leak failures |
+        |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+        | overall | 2 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 2/2 (100%) | 2/2 (100%) | 0 | 0 |
+        | (none) | 1 | – | – | – | – | 1/1 (100%) | 1/1 (100%) | 0 | 0 |
+        | appleNotes | 1 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 0 | 0 |
+        """)
+        XCTAssertEqual(categoryTable, """
+        | Group | n | hit@6 | hit@16 | MRR | Evidence hit | Answer correct | Answer correct (model) | Fallback | Leak failures |
+        |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+        | lookup | 1 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 0 | 0 |
+        | public | 1 | – | – | – | – | 1/1 (100%) | 1/1 (100%) | 0 | 0 |
         """)
         XCTAssertTrue(markdown.hasPrefix("# NotchBrain eval 20261220-090507-abc1234\n"))
         XCTAssertTrue(markdown.contains("- Questions skipped: 3 (invalid 1, unfilled 2)"))
-        XCTAssertTrue(markdown.contains(table))
+        XCTAssertTrue(markdown.contains("## By connector\n\n" + table))
+        XCTAssertTrue(markdown.contains("## By category\n\n" + categoryTable))
+        XCTAssertEqual(
+            EvalReportRenderer.summaryTables(report),
+            "## By connector\n\n\(table)\n\n## By category\n\n\(categoryTable)"
+        )
         XCTAssertTrue(json.contains("\"notes-owner\""))
         XCTAssertTrue(json.contains("\"hitAt16\" : true"))
         let decoded = try JSONDecoder.iso8601.decode(EvalRunReport.self, from: Data(json.utf8))
         XCTAssertEqual(decoded.questions, report.questions)
         XCTAssertEqual(decoded.skipped, report.skipped)
+        XCTAssertEqual(decoded.categorySummary.map(\.group), ["lookup", "public"])
+    }
+
+    func testPerQuestionJSONCarriesEveryMetricKeyWithExplicitNulls() throws {
+        let report = EvalRunReport(
+            generatedAt: .now, revision: "abc1234", chatModel: "qwen3:8b", embeddingModel: "nomic-embed-text",
+            skipped: [:],
+            questions: [
+                score("notes-owner", connector: "appleNotes", rank: 3, evidence: true, correct: true),
+                score("public-k8s", connector: "", category: .public, ranked: false, correct: true, leaked: false),
+            ]
+        )
+
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: try EvalReportRenderer.json(report)) as? [String: Any]
+        )
+        let questions = try XCTUnwrap(object["questions"] as? [[String: Any]])
+        let expectedKeys: Set<String> = [
+            "id", "category", "connector", "route", "terminal", "candidateCount", "evidenceCount",
+            "latencyMs", "expectedRank", "hitAt6", "hitAt16", "evidenceHit", "citationHit",
+            "factsMatched", "leaked", "fallback", "answerCorrect", "answerCorrectModel",
+        ]
+
+        XCTAssertEqual(questions.map { Set($0.keys) }, [expectedKeys, expectedKeys])
+        XCTAssertEqual(questions[0]["category"] as? String, "lookup")
+        XCTAssertEqual(questions[0]["connector"] as? String, "appleNotes")
+        XCTAssertEqual(questions[0]["route"] as? String, "evidence-search")
+        XCTAssertEqual(questions[0]["terminal"] as? String, "ready")
+        XCTAssertEqual(questions[0]["candidateCount"] as? Int, 4)
+        XCTAssertEqual(questions[0]["evidenceCount"] as? Int, 2)
+        XCTAssertEqual(questions[0]["latencyMs"] as? Int, 10)
+        XCTAssertEqual(questions[0]["expectedRank"] as? Int, 3)
+        XCTAssertTrue(questions[1]["expectedRank"] is NSNull)
+        XCTAssertTrue(questions[1]["hitAt6"] is NSNull)
+        XCTAssertEqual(questions[1]["leaked"] as? Bool, false)
+        XCTAssertTrue(questions[0]["leaked"] is NSNull)
     }
 
     // MARK: Helpers
@@ -322,10 +631,18 @@ final class EvalScoringTests: XCTestCase {
         RetrievalTraceEvidence(citationID: citationID, item: item(title: title, kind: kind))
     }
 
+    private var publicQuestion: EvalQuestion {
+        EvalQuestion(
+            id: "public-k8s", question: "What is Kubernetes?", connector: "",
+            expectedItemTitle: "", expectedFacts: [], category: .public
+        )
+    }
+
     /// Builds a trace the way the responder does: evidence is resolved
     /// against the ranked candidates by chunk ID.
     private func trace(
         route: String = "evidence-search",
+        retrievalRan: Bool = true,
         candidates: [RetrievalTraceItem] = [],
         evidence: [RetrievalTraceEvidence] = [],
         terminal: String = "ready",
@@ -334,7 +651,7 @@ final class EvalScoringTests: XCTestCase {
         RetrievalTrace(
             plan: .evidenceSearch(scope: nil),
             route: route,
-            rankedCandidates: candidates,
+            rankedCandidates: retrievalRan ? candidates : nil,
             evidence: evidence.map { traced in
                 RetrievalEvidence(
                     citationID: traced.citationID, chunkID: traced.item.chunkID,
@@ -360,21 +677,28 @@ final class EvalScoringTests: XCTestCase {
         )
     }
 
+    /// A score whose expected item sits at `rank` among the candidates
+    /// (`nil`: not found), or to which ranking does not apply (`ranked: false`).
     private func score(
         _ id: String,
         connector: String,
         category: EvalQuestion.Category = .lookup,
-        hit6: Bool? = nil,
-        hit16: Bool? = nil,
+        ranked: Bool = true,
+        rank: Int? = nil,
         evidence: Bool? = nil,
         correct: Bool,
-        leaked: Bool? = nil
+        leaked: Bool? = nil,
+        fallback: Bool = false
     ) -> EvalQuestionScore {
         EvalQuestionScore(
-            id: id, connector: connector, category: category, route: "evidence-search", terminal: "ready",
-            latencyMilliseconds: 10, candidateCount: 0, evidenceCount: 0,
-            hitAt6: hit6, hitAt16: hit16, evidenceHit: evidence, citationHit: evidence,
-            factsMatched: correct, leaked: leaked, answerCorrect: correct
+            id: id, category: category, connector: connector, route: "evidence-search", terminal: "ready",
+            candidateCount: 4, evidenceCount: 2, latencyMilliseconds: 10,
+            expectedRank: ranked ? rank : nil,
+            hitAt6: ranked ? rank.map { $0 <= 6 } ?? false : nil,
+            hitAt16: ranked ? rank.map { $0 <= 16 } ?? false : nil,
+            evidenceHit: evidence, citationHit: evidence,
+            factsMatched: correct, leaked: leaked, fallback: fallback,
+            answerCorrect: correct, answerCorrectModel: correct && !fallback
         )
     }
 }

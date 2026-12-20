@@ -26,8 +26,16 @@ struct EvalSummaryRow: Codable, Equatable, Sendable {
     let n: Int
     let hitAt6: EvalRatio
     let hitAt16: EvalRatio
+    /// Mean reciprocal rank of the expected item over the questions hit@k
+    /// applies to (0 for an item outside the traced candidates); `nil` when
+    /// there are none.
+    let meanReciprocalRank: Double?
     let evidenceHit: EvalRatio
+    /// Lenient: a raw-evidence fallback that contains the facts counts.
     let answerCorrect: EvalRatio
+    /// Strict: fallback answers count as wrong.
+    let answerCorrectModel: EvalRatio
+    let fallbacks: Int
     let leakFailures: Int
 
     init(group: String, scores: [EvalQuestionScore]) {
@@ -35,9 +43,21 @@ struct EvalSummaryRow: Codable, Equatable, Sendable {
         n = scores.count
         hitAt6 = EvalRatio(scores.map(\.hitAt6))
         hitAt16 = EvalRatio(scores.map(\.hitAt16))
+        let reciprocalRanks = scores
+            .filter { $0.hitAt16 != nil }
+            .map { $0.expectedRank.map { 1 / Double($0) } ?? 0 }
+        meanReciprocalRank = reciprocalRanks.isEmpty
+            ? nil
+            : reciprocalRanks.reduce(0, +) / Double(reciprocalRanks.count)
         evidenceHit = EvalRatio(scores.map(\.evidenceHit))
         answerCorrect = EvalRatio(scores.map(\.answerCorrect))
+        answerCorrectModel = EvalRatio(scores.map(\.answerCorrectModel))
+        fallbacks = scores.filter(\.fallback).count
         leakFailures = scores.filter { $0.leaked == true }.count
+    }
+
+    var renderedMeanReciprocalRank: String {
+        meanReciprocalRank.map { String(format: "%.2f", $0) } ?? "–"
     }
 
     /// The overall row followed by one row per connector, sorted by name.
@@ -48,6 +68,14 @@ struct EvalSummaryRow: Codable, Equatable, Sendable {
         return [EvalSummaryRow(group: overallGroup, scores: scores)]
             + byConnector.keys.sorted().map { EvalSummaryRow(group: $0, scores: byConnector[$0] ?? []) }
     }
+
+    /// One row per category that has questions, in declaration order.
+    static func categoryRows(for scores: [EvalQuestionScore]) -> [EvalSummaryRow] {
+        EvalQuestion.Category.allCases.compactMap { category in
+            let matching = scores.filter { $0.category == category }
+            return matching.isEmpty ? nil : EvalSummaryRow(group: category.rawValue, scores: matching)
+        }
+    }
 }
 
 /// Contents of one results pair. Question IDs and metrics only.
@@ -57,7 +85,10 @@ struct EvalRunReport: Codable, Equatable, Sendable {
     let chatModel: String
     let embeddingModel: String
     let skipped: [String: EvalQuestionPlan.SkipReason]
+    /// Overall, then per connector.
     let summary: [EvalSummaryRow]
+    /// Per category.
+    let categorySummary: [EvalSummaryRow]
     let questions: [EvalQuestionScore]
 
     init(
@@ -74,6 +105,7 @@ struct EvalRunReport: Codable, Equatable, Sendable {
         self.embeddingModel = embeddingModel
         self.skipped = skipped
         self.summary = EvalSummaryRow.rows(for: questions)
+        self.categorySummary = EvalSummaryRow.categoryRows(for: questions)
         self.questions = questions
     }
 }
@@ -89,14 +121,29 @@ enum EvalReportRenderer {
 
     static func summaryTable(_ rows: [EvalSummaryRow]) -> String {
         let header = [
-            "| Group | n | hit@6 | hit@16 | Evidence hit | Answer correct | Leak failures |",
-            "|---|---:|---:|---:|---:|---:|---:|",
+            "| Group | n | hit@6 | hit@16 | MRR | Evidence hit | Answer correct | Answer correct (model) | Fallback | Leak failures |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
         let body = rows.map { row in
             "| \(row.group) | \(row.n) | \(row.hitAt6.rendered) | \(row.hitAt16.rendered) | "
-                + "\(row.evidenceHit.rendered) | \(row.answerCorrect.rendered) | \(row.leakFailures) |"
+                + "\(row.renderedMeanReciprocalRank) | \(row.evidenceHit.rendered) | "
+                + "\(row.answerCorrect.rendered) | \(row.answerCorrectModel.rendered) | "
+                + "\(row.fallbacks) | \(row.leakFailures) |"
         }
         return (header + body).joined(separator: "\n")
+    }
+
+    /// The per-connector and per-category tables; this is all the test log shows.
+    static func summaryTables(_ report: EvalRunReport) -> String {
+        """
+        ## By connector
+
+        \(summaryTable(report.summary))
+
+        ## By category
+
+        \(summaryTable(report.categorySummary))
+        """
     }
 
     static func markdown(_ report: EvalRunReport) -> String {
@@ -115,9 +162,9 @@ enum EvalReportRenderer {
         - Questions run: \(report.questions.count)
         - Questions skipped: \(report.skipped.count)\(skippedDetail.isEmpty ? "" : " (\(skippedDetail))")
 
-        hit@k, evidence hit, and citation checks apply only to questions with an `expectedItemTitle`. Per-question metrics are in the sibling `.json`.
+        hit@6, hit@16 and MRR count only questions with an `expectedItemTitle` for which retrieval ran; evidence hit and the citation check count every question with an `expectedItemTitle`. "Answer correct (model)" counts a raw-evidence fallback as wrong. Per-question metrics are in the sibling `.json`.
 
-        \(summaryTable(report.summary))
+        \(summaryTables(report))
 
         """
     }

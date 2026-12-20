@@ -28,6 +28,7 @@ final class RetrievalTraceTests: XCTestCase {
         XCTAssertEqual(trace.plan, .evidenceSearch(scope: [.appleNotes]))
         XCTAssertEqual(trace.route, "evidence-search")
         XCTAssertEqual(trace.terminal, "ready")
+        XCTAssertTrue(trace.retrievalRan)
         XCTAssertEqual(trace.answer, response)
         let top = try XCTUnwrap(trace.candidates.first)
         XCTAssertEqual(top.documentTitle, "Quartz decision")
@@ -67,8 +68,74 @@ final class RetrievalTraceTests: XCTestCase {
         XCTAssertEqual(trace.route, "connector-query")
         XCTAssertEqual(trace.terminal, "connector-query")
         XCTAssertEqual(trace.answer, response)
+        XCTAssertFalse(trace.retrievalRan)
         XCTAssertTrue(trace.candidates.isEmpty)
-        XCTAssertTrue(trace.evidence.isEmpty)
+        XCTAssertTrue(trace.evidence.isEmpty, "A count lists no documents.")
+    }
+
+    func testTraceListsTheDocumentsAConnectorQueryRenders() async throws {
+        let (repository, notesSourceID) = try await notesRepository()
+        let traces = EvalTraceBox()
+        let responder = responder(repository: repository, answer: "unused", traces: traces)
+
+        let response = try await responder.respond(to: "Which of my notes is the newest?")
+
+        let trace = try XCTUnwrap(traces.last)
+        XCTAssertEqual(trace.route, "connector-query")
+        XCTAssertEqual(trace.terminal, "connector-query")
+        XCTAssertFalse(trace.retrievalRan)
+        XCTAssertTrue(response.contains("Quartz decision"))
+        let listed = try XCTUnwrap(trace.evidence.first)
+        XCTAssertEqual(trace.evidence.count, 1)
+        XCTAssertEqual(listed.citationID, "")
+        XCTAssertEqual(listed.item.documentTitle, "Quartz decision")
+        XCTAssertEqual(listed.item.connectorKind, "appleNotes")
+        XCTAssertEqual(listed.item.sourceID, notesSourceID)
+        XCTAssertNotNil(listed.item.documentID)
+        XCTAssertTrue(trace.citations.isEmpty, "The listing carries no citation markers.")
+    }
+
+    func testTraceCarriesTheFileAFileReadAnswerShows() async throws {
+        let (repository, _) = try await notesRepository()
+        let directory = try XCTUnwrap(directory)
+        let fileURL = directory.appendingPathComponent("trace-brief.txt")
+        try "TRACEFILE-CONTENT-204".write(to: fileURL, atomically: true, encoding: .utf8)
+        let folder = ConnectorRecord(
+            kind: .folder,
+            displayName: "Controlled Folder",
+            configuration: .init(localPath: directory.path, initialSyncCompleted: true),
+            status: .ready,
+            lastSuccessfulSync: .now
+        )
+        _ = try await repository.commitSourceGeneration(
+            record: folder,
+            documents: [
+                ConnectorDocument(
+                    connectorID: folder.id,
+                    externalID: fileURL.path,
+                    title: fileURL.lastPathComponent,
+                    text: "TRACEFILE-CONTENT-204",
+                    sourceLabel: "Controlled Folder",
+                    metadata: ["path": fileURL.path, "relativePath": fileURL.lastPathComponent]
+                ),
+            ]
+        )
+        let traces = EvalTraceBox()
+        let responder = responder(repository: repository, answer: "unused", traces: traces)
+
+        let response = try await responder.respond(to: "Read trace-brief.txt")
+
+        let trace = try XCTUnwrap(traces.last)
+        XCTAssertEqual(trace.terminal, "file-ready")
+        XCTAssertTrue(response.contains("TRACEFILE-CONTENT-204"))
+        XCTAssertEqual(trace.answer, response)
+        XCTAssertFalse(trace.retrievalRan)
+        XCTAssertEqual(trace.evidence.map(\.citationID), ["S1"])
+        let file = try XCTUnwrap(trace.evidence.first?.item)
+        XCTAssertEqual(file.documentTitle, "trace-brief.txt")
+        XCTAssertEqual(file.connectorKind, "folder")
+        XCTAssertEqual(file.sourceID, folder.id)
+        XCTAssertEqual(trace.citations, trace.evidence, "The rendered Sources line cites the file.")
     }
 
     private func responder(

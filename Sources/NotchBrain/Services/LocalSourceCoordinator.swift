@@ -121,6 +121,10 @@ actor LocalSourceCoordinator {
         await indexingJobs?.processPending(using: provider, embeddingModel: embeddingModel)
     }
 
+    func cancelQueuedIndexing() async {
+        await indexingJobs?.cancelProcessing()
+    }
+
     func create(kind: SourceConnectorKind, displayName: String, configuration: SourceConnectorConfiguration) async throws -> ConnectorRecord {
         if !kind.supportsMultipleConnections,
            let existing = await repository.allRecords().first(where: { $0.kind == kind }) {

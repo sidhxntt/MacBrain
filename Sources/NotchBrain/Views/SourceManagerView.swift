@@ -413,6 +413,11 @@ private struct SourceRecordRow: View {
                 Text(statusDescription)
                     .font(.caption)
                     .foregroundStyle(statusColor)
+                if let embeddingCoverageDescription {
+                    Text(embeddingCoverageDescription)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
                 if let lastError = record.lastError {
                     Text(lastError)
                         .font(.caption2)
@@ -476,6 +481,19 @@ private struct SourceRecordRow: View {
                 ? "Sync failed · \(itemCount(documentCount)) remain searchable"
                 : "Sync failed · no verified searchable index"
         }
+    }
+
+    /// Counts only: how many of the source's indexed passages have a current
+    /// vector, so partial semantic coverage is visible instead of silent.
+    private var embeddingCoverageDescription: String? {
+        guard let coverage = health?.embeddingCoverage, coverage.liveChunkCount > 0 else {
+            return nil
+        }
+        let total = coverage.liveChunkCount.formatted()
+        if coverage.isComplete {
+            return "Semantic index complete · \(total) \(coverage.liveChunkCount == 1 ? "passage" : "passages")"
+        }
+        return "Semantic index · \(coverage.embeddedChunkCount.formatted()) of \(total) passages"
     }
 
     private var statusColor: Color {

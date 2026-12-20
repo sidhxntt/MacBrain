@@ -30,7 +30,7 @@ final class SourceLibraryStore: ObservableObject {
         let jobs = database ?? (try? NotchBrainDatabase())
         self.coordinator = coordinator ?? LocalSourceCoordinator(
             repository: repository,
-            indexingJobs: jobs.map(IndexingJobCoordinator.init)
+            indexingJobs: jobs.map { IndexingJobCoordinator(database: $0) }
         )
         self.browserProfileCatalog = browserProfileCatalog
     }
@@ -41,7 +41,10 @@ final class SourceLibraryStore: ObservableObject {
 
     func reload() async {
         async let loadedRecords = coordinator.records()
-        async let loadedHealth = repository.sourceHealth()
+        // Health carries embedding coverage (counts only) once the embedding
+        // model is known, so the source list shows how much is vector-indexed.
+        let embeddingModel = selectedEmbeddingModel?()
+        async let loadedHealth = repository.sourceHealth(embeddingModel: embeddingModel)
         records = await loadedRecords
         indexHealthBySourceID = await loadedHealth
     }
@@ -79,7 +82,10 @@ final class SourceLibraryStore: ObservableObject {
         let scheduler = refreshScheduler
         refreshScheduler = nil
         nextAutomaticRefresh = nil
-        Task { await scheduler?.stop() }
+        Task { [coordinator] in
+            await scheduler?.stop()
+            await coordinator.cancelQueuedIndexing()
+        }
     }
 
     func stopAutomaticRefreshAndWait() async {
@@ -89,6 +95,7 @@ final class SourceLibraryStore: ObservableObject {
         refreshScheduler = nil
         nextAutomaticRefresh = nil
         await scheduler?.stop()
+        await coordinator.cancelQueuedIndexing()
     }
 
     func refreshConnectedSourcesNow() async {
@@ -276,6 +283,8 @@ final class SourceLibraryStore: ObservableObject {
             defer { refreshTask.cancel() }
             do {
                 try await operation()
+                // A manual sync or resume commits a generation too.
+                self.startBackgroundIndexing()
             } catch {
                 self.alertMessage = error.localizedDescription
                 if let record = await self.record(id: recordID) {
@@ -342,6 +351,9 @@ final class SourceLibraryStore: ObservableObject {
         await coordinator.recoverInterruptedSyncs()
         guard !Task.isCancelled else { return }
         await reload()
+        // Launch backfill: embed whatever earlier runs left without a current
+        // vector. It runs beside the refresh loop instead of delaying it.
+        startBackgroundIndexing()
         await retryAuthorizationNeededSources()
         guard !Task.isCancelled else { return }
         await refreshSchedulerInstance().start()
@@ -363,7 +375,8 @@ final class SourceLibraryStore: ObservableObject {
         return scheduler
     }
 
-    private func handleRefreshEvent(_ event: ConnectorRefreshEvent) async {
+    /// Internal rather than private so tests can drive the scheduler's event path.
+    func handleRefreshEvent(_ event: ConnectorRefreshEvent) async {
         switch event {
         case .scheduled(let date):
             nextAutomaticRefresh = date
@@ -377,6 +390,10 @@ final class SourceLibraryStore: ObservableObject {
             }
         case .succeeded(let sourceID, let documentCount):
             syncingRecordIDs.remove(sourceID)
+            // Every committed refresh, including the scheduled ones, is
+            // followed by an indexing pass: a re-sync that replaced chunks
+            // dropped their vectors, and only the backfill restores them.
+            startBackgroundIndexing()
             await reload()
             guard let record = records.first(where: { $0.id == sourceID }) else { return }
             let count = "\(documentCount) \(documentCount == 1 ? "item" : "items")"
@@ -392,6 +409,16 @@ final class SourceLibraryStore: ObservableObject {
         case .stopped:
             syncingRecordIDs.removeAll()
             nextAutomaticRefresh = nil
+        }
+    }
+
+    /// Starts an indexing pass without holding up the caller. Passes are
+    /// serialized by the job coordinator, so overlapping starts coalesce.
+    private func startBackgroundIndexing() {
+        guard indexingProvider != nil, selectedEmbeddingModel != nil else { return }
+        Task { [weak self] in
+            await self?.processIndexingIfConfigured()
+            await self?.reload()
         }
     }
 

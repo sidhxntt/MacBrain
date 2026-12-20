@@ -26,7 +26,7 @@ struct DatabaseSourceRevisionState: Sendable {
 }
 
 actor NotchBrainDatabase: VectorStore {
-    static let currentSchemaVersion = 13
+    static let currentSchemaVersion = 14
 
     private let logger = Logger(subsystem: "com.macbrain.app", category: "connector-index")
     private let connection: SQLiteConnection
@@ -965,6 +965,167 @@ actor NotchBrainDatabase: VectorStore {
         ).map(IndexingJob.init(row:))
     }
 
+    /// Updates a job's mutable progress fields without re-encoding its chunk
+    /// list, so a long embedding job can checkpoint after every batch.
+    func saveProgress(of job: IndexingJob) throws {
+        try ensureMigrated()
+        try connection.execute(
+            "UPDATE indexing_jobs SET state = ?, detail = ?, attempts = ?, updated_at = ? WHERE id = ?",
+            [
+                .text(job.state.rawValue), job.detail.map(SQLiteValue.text) ?? .null,
+                .integer(job.attempts), .double(job.updatedAt.timeIntervalSince1970),
+                .text(job.id.uuidString)
+            ]
+        )
+    }
+
+    /// Live chunks and how many of them have a vector for `indexIdentifier`,
+    /// per source. A vector stored under any other identifier is stale and
+    /// counts as missing. Runs entirely on covering indexes (migration 14).
+    func embeddingCoverage(indexIdentifier: String) throws -> [UUID: EmbeddingCoverage] {
+        try ensureMigrated()
+        let rows = try connection.rows(
+            """
+            SELECT c.source_id AS source_id, COUNT(*) AS live_count, COUNT(e.chunk_id) AS embedded_count
+            FROM chunks c
+            LEFT JOIN embeddings e ON e.chunk_id = c.id AND e.index_identifier = ?
+            WHERE \(Self.liveChunkPredicate)
+            GROUP BY c.source_id
+            """,
+            [.text(indexIdentifier)]
+        )
+        return Dictionary(uniqueKeysWithValues: try rows.map { row in
+            (
+                try row.uuid("source_id"),
+                EmbeddingCoverage(
+                    embeddedChunkCount: try row.integer("embedded_count"),
+                    liveChunkCount: try row.integer("live_count")
+                )
+            )
+        })
+    }
+
+    /// The embedding backfill. Every source that has live chunks without a
+    /// vector for `indexIdentifier` (never embedded, lost when a re-sync
+    /// replaced the chunk, or embedded under a stale identifier) and has no
+    /// open embedding job gets one: its failed embedding jobs are re-opened,
+    /// or a new job is created. Returns the missing-chunk count of each source
+    /// that was queued. Costs one grouped anti-join when nothing is missing.
+    func queueEmbeddingBackfill(
+        indexIdentifier: String,
+        excludingSourceIDs: Set<UUID> = [],
+        now: Date = .now
+    ) throws -> [UUID: Int] {
+        try ensureMigrated()
+        let backlog = try connection.rows(
+            """
+            SELECT c.source_id AS source_id, COUNT(*) - COUNT(e.chunk_id) AS missing_count
+            FROM chunks c
+            LEFT JOIN embeddings e ON e.chunk_id = c.id AND e.index_identifier = ?
+            WHERE \(Self.liveChunkPredicate)
+            GROUP BY c.source_id
+            HAVING COUNT(e.chunk_id) < COUNT(*)
+            """,
+            [.text(indexIdentifier)]
+        )
+        guard !backlog.isEmpty else { return [:] }
+
+        var queued: [UUID: Int] = [:]
+        try connection.transaction {
+            for row in backlog {
+                let sourceID = try row.uuid("source_id")
+                let missingCount = try row.integer("missing_count")
+                guard !excludingSourceIDs.contains(sourceID) else { continue }
+                let sourceBinding: [SQLiteValue] = [.text(sourceID.uuidString)]
+                let openJobCount = try connection.integer(
+                    "SELECT COUNT(*) FROM indexing_jobs WHERE source_id = ? AND kind = 'embedding' AND state IN ('pending', 'processing')",
+                    sourceBinding
+                )
+                guard openJobCount == 0 else { continue }
+
+                let detail = "Queued by backfill: \(missingCount) chunks have no current embedding."
+                let failedJobCount = try connection.integer(
+                    "SELECT COUNT(*) FROM indexing_jobs WHERE source_id = ? AND kind = 'embedding' AND state = 'failed'",
+                    sourceBinding
+                )
+                if failedJobCount > 0 {
+                    try connection.execute(
+                        "UPDATE indexing_jobs SET state = 'pending', detail = ?, updated_at = ? WHERE source_id = ? AND kind = 'embedding' AND state = 'failed'",
+                        [.text(detail), .double(now.timeIntervalSince1970), .text(sourceID.uuidString)]
+                    )
+                } else {
+                    try save(job: IndexingJob(
+                        sourceID: sourceID,
+                        kind: .embedding,
+                        detail: detail,
+                        createdAt: now,
+                        updatedAt: now
+                    ))
+                }
+                queued[sourceID] = missingCount
+            }
+        }
+        return queued
+    }
+
+    /// The next live chunks of a source that have no vector for
+    /// `indexIdentifier`, in chunk-ID order after `afterChunkID`. Embedding
+    /// work pages through this so only one batch of text is in memory, and a
+    /// batch that keeps failing can be stepped over.
+    func chunksMissingEmbedding(
+        sourceID: UUID,
+        indexIdentifier: String,
+        afterChunkID: UUID? = nil,
+        limit: Int
+    ) throws -> [EmbeddingWorkItem] {
+        try ensureMigrated()
+        guard limit > 0 else { return [] }
+        return try connection.rows(
+            """
+            SELECT c.id AS id, c.text AS text
+            FROM chunks c
+            LEFT JOIN embeddings e ON e.chunk_id = c.id AND e.index_identifier = ?
+            WHERE c.source_id = ? AND c.id > ? AND \(Self.liveChunkPredicate)
+              AND e.chunk_id IS NULL
+            ORDER BY c.id
+            LIMIT ?
+            """,
+            [
+                .text(indexIdentifier), .text(sourceID.uuidString),
+                .text(afterChunkID?.uuidString ?? ""), .integer(limit)
+            ]
+        ).map { row in
+            EmbeddingWorkItem(chunkID: try row.uuid("id"), text: try row.text("text"))
+        }
+    }
+
+    /// "Live" as the commit verification counts it (neither the chunk nor its
+    /// document is soft-deleted), written so SQLite answers from the migration
+    /// 14 indexes instead of loading each chunk's document row.
+    private static let liveChunkPredicate =
+        "c.is_deleted = 0 AND c.document_id NOT IN (SELECT id FROM documents WHERE is_deleted != 0)"
+
+    /// Stores one batch of vectors atomically. A chunk that a concurrent
+    /// re-sync removed while its text was being embedded is skipped instead of
+    /// failing the batch. Returns the number of vectors stored.
+    func saveEmbeddings(_ embeddings: [StoredEmbedding]) throws -> Int {
+        try ensureMigrated()
+        guard !embeddings.isEmpty else { return 0 }
+        var storedCount = 0
+        try connection.transaction {
+            for embedding in embeddings {
+                let chunkIsLive = try connection.integer(
+                    "SELECT COUNT(*) FROM chunks WHERE id = ? AND is_deleted = 0",
+                    [.text(embedding.chunkID.uuidString)]
+                ) > 0
+                guard chunkIsLive else { continue }
+                try insert(embedding)
+                storedCount += 1
+            }
+        }
+        return storedCount
+    }
+
     func chunks(ids: [UUID]) throws -> [StoredChunk] {
         try ensureMigrated()
         return try ids.compactMap { id in
@@ -1338,6 +1499,15 @@ private let migrations: [DatabaseMigration] = [
     ]),
     DatabaseMigration(version: 13, statements: [
         "CREATE INDEX IF NOT EXISTS chunks_document_index ON chunks(document_id)"
+    ]),
+    // Covering indexes for the embedding backfill and coverage counts, which
+    // run after every sync commit. Without them each check reads every chunk's
+    // text, every document body and every stored vector. The queries do not
+    // name these indexes, so they stay correct (only slower) if one is dropped.
+    DatabaseMigration(version: 14, statements: [
+        "CREATE INDEX IF NOT EXISTS embeddings_identifier_chunk_index ON embeddings(index_identifier, chunk_id)",
+        "CREATE INDEX IF NOT EXISTS chunks_live_source_index ON chunks(source_id, id, document_id) WHERE is_deleted = 0",
+        "CREATE INDEX IF NOT EXISTS documents_deleted_index ON documents(id) WHERE is_deleted != 0"
     ])
 ]
 

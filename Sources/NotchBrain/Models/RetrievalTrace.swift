@@ -8,8 +8,8 @@ typealias RetrievalTraceSink = @Sendable (RetrievalTrace) -> Void
 /// One retrieved chunk, identified without its text.
 struct RetrievalTraceItem: Equatable, Sendable {
     let chunkID: UUID
-    /// `nil` when the evidence did not come from the index (for example,
-    /// evidence inherited from an earlier answer in the conversation).
+    /// `nil` when the evidence did not come from the database index (a
+    /// repository without one).
     let documentID: UUID?
     let sourceID: UUID?
     /// `SourceConnectorKind.rawValue` of the owning source.
@@ -55,11 +55,12 @@ struct RetrievalTrace: Equatable, Sendable {
     /// Stable route name, matching the `plan=` log value.
     let route: String
     /// False when no retrieval stage ran for this question (a route that
-    /// skips retrieval, or evidence inherited from the conversation), so
-    /// `candidates` says nothing about ranking quality.
+    /// skips retrieval), so `candidates` says nothing about ranking quality.
     let retrievalRan: Bool
     /// Ranked candidates of the last retrieval stage that ran, before
-    /// per-source and budget truncation; at most `candidateLimit`.
+    /// per-source and budget truncation; at most `candidateLimit`. For a
+    /// follow-up, chunks carried over from the previous answer that the fresh
+    /// search did not rank come last.
     let candidates: [RetrievalTraceItem]
     /// Local content used for the answer, in citation order: the evidence
     /// passed to the model, or the documents a `file-ready` or

@@ -70,7 +70,8 @@ private extension ChatMessage {
             role: message.role == .user ? .user : .assistant,
             text: message.text,
             createdAt: message.createdAt,
-            groundingSourceIDs: message.groundingSourceIDs
+            groundingSourceIDs: message.groundingSourceIDs,
+            groundingChunkIDs: message.groundingChunkIDs
         )
     }
 }
@@ -83,7 +84,8 @@ private extension StoredMessage {
             role: message.role == .user ? .user : .assistant,
             text: message.text,
             createdAt: message.createdAt,
-            groundingSourceIDs: message.groundingSourceIDs
+            groundingSourceIDs: message.groundingSourceIDs,
+            groundingChunkIDs: message.groundingChunkIDs
         )
     }
 }

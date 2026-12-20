@@ -17,15 +17,28 @@ struct ResponseCacheKey: Sendable, Hashable {
     let model: String
     let sourceRevision: String
 
-    init(prompt: String, conversation: [ChatMessage], model: String, sourceRevision: String) {
+    /// - Parameter attachedContext: Text the user attached to the question.
+    ///   It changes what the model is asked, so it is part of the key.
+    init(
+        prompt: String,
+        attachedContext: String = "",
+        conversation: [ChatMessage],
+        model: String,
+        sourceRevision: String
+    ) {
         self.model = model
         self.sourceRevision = sourceRevision
         let history = conversation.suffix(8).map { message in
             let grounding = message.groundingSourceIDs.sorted().joined(separator: ",")
-            return "\(message.role.rawValue):\(Self.normalize(message.text)):grounding=\(grounding)"
+            // A follow-up retrieves the chunks the previous answer cited.
+            let chunks = message.groundingChunkIDs.map(\.uuidString).joined(separator: ",")
+            return "\(message.role.rawValue):\(Self.normalize(message.text)):grounding=\(grounding):chunks=\(chunks)"
         }.joined(separator: "\n")
-        let material = [model, sourceRevision, history, Self.normalize(prompt)].joined(separator: "\n---\n")
-        value = Self.digest(material)
+        var material = [model, sourceRevision, history, Self.normalize(prompt)]
+        if !attachedContext.isEmpty {
+            material.append("attached-context:" + Self.normalize(attachedContext))
+        }
+        value = Self.digest(material.joined(separator: "\n---\n"))
     }
 
     private static func normalize(_ input: String) -> String {
@@ -103,8 +116,15 @@ struct ResponseCachingResponder: ChatResponder {
     }
 
     func stream(to prompt: String, conversation: [ChatMessage]) -> AsyncThrowingStream<String, Error> {
+        stream(ChatRequest(question: prompt, conversation: conversation))
+    }
+
+    func stream(_ request: ChatRequest) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
+                // Policy, routing and cacheability look at the question only.
+                let prompt = request.question
+                let conversation = request.conversation
                 if let privacyResponse = PrivacyPromptPolicy.response(for: prompt) {
                     continuation.yield(privacyResponse)
                     continuation.finish()
@@ -117,7 +137,7 @@ struct ResponseCachingResponder: ChatResponder {
                     conversation: conversation
                 )
                 guard Self.isCacheable(plan, prompt: prompt) else {
-                    await Self.forward(upstream.stream(to: prompt, conversation: conversation), to: continuation)
+                    await Self.forward(upstream.stream(request), to: continuation)
                     return
                 }
 
@@ -125,6 +145,7 @@ struct ResponseCachingResponder: ChatResponder {
                 let revision = await sourceRevisionProvider.currentSourceRevision()
                 let key = ResponseCacheKey(
                     prompt: prompt,
+                    attachedContext: request.attachedContext,
                     conversation: conversation,
                     model: model,
                     sourceRevision: revision
@@ -138,7 +159,7 @@ struct ResponseCachingResponder: ChatResponder {
 
                 var response = ""
                 do {
-                    for try await token in upstream.stream(to: prompt, conversation: conversation) {
+                    for try await token in upstream.stream(request) {
                         try Task.checkCancellation()
                         response.append(token)
                         continuation.yield(token)

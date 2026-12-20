@@ -421,9 +421,38 @@ final class StreamingChatResponderTests: XCTestCase {
         XCTAssertEqual(ChatCitationCard.parse(from: response).map(\.citationID), ["S1"])
     }
 
-    func testGroundedShortFollowUpReusesPersistedSourceCardsWithoutEmbedding() async throws {
-        let repository = LocalSourceRepository(fileURL: try temporaryRepositoryURL())
+    func testGroundedShortFollowUpRunsFreshRetrievalForThePreviousQuestion() async throws {
+        let repository = try await seededRepository(
+            title: "Launch plan",
+            text: "The Aurora launch target is Friday, set by the release team.",
+            path: "/tmp/launch.md"
+        )
         let provider = RoutingProbeProvider(tokens: ["The target was Friday. [S1]"])
+        let responder = StreamingChatResponder(
+            provider: provider,
+            repository: repository,
+            selectedModel: { "qwen3:8b" },
+            fallback: FallbackResponder()
+        )
+        let conversation = [
+            ChatMessage(role: .user, text: "Who set the Aurora launch target?"),
+            ChatMessage(
+                role: .assistant,
+                text: "The launch target was Friday. [S1]\n\n### Sources\n- [S1](file:///tmp/launch.md) [folder] Launch plan",
+                groundingSourceIDs: ["S1"]
+            ),
+        ]
+
+        let response = try await collect(responder.stream(to: "When?", conversation: conversation)).joined()
+
+        XCTAssertEqual(provider.embeddingCallCount, 1, "The follow-up retrieves again instead of reusing the answer.")
+        XCTAssertTrue(response.contains("The target was Friday. [S1]"))
+        XCTAssertEqual(ChatCitationCard.parse(from: response).map(\.title), ["Launch plan"])
+    }
+
+    func testFollowUpWithNothingToRetrieveGetsNoEvidenceFromThePreviousAnswer() async throws {
+        let repository = LocalSourceRepository(fileURL: try temporaryRepositoryURL())
+        let provider = CapturingStreamingProvider()
         let responder = StreamingChatResponder(
             provider: provider,
             repository: repository,
@@ -432,15 +461,17 @@ final class StreamingChatResponderTests: XCTestCase {
         )
         let grounded = ChatMessage(
             role: .assistant,
-            text: "The launch target was Friday. [S1]\n\n### Sources\n- [S1](file:///tmp/launch.md) Launch plan",
+            text: "PRIVATE-GROUNDED-MARKER was Friday. [S1]\n\n### Sources\n- [S1](file:///tmp/launch.md) Launch plan",
             groundingSourceIDs: ["S1"]
         )
 
         let response = try await collect(responder.stream(to: "When?", conversation: [grounded])).joined()
 
-        XCTAssertEqual(provider.embeddingCallCount, 0)
-        XCTAssertTrue(response.contains("The target was Friday. [S1]"))
-        XCTAssertEqual(ChatCitationCard.parse(from: response).map(\.citationID), ["S1"])
+        XCTAssertEqual(response, "Local answer", "Nothing was retrieved, so no Sources section is rendered.")
+        XCTAssertFalse(
+            provider.messages.contains { $0.content.contains("PRIVATE-GROUNDED-MARKER") },
+            "The previous answer is neither evidence nor history when no source backs the follow-up."
+        )
     }
 
     func testGeneralTopicSwitchExcludesPreviouslyGroundedSourceText() async throws {

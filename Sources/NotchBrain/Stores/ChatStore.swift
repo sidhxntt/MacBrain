@@ -63,7 +63,15 @@ final class ChatStore: ObservableObject {
         let conversation = messages.filter { !ephemeralContextResponseMessageIDs.contains($0.id) }
         let context = contextSafeguards?.promptContext(for: prompt) ?? ""
         let usesEphemeralContext = contextSafeguards?.visibleChips.contains { $0.kind.expiresAfterRequest } ?? false
-        let requestPrompt = context.isEmpty ? prompt : "\(prompt)\n\n[User opted-in local context — use only when relevant]\n\(context)"
+        // The question and what the user attached to it travel separately:
+        // routing and search use the question, the model sees both.
+        let grounding = AnswerGroundingRecorder()
+        let request = ChatRequest(
+            question: prompt,
+            attachedContext: context,
+            conversation: conversation,
+            grounding: grounding
+        )
         messages.append(ChatMessage(role: .user, text: prompt))
         synchronizeCurrentSession()
         let responseID = UUID()
@@ -81,7 +89,7 @@ final class ChatStore: ObservableObject {
         var streamedMessageID: UUID?
         var lastRenderedAt: ContinuousClock.Instant?
         do {
-            for try await token in responder.stream(to: requestPrompt, conversation: conversation) {
+            for try await token in responder.stream(request) {
                 guard activeResponseID == responseID else { return }
                 try Task.checkCancellation()
                 streamedText.append(token)
@@ -103,7 +111,7 @@ final class ChatStore: ObservableObject {
                     messageID: streamedMessageID
                 )
             }
-            attachGroundingMetadata(to: streamedMessageID)
+            attachGroundingMetadata(to: streamedMessageID, chunkIDs: grounding.chunkIDs)
         } catch is CancellationError {
             // Preserve already-streamed text; cancellation is an expected local action.
         } catch let error as OllamaClientError where error == .cancelled {
@@ -367,7 +375,8 @@ final class ChatStore: ObservableObject {
                 role: .assistant,
                 text: message.text + "\n\n" + timeoutMessage,
                 createdAt: message.createdAt,
-                groundingSourceIDs: message.groundingSourceIDs
+                groundingSourceIDs: message.groundingSourceIDs,
+                groundingChunkIDs: message.groundingChunkIDs
             )
         } else {
             let message = ChatMessage(role: .assistant, text: timeoutMessage)
@@ -406,7 +415,9 @@ final class ChatStore: ObservableObject {
         synchronizeCurrentSession()
     }
 
-    private func attachGroundingMetadata(to messageID: UUID?) {
+    /// Records what a completed answer cited: the citation IDs listed in its
+    /// Sources section and, when it lists any, the index chunks behind them.
+    private func attachGroundingMetadata(to messageID: UUID?, chunkIDs: [UUID]) {
         guard let messageID,
               let index = messages.firstIndex(where: { $0.id == messageID })
         else { return }
@@ -421,7 +432,8 @@ final class ChatStore: ObservableObject {
             role: message.role,
             text: message.text,
             createdAt: message.createdAt,
-            groundingSourceIDs: sourceIDs
+            groundingSourceIDs: sourceIDs,
+            groundingChunkIDs: sourceIDs.isEmpty ? [] : chunkIDs
         )
     }
 
@@ -435,7 +447,8 @@ final class ChatStore: ObservableObject {
                 role: .assistant,
                 text: text,
                 createdAt: message.createdAt,
-                groundingSourceIDs: message.groundingSourceIDs
+                groundingSourceIDs: message.groundingSourceIDs,
+                groundingChunkIDs: message.groundingChunkIDs
             )
             synchronizeCurrentSession(persisting: false)
             return messageID

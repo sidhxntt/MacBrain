@@ -92,7 +92,7 @@ struct RealDataEvalRunner {
                 scores.append(EvalScoring.score(turn.question, outcome: outcome))
                 historyAfterTurn.append(history + [
                     ChatMessage(role: .user, text: turn.question.question),
-                    Self.assistantMessage(outcome.answer),
+                    Self.assistantMessage(outcome.answer, citedChunkIDs: outcome.citedChunkIDs),
                 ])
             }
         }
@@ -166,12 +166,14 @@ struct RealDataEvalRunner {
         makeResponder: @Sendable (EvalTraceBox) -> StreamingChatResponder
     ) async -> EvalAnswerOutcome {
         let traces = EvalTraceBox()
+        let grounding = AnswerGroundingRecorder()
         let responder = makeResponder(traces)
+        let request = ChatRequest(question: prompt, conversation: conversation, grounding: grounding)
         let startedAt = ContinuousClock.now
         let collector = Task {
             var answer = ""
             do {
-                for try await token in responder.stream(to: prompt, conversation: conversation) {
+                for try await token in responder.stream(request) {
                     answer.append(token)
                 }
             } catch {
@@ -200,18 +202,25 @@ struct RealDataEvalRunner {
             trace: traces.last,
             answer: answer,
             terminalOverride: timedOut ? "timeout" : nil,
-            latency: latency
+            latency: latency,
+            citedChunkIDs: grounding.chunkIDs
         )
     }
 
     /// Mirrors `ChatStore`: an assistant turn is grounded by the citation IDs
-    /// listed in its rendered Sources section.
-    private static func assistantMessage(_ answer: String) -> ChatMessage {
+    /// listed in its rendered Sources section and, when it lists any, by the
+    /// index chunks the responder reported for them.
+    private static func assistantMessage(_ answer: String, citedChunkIDs: [UUID]) -> ChatMessage {
         var seen = Set<String>()
         let grounding = ChatCitationCard.parse(from: answer)
             .map(\.citationID)
             .filter { seen.insert($0).inserted }
-        return ChatMessage(role: .assistant, text: answer, groundingSourceIDs: grounding)
+        return ChatMessage(
+            role: .assistant,
+            text: answer,
+            groundingSourceIDs: grounding,
+            groundingChunkIDs: grounding.isEmpty ? [] : citedChunkIDs
+        )
     }
 
     private func write(_ report: EvalRunReport) throws -> RealDataEvalResult {

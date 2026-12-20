@@ -52,8 +52,33 @@ final class ChatStoreTests: XCTestCase {
         await store.sendDraft()
 
         XCTAssertEqual(store.messages.first?.text, "Summarize this")
-        XCTAssertTrue(responder.lastPrompt?.contains("private clipboard") == true)
+        XCTAssertEqual(responder.lastPrompt, "Summarize this", "The question travels without the context.")
+        XCTAssertTrue(responder.lastAttachedContext?.contains("private clipboard") == true)
         XCTAssertTrue(safeguards.visibleChips.isEmpty)
+    }
+
+    func testCompletedGroundedResponseRecordsCitedChunkIDsForNextTurn() async {
+        let cited = [UUID(), UUID()]
+        let grounded = "Decision is local-first [S1].\n\n### Sources\n- [S1](file:///tmp/decision.md) Decision record"
+        let responder = ConversationRecordingResponder(
+            replies: [grounded, "Follow-up", "No sources here"],
+            citedChunkIDs: [cited, [], [UUID()]]
+        )
+        let store = ChatStore(responder: responder)
+
+        for draft in ["What did the team decide?", "When?", "Thanks"] {
+            store.draft = draft
+            await store.sendDraft()
+        }
+
+        XCTAssertEqual(store.messages[1].groundingChunkIDs, cited)
+        XCTAssertEqual(responder.requests[1].conversation.last?.groundingChunkIDs, cited)
+        XCTAssertEqual(store.messages[3].groundingChunkIDs, [])
+        XCTAssertEqual(
+            store.messages[5].groundingChunkIDs,
+            [],
+            "Chunks are kept only for an answer that lists its sources."
+        )
     }
 
     func testClipboardDerivedReplyIsNotIncludedInTheNextRequestHistory() async {
@@ -70,7 +95,9 @@ final class ChatStoreTests: XCTestCase {
         store.draft = "What is the weather?"
         await store.sendDraft()
 
-        XCTAssertTrue(responder.requests[0].prompt.contains("AURORA-PRIVATE-SECRET"))
+        XCTAssertEqual(responder.requests[0].prompt, "Summarize the clipboard")
+        XCTAssertTrue(responder.requests[0].attachedContext.contains("AURORA-PRIVATE-SECRET"))
+        XCTAssertEqual(responder.requests[1].attachedContext, "", "One-turn context is not attached again.")
         XCTAssertFalse(responder.requests[1].conversation.contains { $0.text.contains("AURORA-PRIVATE-SECRET") })
     }
 
@@ -361,33 +388,49 @@ private struct ImmediateResponder: ChatResponder {
 
 private final class RecordingResponder: ChatResponder, @unchecked Sendable {
     private(set) var lastPrompt: String?
+    private(set) var lastAttachedContext: String?
 
     func respond(to prompt: String) async throws -> String {
         lastPrompt = prompt
         return "Recorded"
+    }
+
+    func stream(_ request: ChatRequest) -> AsyncThrowingStream<String, Error> {
+        lastAttachedContext = request.attachedContext
+        return stream(to: request.question, conversation: request.conversation)
     }
 }
 
 private final class ConversationRecordingResponder: ChatResponder, @unchecked Sendable {
     struct Request {
         let prompt: String
+        let attachedContext: String
         let conversation: [ChatMessage]
     }
 
     private var replies: [String]
+    private var citedChunkIDs: [[UUID]]
     private(set) var requests: [Request] = []
 
-    init(replies: [String]) {
+    init(replies: [String], citedChunkIDs: [[UUID]] = []) {
         self.replies = replies
+        self.citedChunkIDs = citedChunkIDs
     }
 
     func respond(to prompt: String) async throws -> String {
         replies.removeFirst()
     }
 
-    func stream(to prompt: String, conversation: [ChatMessage]) -> AsyncThrowingStream<String, Error> {
-        requests.append(Request(prompt: prompt, conversation: conversation))
-        return stream(to: prompt)
+    func stream(_ request: ChatRequest) -> AsyncThrowingStream<String, Error> {
+        requests.append(Request(
+            prompt: request.question,
+            attachedContext: request.attachedContext,
+            conversation: request.conversation
+        ))
+        if !citedChunkIDs.isEmpty {
+            request.grounding?.record(citedChunkIDs.removeFirst())
+        }
+        return stream(to: request.question)
     }
 }
 

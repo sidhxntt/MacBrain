@@ -148,6 +148,9 @@ struct EvalAnswerOutcome: Sendable {
     /// Replaces the trace's terminal category (for example, `timeout`).
     let terminalOverride: String?
     let latency: Duration
+    /// Index chunks the responder reported as cited, as `ChatStore` stores
+    /// them with the assistant message for the next turn.
+    var citedChunkIDs: [UUID] = []
 }
 
 enum EvalScoring {

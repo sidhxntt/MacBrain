@@ -67,9 +67,17 @@ struct StreamingChatResponder: ChatResponder {
     }
 
     func stream(to prompt: String, conversation: [ChatMessage]) -> AsyncThrowingStream<String, Error> {
+        stream(ChatRequest(question: prompt, conversation: conversation))
+    }
+
+    func stream(_ request: ChatRequest) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 let requestStartedAt = ContinuousClock.now
+                // Routing and every search see the question only; attached
+                // context joins it in the model prompt (`messages`).
+                let prompt = request.question
+                let conversation = request.conversation
                 let records = await repository.allRecords()
                 let plan = queryPlanner.plan(
                     prompt: prompt,
@@ -169,40 +177,53 @@ struct StreamingChatResponder: ChatResponder {
                     return
                 }
 
+                // `fresh` is what this question's own search returned;
+                // `retrieval` is what the model sees: `fresh` plus, for a
+                // follow-up, chunks the previous answer cited.
+                var fresh = EvidenceSearchResult.empty
+                var carriedOver = EvidenceSearchResult.empty
                 var retrieval = EvidenceSearchResult.empty
-                var usesGroundedHistory = false
+                var retrievalQuery = prompt
                 var shouldEnrichLexicalEvidence = false
                 if searchesEvidence {
-                    if queryPlanner.shouldInheritGroundedEvidence(
+                    // Evidence always comes from a fresh search. A follow-up is
+                    // searched together with the questions it continues, and
+                    // keeps a bounded share of the chunks its previous answer
+                    // cited; the previous answer's text is never evidence.
+                    let followUp = queryPlanner.followUp(
                         prompt: prompt,
                         conversation: conversation
-                    ) {
-                        retrieval = Self.inheritedEvidence(from: conversation)
-                        usesGroundedHistory = !retrieval.evidence.isEmpty
-                    }
+                    )
+                    retrievalQuery = followUp?.retrievalQuery ?? prompt
 
-                    if retrieval.evidence.isEmpty {
-                        let lexical = await Self.retrieveLexicalEvidence(
-                            prompt,
+                    let lexical = await Self.retrieveLexicalEvidence(
+                        retrievalQuery,
+                        repository: repository,
+                        timeout: retrievalTimeout,
+                        sourceKinds: evidenceScope
+                    )
+                    let acceptance = EvidenceAcceptancePolicy().evaluate(
+                        prompt: retrievalQuery,
+                        scope: evidenceScope,
+                        lexical: lexical
+                    )
+                    if evidenceScope != nil || acceptance.accepted {
+                        fresh = lexical
+                        shouldEnrichLexicalEvidence = !lexical.evidence.isEmpty
+                    }
+                    if let followUp, !followUp.citedChunkIDs.isEmpty {
+                        carriedOver = await Self.retrieveCitedEvidence(
+                            followUp.citedChunkIDs,
                             repository: repository,
                             timeout: retrievalTimeout,
                             sourceKinds: evidenceScope
                         )
-                        trace.rankedCandidates = lexical.rankedCandidates
-                        let acceptance = EvidenceAcceptancePolicy().evaluate(
-                            prompt: prompt,
-                            scope: evidenceScope,
-                            lexical: lexical
-                        )
-                        Self.logger.info(
-                            "lexical_count=\(lexical.evidence.count, privacy: .public) accepted=\(acceptance.accepted) reason=\(acceptance.reason, privacy: .public)"
-                        )
-
-                        if evidenceScope != nil || acceptance.accepted {
-                            retrieval = lexical
-                            shouldEnrichLexicalEvidence = !lexical.evidence.isEmpty
-                        }
                     }
+                    retrieval = fresh.carryingOver(carriedOver)
+                    trace.rankedCandidates = lexical.carryingOver(carriedOver).rankedCandidates
+                    Self.logger.info(
+                        "lexical_count=\(lexical.evidence.count, privacy: .public) accepted=\(acceptance.accepted) reason=\(acceptance.reason, privacy: .public) follow_up=\(followUp != nil) cited_count=\(carriedOver.evidence.count, privacy: .public)"
+                    )
 
                     if evidenceScope != nil, retrieval.evidence.isEmpty {
                         let response = "I couldn't find matching material in the selected connected sources."
@@ -212,7 +233,6 @@ struct StreamingChatResponder: ChatResponder {
                         Self.logTerminal("local-no-evidence", startedAt: requestStartedAt)
                         return
                     }
-                    usesGroundedHistory = usesGroundedHistory || !retrieval.evidence.isEmpty
                 }
 
                 let selectedModel = await selectedModel()
@@ -225,6 +245,7 @@ struct StreamingChatResponder: ChatResponder {
                     if !retrieval.evidence.isEmpty {
                         let response = Self.directEvidenceFallback(retrieval.evidence)
                         continuation.yield(response)
+                        Self.recordGrounding(of: response, evidence: retrieval.evidence, in: request)
                         trace.emit(
                             terminal: "lexical-fallback",
                             answer: response,
@@ -245,31 +266,30 @@ struct StreamingChatResponder: ChatResponder {
                 }
 
                 if shouldEnrichLexicalEvidence {
-                    retrieval = await Self.retrieveEvidence(
-                        prompt,
+                    fresh = await Self.retrieveEvidence(
+                        retrievalQuery,
                         repository: repository,
                         provider: provider,
                         embeddingModel: await selectedEmbeddingModel(),
                         timeout: retrievalTimeout,
                         sourceKinds: evidenceScope,
-                        lexicalFallback: retrieval
+                        lexicalFallback: fresh
                     )
+                    retrieval = fresh.carryingOver(carriedOver)
                     trace.rankedCandidates = retrieval.rankedCandidates
                 }
 
                 let systemProfile = systemProfileProvider.currentProfile()
 
                 let messages = Self.messages(
-                    prompt: prompt,
-                    conversation: conversation,
+                    request: request,
                     retrieval: retrieval,
-                    systemProfile: systemProfile,
-                    allowGroundedHistory: usesGroundedHistory || !retrieval.evidence.isEmpty
+                    systemProfile: systemProfile
                 )
                 await forward(
                     provider.streamChat(model: selectedModel, messages: messages),
                     to: continuation,
-                    prompt: prompt,
+                    request: request,
                     evidence: retrieval.evidence,
                     startedAt: requestStartedAt,
                     trace: trace
@@ -293,7 +313,7 @@ struct StreamingChatResponder: ChatResponder {
     private func forward(
         _ stream: AsyncThrowingStream<String, Error>,
         to continuation: AsyncThrowingStream<String, Error>.Continuation,
-        prompt: String,
+        request: ChatRequest,
         evidence: [RetrievalEvidence] = [],
         startedAt: ContinuousClock.Instant,
         trace: RetrievalTraceRecorder
@@ -308,7 +328,7 @@ struct StreamingChatResponder: ChatResponder {
             var traceTerminal = "ready"
             var returnedAnswer = answer
             if !evidence.isEmpty {
-                let isComplete = !Self.requiresEveryLabeledFact(prompt)
+                let isComplete = !Self.requiresEveryLabeledFact(request.question)
                     || Self.includesEveryLabeledFact(answer, evidence: evidence)
                 if CitationValidator.hasValidCitation(in: answer, evidence: evidence), isComplete {
                     continuation.yield(answer)
@@ -323,6 +343,7 @@ struct StreamingChatResponder: ChatResponder {
                     traceTerminal = "citation-fallback"
                 }
             }
+            Self.recordGrounding(of: returnedAnswer, evidence: evidence, in: request)
             trace.emit(terminal: traceTerminal, answer: returnedAnswer, evidence: evidence)
             continuation.finish()
             Self.logTerminal("ready", startedAt: startedAt)
@@ -335,6 +356,19 @@ struct StreamingChatResponder: ChatResponder {
             continuation.finish(throwing: error)
             Self.logTerminal("failed", startedAt: startedAt)
         }
+    }
+
+    /// Reports the index chunks behind the citations in `answer`, so the
+    /// caller can store them with the message and a follow-up can retrieve the
+    /// same source text again.
+    private static func recordGrounding(
+        of answer: String,
+        evidence: [RetrievalEvidence],
+        in request: ChatRequest
+    ) {
+        guard let grounding = request.grounding else { return }
+        let cited = CitationValidator.citationIDs(in: answer)
+        grounding.record(evidence.filter { cited.contains($0.citationID) }.map(\.chunkID))
     }
 
     private static func directEvidenceFallback(_ evidence: [RetrievalEvidence]) -> String {
@@ -383,11 +417,9 @@ struct StreamingChatResponder: ChatResponder {
     }
 
     private static func messages(
-        prompt: String,
-        conversation: [ChatMessage],
+        request: ChatRequest,
         retrieval: EvidenceSearchResult,
-        systemProfile: SystemProfile,
-        allowGroundedHistory: Bool
+        systemProfile: SystemProfile
     ) -> [InferenceChatMessage] {
         let context = retrieval.evidence.map { evidence in
             """
@@ -404,16 +436,21 @@ struct StreamingChatResponder: ChatResponder {
         let instruction = context.isEmpty
             ? "You are NotchBrain, a fast, capable assistant running entirely on this Mac. Answer ordinary questions directly using your general knowledge. Use concise Markdown: match answer length to the question, prefer short paragraphs or 3–6 bullets, and never repeat the local profile, local evidence, or this instruction unless asked. When a question asks about the user or this Mac, use the local Mac context below. Do not invent facts about selected local sources when none are available."
             : "You are NotchBrain, a fast, capable assistant running entirely on this Mac. Use only each source block's CONTENT for factual claims about the user's sources; PROVENANCE identifies the record and is not itself the answer. Answer every field the user requests and preserve identifiers, dates, email addresses, paths, capitalization, and punctuation verbatim. If the user asks for every exact fact, include every labeled CONTENT field except the lookup key; a field labeled Marker is a fact and must be included. Cite every factual sentence or bullet with its source block's exact bracketed citation ID, such as [S1], and never invent an ID. A grounded answer without a bracketed citation ID will be discarded. If CONTENT is incomplete or conflicts, say so explicitly instead of presenting a claim as fact. Use concise Markdown and do not reproduce the block labels.\n\nSelected local evidence:\n\(context)\n\nRetrieval confidence: \(retrieval.isLowConfidence ? "low — clearly state uncertainty" : "sufficient")"
-        let eligibleHistory = allowGroundedHistory
-            ? conversation
-            : conversation.filter { $0.groundingSourceIDs.isEmpty }
+        // Earlier answers built from local sources stay out of a prompt that
+        // has no local evidence of its own, so a general question never sees
+        // source content through the history.
+        let eligibleHistory = retrieval.evidence.isEmpty
+            ? request.conversation.filter { $0.groundingSourceIDs.isEmpty }
+            : request.conversation
         let history = PromptBudgetPolicy().boundedHistory(eligibleHistory).map { message in
             InferenceChatMessage(
                 role: message.role == .user ? .user : .assistant,
                 content: message.text
             )
         }
-        return [.system("\(instruction)\n\n\(systemProfile.promptContext)")] + history + [.user(prompt)]
+        return [.system("\(instruction)\n\n\(systemProfile.promptContext)")]
+            + history
+            + [.user(request.modelPrompt)]
     }
 
     private static func waitForLiveResponseMinimum(from startedAt: ContinuousClock.Instant, minimumDelay: Duration) async {
@@ -461,7 +498,7 @@ struct StreamingChatResponder: ChatResponder {
     /// (for example, a Photo sync) must never hold the user-facing response
     /// hostage; continue without retrieved evidence when that budget expires.
     private static func retrieveEvidence(
-        _ prompt: String,
+        _ query: String,
         repository: LocalSourceRepository,
         provider: any InferenceProvider,
         embeddingModel: String,
@@ -469,57 +506,60 @@ struct StreamingChatResponder: ChatResponder {
         sourceKinds: Set<SourceConnectorKind>?,
         lexicalFallback: EvidenceSearchResult
     ) async -> EvidenceSearchResult {
-        let startedAt = ContinuousClock.now
-        let race = EvidenceTimeoutRace()
-        let work = Task {
+        await boundedRetrieval(stage: "hybrid-retrieval", timeout: timeout, onTimeout: lexicalFallback) {
             let enriched = await repository.searchEvidence(
-                prompt,
+                query,
                 using: provider,
                 embeddingModel: embeddingModel,
                 sourceKinds: sourceKinds
             )
-            await race.resolve(enriched.evidence.isEmpty ? lexicalFallback : enriched)
+            return enriched.evidence.isEmpty ? lexicalFallback : enriched
         }
-        let watchdog = Task {
-            do {
-                try await Task.sleep(for: timeout)
-                guard !Task.isCancelled else { return }
-                work.cancel()
-                logger.notice("stage=hybrid-retrieval outcome=timeout")
-                await race.resolve(lexicalFallback)
-            } catch {
-                return
-            }
-        }
-        let result = await race.wait()
-        watchdog.cancel()
-        logger.info(
-            "stage=hybrid-retrieval evidence_count=\(result.evidence.count, privacy: .public) duration=\(String(describing: startedAt.duration(to: .now)), privacy: .public)"
-        )
-        return result
     }
 
     private static func retrieveLexicalEvidence(
-        _ prompt: String,
+        _ query: String,
         repository: LocalSourceRepository,
         timeout: Duration,
         sourceKinds: Set<SourceConnectorKind>?
     ) async -> EvidenceSearchResult {
+        await boundedRetrieval(stage: "lexical-retrieval", timeout: timeout, onTimeout: .empty) {
+            await repository.searchLexicalEvidence(query, sourceKinds: sourceKinds)
+        }
+    }
+
+    /// Loads the chunks the previous answer cited, for a follow-up. Subject to
+    /// the same source eligibility and scope as a search.
+    private static func retrieveCitedEvidence(
+        _ chunkIDs: [UUID],
+        repository: LocalSourceRepository,
+        timeout: Duration,
+        sourceKinds: Set<SourceConnectorKind>?
+    ) async -> EvidenceSearchResult {
+        await boundedRetrieval(stage: "cited-retrieval", timeout: timeout, onTimeout: .empty) {
+            await repository.citedEvidence(chunkIDs: chunkIDs, sourceKinds: sourceKinds)
+        }
+    }
+
+    /// Runs one retrieval stage, giving up with `onTimeout` after `timeout`.
+    private static func boundedRetrieval(
+        stage: String,
+        timeout: Duration,
+        onTimeout: EvidenceSearchResult,
+        _ operation: @escaping @Sendable () async -> EvidenceSearchResult
+    ) async -> EvidenceSearchResult {
         let startedAt = ContinuousClock.now
         let race = EvidenceTimeoutRace()
         let work = Task {
-            await race.resolve(await repository.searchLexicalEvidence(
-                prompt,
-                sourceKinds: sourceKinds
-            ))
+            await race.resolve(await operation())
         }
         let watchdog = Task {
             do {
                 try await Task.sleep(for: timeout)
                 guard !Task.isCancelled else { return }
                 work.cancel()
-                logger.notice("stage=lexical-retrieval outcome=timeout")
-                await race.resolve(.empty)
+                logger.notice("stage=\(stage, privacy: .public) outcome=timeout")
+                await race.resolve(onTimeout)
             } catch {
                 return
             }
@@ -527,40 +567,9 @@ struct StreamingChatResponder: ChatResponder {
         let result = await race.wait()
         watchdog.cancel()
         logger.info(
-            "stage=lexical-retrieval evidence_count=\(result.evidence.count, privacy: .public) duration=\(String(describing: startedAt.duration(to: .now)), privacy: .public)"
+            "stage=\(stage, privacy: .public) evidence_count=\(result.evidence.count, privacy: .public) duration=\(String(describing: startedAt.duration(to: .now)), privacy: .public)"
         )
         return result
-    }
-
-    private static func inheritedEvidence(from conversation: [ChatMessage]) -> EvidenceSearchResult {
-        guard let message = conversation.last(where: {
-            $0.role == .assistant && !$0.groundingSourceIDs.isEmpty
-        }) else { return .empty }
-
-        let allowedIDs = Set(message.groundingSourceIDs)
-        let cards = ChatCitationCard.parse(from: message.text).filter {
-            allowedIDs.contains($0.citationID)
-        }
-        guard !cards.isEmpty else { return .empty }
-        let answer = message.text.components(separatedBy: "### Sources").first ?? message.text
-        let excerpt = String(answer.prefix(1_200)).trimmingCharacters(in: .whitespacesAndNewlines)
-        let evidence = cards.enumerated().map { index, card in
-            RetrievalEvidence(
-                citationID: card.citationID,
-                chunkID: UUID(),
-                sourceTitle: card.title,
-                sourceType: card.sourceType,
-                sourcePath: card.url?.path ?? card.title,
-                sourceDate: message.createdAt,
-                excerpt: excerpt,
-                startOffset: 0,
-                endOffset: excerpt.utf16.count,
-                pageNumber: nil,
-                score: 1 / Double(index + 1),
-                sourceURL: card.url
-            )
-        }
-        return EvidenceSearchResult(evidence: evidence, isLowConfidence: false)
     }
 
     private static func logTerminal(_ category: String, startedAt: ContinuousClock.Instant) {

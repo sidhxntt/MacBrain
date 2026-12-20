@@ -26,7 +26,7 @@ struct DatabaseSourceRevisionState: Sendable {
 }
 
 actor NotchBrainDatabase: VectorStore {
-    static let currentSchemaVersion = 13
+    static let currentSchemaVersion = 17
 
     private let logger = Logger(subsystem: "com.macbrain.app", category: "connector-index")
     private let connection: SQLiteConnection
@@ -796,7 +796,7 @@ actor NotchBrainDatabase: VectorStore {
     func messages(conversationID: UUID) throws -> [StoredMessage] {
         try ensureMigrated()
         return try connection.rows(
-            "SELECT id, conversation_id, role, text, created_at, grounding_source_ids FROM messages WHERE conversation_id = ? ORDER BY created_at",
+            "SELECT id, conversation_id, role, text, created_at, grounding_source_ids, grounding_chunk_ids FROM messages WHERE conversation_id = ? ORDER BY created_at",
             [.text(conversationID.uuidString)]
         ).map(StoredMessage.init(row:))
     }
@@ -1210,14 +1210,15 @@ actor NotchBrainDatabase: VectorStore {
 
     private func insert(_ message: StoredMessage) throws {
         try connection.execute(
-            "INSERT INTO messages(id, conversation_id, role, text, created_at, grounding_source_ids) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO messages(id, conversation_id, role, text, created_at, grounding_source_ids, grounding_chunk_ids) VALUES (?, ?, ?, ?, ?, ?, ?)",
             [
                 .text(message.id.uuidString),
                 .text(message.conversationID.uuidString),
                 .text(message.role.rawValue),
                 .text(message.text),
                 .double(message.createdAt.timeIntervalSince1970),
-                .blob(try JSONEncoder().encode(message.groundingSourceIDs))
+                .blob(try JSONEncoder().encode(message.groundingSourceIDs)),
+                .blob(try JSONEncoder().encode(message.groundingChunkIDs.map(\.uuidString)))
             ]
         )
     }
@@ -1338,6 +1339,9 @@ private let migrations: [DatabaseMigration] = [
     ]),
     DatabaseMigration(version: 13, statements: [
         "CREATE INDEX IF NOT EXISTS chunks_document_index ON chunks(document_id)"
+    ]),
+    DatabaseMigration(version: 17, statements: [
+        "ALTER TABLE messages ADD COLUMN grounding_chunk_ids BLOB NOT NULL DEFAULT X'5B5D'"
     ])
 ]
 
@@ -1616,7 +1620,9 @@ private extension StoredMessage {
             role: role,
             text: try row.text("text"),
             createdAt: try row.date("created_at"),
-            groundingSourceIDs: (try? JSONDecoder().decode([String].self, from: row.data("grounding_source_ids"))) ?? []
+            groundingSourceIDs: (try? JSONDecoder().decode([String].self, from: row.data("grounding_source_ids"))) ?? [],
+            groundingChunkIDs: ((try? JSONDecoder().decode([String].self, from: row.data("grounding_chunk_ids"))) ?? [])
+                .compactMap(UUID.init(uuidString:))
         )
     }
 }

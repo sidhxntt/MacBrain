@@ -74,6 +74,36 @@ actor HybridEvidenceRetriever {
         return makeResult(from: candidates, limit: limit)
     }
 
+    /// Evidence for specific chunks, in the order given, so a follow-up can be
+    /// shown the source text its previous answer cited. Chunks that no longer
+    /// exist or lie outside `sourceIDs` are left out. No search runs.
+    ///
+    /// - Parameter limit: Evidence slots of the search these chunks join; it
+    ///   sets the excerpt length exactly as it does for `search`.
+    func evidence(
+        forChunkIDs chunkIDs: [UUID],
+        limit: Int = 6,
+        sourceIDs: Set<UUID>
+    ) async throws -> EvidenceSearchResult {
+        var seen = Set<UUID>()
+        let requested = Array(
+            chunkIDs.filter { seen.insert($0).inserted }.prefix(configuration.candidateLimit)
+        )
+        var candidates = [Candidate]()
+        for chunk in try await database.chunks(ids: requested) where sourceIDs.contains(chunk.sourceID) {
+            guard let document = try await database.document(id: chunk.documentID), !document.isDeleted,
+                  let source = try await database.source(id: chunk.sourceID) else { continue }
+            candidates.append(Candidate(chunk: chunk, document: document, source: source, score: 0))
+        }
+        return EvidenceSearchResult(
+            evidence: candidates.enumerated().map { index, candidate in
+                makeEvidence(candidate, citationID: "S\(index + 1)", limit: limit)
+            },
+            isLowConfidence: false,
+            rankedCandidates: candidates.map(traceItem)
+        )
+    }
+
     private func makeResult(from candidates: [UUID: Candidate], limit: Int) -> EvidenceSearchResult {
         let ranked = candidates.values
             .sorted { $0.score == $1.score ? $0.chunk.startOffset < $1.chunk.startOffset : $0.score > $1.score }
@@ -89,36 +119,43 @@ actor HybridEvidenceRetriever {
             }
 
         let evidence = selected.enumerated().map { index, candidate in
-            let location = CitationSourceLocation.resolve(
-                sourceType: candidate.source.kind,
-                externalID: candidate.document.externalID,
-                metadata: candidate.document.metadata
-            )
-            return RetrievalEvidence(
-                citationID: "S\(index + 1)", chunkID: candidate.chunk.id,
-                sourceTitle: candidate.document.title, sourceType: candidate.source.kind,
-                sourcePath: location.reference,
-                sourceDate: candidate.document.modifiedAt ?? candidate.document.createdAt,
-                excerpt: String(candidate.chunk.text.prefix(max(1, configuration.contextCharacterBudget / max(limit, 1)))).trimmingCharacters(in: .whitespacesAndNewlines),
-                startOffset: candidate.chunk.startOffset,
-                endOffset: candidate.chunk.startOffset + min(candidate.chunk.text.utf16.count, max(1, configuration.contextCharacterBudget / max(limit, 1))),
-                pageNumber: candidate.chunk.pageNumber,
-                score: candidate.score,
-                sourceURL: location.url
-            )
+            makeEvidence(candidate, citationID: "S\(index + 1)", limit: limit)
         }
         return EvidenceSearchResult(
             evidence: evidence,
             isLowConfidence: (evidence.first.map(\.score) ?? 0) < configuration.lowConfidenceThreshold,
-            rankedCandidates: ranked.map { candidate in
-                RetrievalTraceItem(
-                    chunkID: candidate.chunk.id,
-                    documentID: candidate.document.id,
-                    sourceID: candidate.source.id,
-                    connectorKind: candidate.source.kind,
-                    documentTitle: candidate.document.title
-                )
-            }
+            rankedCandidates: ranked.map(traceItem)
+        )
+    }
+
+    private func makeEvidence(_ candidate: Candidate, citationID: String, limit: Int) -> RetrievalEvidence {
+        let excerptLimit = max(1, configuration.contextCharacterBudget / max(limit, 1))
+        let location = CitationSourceLocation.resolve(
+            sourceType: candidate.source.kind,
+            externalID: candidate.document.externalID,
+            metadata: candidate.document.metadata
+        )
+        return RetrievalEvidence(
+            citationID: citationID, chunkID: candidate.chunk.id,
+            sourceTitle: candidate.document.title, sourceType: candidate.source.kind,
+            sourcePath: location.reference,
+            sourceDate: candidate.document.modifiedAt ?? candidate.document.createdAt,
+            excerpt: String(candidate.chunk.text.prefix(excerptLimit)).trimmingCharacters(in: .whitespacesAndNewlines),
+            startOffset: candidate.chunk.startOffset,
+            endOffset: candidate.chunk.startOffset + min(candidate.chunk.text.utf16.count, excerptLimit),
+            pageNumber: candidate.chunk.pageNumber,
+            score: candidate.score,
+            sourceURL: location.url
+        )
+    }
+
+    private func traceItem(_ candidate: Candidate) -> RetrievalTraceItem {
+        RetrievalTraceItem(
+            chunkID: candidate.chunk.id,
+            documentID: candidate.document.id,
+            sourceID: candidate.source.id,
+            connectorKind: candidate.source.kind,
+            documentTitle: candidate.document.title
         )
     }
 

@@ -119,9 +119,11 @@ per category. Both are also printed to the test log.
 Which questions a column counts:
 
 - hit@6, hit@16 and MRR: questions with an `expectedItemTitle` for which a
-  retrieval stage ran. A follow-up answered from the previous answer's evidence,
-  a structured or file answer, and a question that ended without a trace have no
-  ranking and are left out (shown as `–`, `null` in the JSON).
+  retrieval stage ran. A structured or file answer and a question that ended
+  without a trace have no ranking and are left out (shown as `–`, `null` in the
+  JSON). A follow-up is ranked like any other question: it runs a fresh search
+  for the earlier question plus the new one, and the chunks its previous answer
+  cited come last among its candidates when that search did not rank them.
 - Evidence hit and the citation check: every question with an
   `expectedItemTitle`.
 - Answer correct, both columns: every question. An answer is never correct when

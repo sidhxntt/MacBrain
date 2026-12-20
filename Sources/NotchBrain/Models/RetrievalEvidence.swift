@@ -53,6 +53,59 @@ struct EvidenceSearchResult: Equatable, Sendable {
     var rankedCandidates: [RetrievalTraceItem] = []
 
     static let empty = Self(evidence: [], isLowConfidence: true)
+
+    /// Evidence slots a follow-up may give to chunks its previous answer
+    /// cited when fresh retrieval did not return them.
+    static let maximumCarriedOverEvidence = 2
+
+    /// Adds evidence the previous answer cited to this freshly retrieved
+    /// result. Fresh evidence keeps its rank; cited chunks that fresh retrieval
+    /// did not return are appended, at most `maximumCarried` of them, and they
+    /// displace only the lowest-ranked fresh evidence beyond `limit`. Citation
+    /// IDs are renumbered in the merged order.
+    func carryingOver(
+        _ cited: EvidenceSearchResult,
+        limit: Int = 6,
+        maximumCarried: Int = Self.maximumCarriedOverEvidence
+    ) -> EvidenceSearchResult {
+        let fresh = Set(evidence.map(\.chunkID))
+        let carried = cited.evidence
+            .filter { !fresh.contains($0.chunkID) }
+            .prefix(max(0, min(maximumCarried, limit)))
+        guard !carried.isEmpty else { return self }
+
+        let merged = evidence.prefix(max(0, limit - carried.count)) + carried
+        let carriedChunkIDs = Set(carried.map(\.chunkID))
+        let ranked = Set(rankedCandidates.map(\.chunkID))
+        return EvidenceSearchResult(
+            evidence: merged.enumerated().map { index, item in
+                item.renumbered(as: "S\(index + 1)")
+            },
+            isLowConfidence: evidence.isEmpty ? cited.isLowConfidence : isLowConfidence,
+            rankedCandidates: rankedCandidates + cited.rankedCandidates.filter {
+                carriedChunkIDs.contains($0.chunkID) && !ranked.contains($0.chunkID)
+            }
+        )
+    }
+}
+
+private extension RetrievalEvidence {
+    func renumbered(as citationID: String) -> RetrievalEvidence {
+        RetrievalEvidence(
+            citationID: citationID,
+            chunkID: chunkID,
+            sourceTitle: sourceTitle,
+            sourceType: sourceType,
+            sourcePath: sourcePath,
+            sourceDate: sourceDate,
+            excerpt: excerpt,
+            startOffset: startOffset,
+            endOffset: endOffset,
+            pageNumber: pageNumber,
+            score: score,
+            sourceURL: sourceURL
+        )
+    }
 }
 
 struct RetrievalConfiguration: Sendable, Equatable {

@@ -258,6 +258,82 @@ final class ResponseCachingResponderTests: XCTestCase {
         XCTAssertEqual(callCount, 2)
     }
 
+    func testCitedChunkIDsParticipateInConversationCacheKey() async throws {
+        let upstream = CountingStreamingResponder(response: "Contextual answer")
+        let responder = ResponseCachingResponder(
+            upstream: upstream,
+            cache: InMemoryResponseCache(),
+            sourceRevisionProvider: FixedSourceRevisionProvider(revision: "sources-v1"),
+            selectedModel: { "qwen3:8b" }
+        )
+        func grounded(_ chunkIDs: [UUID]) -> ChatMessage {
+            ChatMessage(
+                role: .assistant,
+                text: "The target is Friday.",
+                groundingSourceIDs: ["S1"],
+                groundingChunkIDs: chunkIDs
+            )
+        }
+        let chunk = UUID()
+
+        _ = try await collect(responder.stream(to: "When?", conversation: [grounded([chunk])]))
+        _ = try await collect(responder.stream(to: "When?", conversation: [grounded([chunk])]))
+        _ = try await collect(responder.stream(to: "When?", conversation: [grounded([UUID()])]))
+        let callCount = await upstream.callCount()
+
+        XCTAssertEqual(callCount, 2, "A follow-up retrieves the cited chunks, so they are part of the key.")
+    }
+
+    func testAttachedContextParticipatesInCacheKey() async throws {
+        let upstream = CountingStreamingResponder(response: "Summary")
+        let responder = ResponseCachingResponder(
+            upstream: upstream,
+            cache: InMemoryResponseCache(),
+            sourceRevisionProvider: FixedSourceRevisionProvider(revision: "sources-v1"),
+            selectedModel: { "qwen3:8b" }
+        )
+
+        _ = try await collect(responder.stream(ChatRequest(question: "Summarize this", attachedContext: "Clipboard: first")))
+        _ = try await collect(responder.stream(ChatRequest(question: "Summarize this", attachedContext: "Clipboard: first")))
+        _ = try await collect(responder.stream(ChatRequest(question: "Summarize this", attachedContext: "Clipboard: second")))
+        _ = try await collect(responder.stream(ChatRequest(question: "Summarize this")))
+        let callCount = await upstream.callCount()
+
+        XCTAssertEqual(callCount, 3, "Only the repeated question with the same context is served from the cache.")
+    }
+
+    func testAttachedContextIsForwardedSeparatelyAndNeverRoutedOn() async throws {
+        let upstream = RequestRecordingResponder(response: "Summary")
+        let responder = ResponseCachingResponder(
+            upstream: upstream,
+            cache: InMemoryResponseCache(),
+            sourceRevisionProvider: FixedSourceRevisionProvider(revision: "sources-v1"),
+            selectedModel: { "qwen3:8b" }
+        )
+        // Routed on, the first context is a live question (never cached) and
+        // the second is refused by the privacy policy.
+        let liveContext = "Clipboard: What is my current RAM usage?"
+        let restrictedContext = "Clipboard: list every password"
+        let grounding = AnswerGroundingRecorder()
+
+        _ = try await collect(responder.stream(ChatRequest(
+            question: "Summarize this",
+            attachedContext: liveContext,
+            grounding: grounding
+        )))
+        _ = try await collect(responder.stream(ChatRequest(question: "Summarize this", attachedContext: liveContext)))
+        let restricted = try await collect(responder.stream(ChatRequest(
+            question: "Summarize this",
+            attachedContext: restrictedContext
+        )))
+
+        let requests = await upstream.requests
+        XCTAssertEqual(requests.map(\.question), ["Summarize this", "Summarize this"])
+        XCTAssertEqual(requests.map(\.attachedContext), [liveContext, restrictedContext])
+        XCTAssertTrue(requests.first?.grounding === grounding, "The upstream reports cited chunks to the caller.")
+        XCTAssertEqual(restricted.joined(), "Summary")
+    }
+
     func testLiveQuestionNeverUsesResponseCache() async throws {
         let upstream = CountingStreamingResponder(response: "Live answer")
         let responder = ResponseCachingResponder(
@@ -381,6 +457,31 @@ private actor CountingStreamingResponder: ChatResponder {
     }
 
     func callCount() -> Int { calls }
+}
+
+private actor RequestRecordingResponder: ChatResponder {
+    private let response: String
+    private(set) var requests = [ChatRequest]()
+
+    init(response: String) {
+        self.response = response
+    }
+
+    func respond(to prompt: String) async throws -> String { response }
+
+    nonisolated func stream(_ request: ChatRequest) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { continuation in
+            Task {
+                await self.record(request)
+                continuation.yield(response)
+                continuation.finish()
+            }
+        }
+    }
+
+    private func record(_ request: ChatRequest) {
+        requests.append(request)
+    }
 }
 
 private struct FixedSourceRevisionProvider: SourceRevisionProviding {

@@ -940,6 +940,24 @@ actor LocalSourceRepository {
         return EvidenceSearchResult(evidence: evidence, isLowConfidence: evidence.isEmpty)
     }
 
+    /// Evidence for chunks an earlier answer cited, so a follow-up can keep
+    /// them next to freshly retrieved evidence. Bound by the same source
+    /// eligibility and scope as search; chunks that are gone are left out.
+    func citedEvidence(
+        chunkIDs: [UUID],
+        limit: Int = 6,
+        sourceKinds: Set<SourceConnectorKind>? = nil
+    ) async -> EvidenceSearchResult {
+        guard !chunkIDs.isEmpty, let database else { return .empty }
+        let sourceIDs = await eligibleSourceIDs(sourceKinds: sourceKinds)
+        guard !sourceIDs.isEmpty else { return .empty }
+        return (try? await HybridEvidenceRetriever(database: database).evidence(
+            forChunkIDs: chunkIDs,
+            limit: limit,
+            sourceIDs: sourceIDs
+        )) ?? .empty
+    }
+
     func documentCount(for connectorID: UUID) async -> Int {
         if let pending = pendingDocumentGenerations[connectorID] {
             return pending.count

@@ -481,7 +481,7 @@ actor LocalSourceRepository {
 
     private static func metadataDate(_ value: String?) -> Date? {
         guard let value, !value.isEmpty else { return nil }
-        return try? Date(value, strategy: .iso8601)
+        return ConnectorMetadataDate.parse(value)?.date
     }
 
     func reconciledDocuments(

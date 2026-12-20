@@ -98,15 +98,15 @@ struct ConnectorQueryService: Sendable {
     ) -> String {
         guard !documents.isEmpty else { return emptyDescription }
         return documents.map { document in
-            let date: Date?
+            let dateText: String?
             if let metadataDateKey,
                let value = document.metadata[metadataDateKey] {
-                date = try? Date(value, strategy: .iso8601)
+                dateText = ConnectorMetadataDate.displayText(value)
             } else {
-                date = document.modifiedAt ?? document.createdAt
+                dateText = (document.modifiedAt ?? document.createdAt)?
+                    .formatted(date: .abbreviated, time: .shortened)
             }
-            let dateText = date?.formatted(date: .abbreviated, time: .shortened) ?? "Unknown"
-            return "\(document.title) — \(document.sourceLabel) — \(dateLabel): \(dateText)"
+            return "\(document.title) — \(document.sourceLabel) — \(dateLabel): \(dateText ?? "Unknown")"
         }.joined(separator: "\n")
     }
 

@@ -1,3 +1,4 @@
+import EventKit
 import Foundation
 import Testing
 @testable import NotchBrain
@@ -17,13 +18,23 @@ struct CalendarConnectorTests {
     private static let now = date("2026-12-21T10:30:00Z")
     private let record = ConnectorRecord(kind: .calendar, displayName: "Apple Calendar", configuration: .init())
 
+    private static func calendar(_ timeZoneIdentifier: String) -> Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: timeZoneIdentifier)!
+        return calendar
+    }
+
     private func connector(
         store: FakeCalendarStore,
         window: CalendarSyncWindow = CalendarSyncWindow(),
+        maximumDocuments: Int = CalendarConnector.defaultMaximumDocuments,
+        calendar: Calendar = .autoupdatingCurrent,
         granted: Bool = true
     ) -> CalendarConnector {
         CalendarConnector(
             window: window,
+            maximumDocuments: maximumDocuments,
+            calendar: calendar,
             noCalendarsRecheckDelay: .zero,
             now: { Self.now },
             requestAccess: { granted },
@@ -98,9 +109,10 @@ struct CalendarConnectorTests {
         #expect(documents.allSatisfy { $0.connectorID == record.id })
     }
 
-    @Test("Occurrences of a repeating event stay separate documents with unique identifiers")
-    func keepsRecurringOccurrences() async throws {
-        let first = Self.date("2026-11-02T09:00:00Z")
+    @Test("Nearby occurrences of a repeating event stay separate documents with unique identifiers")
+    func keepsNearbyRecurringOccurrences() async throws {
+        // Four weekly occurrences, all within the 30 days before today.
+        let first = Self.date("2026-11-23T09:00:00Z")
         let occurrences = (0..<4).map { week in
             CalendarEventSnapshot.fixture(
                 id: "standup", title: "Standup",
@@ -116,18 +128,234 @@ struct CalendarConnectorTests {
         let sharedB = CalendarEventSnapshot.fixture(id: "shared", title: "Shared B", start: Self.date("2026-06-02T09:00:00Z"))
         let store = FakeCalendarStore(events: occurrences + [lone, sharedA, sharedB, occurrences[0]])
 
-        let documents = try await connector(store: store).sync(record: record)
+        let documents = try await connector(store: store, calendar: Self.utc).sync(record: record)
 
         #expect(documents.count == 7)
         #expect(Set(documents.map(\.externalID)).count == 7)
         #expect(documents.filter { $0.title == "Standup" }.map(\.externalID) == [
-            "event-standup|2026-11-02T09:00:00Z",
-            "event-standup|2026-11-09T09:00:00Z",
-            "event-standup|2026-11-16T09:00:00Z",
             "event-standup|2026-11-23T09:00:00Z",
+            "event-standup|2026-11-30T09:00:00Z",
+            "event-standup|2026-12-07T09:00:00Z",
+            "event-standup|2026-12-14T09:00:00Z",
         ])
         #expect(documents.first { $0.title == "Anniversary" }?.externalID == "event-yearly|2027-03-01T00:00:00Z")
         #expect(documents.first { $0.title == "Shared A" }?.externalID == "event-shared|2026-06-01T09:00:00Z")
+        #expect(documents.allSatisfy { $0.metadata["series"] == nil }, "Nothing was collapsed, so there is no series document")
+    }
+
+    @Test("A daily event is one document per nearby occurrence plus one series document, not a thousand")
+    func collapsesDistantRecurringOccurrences() async throws {
+        // 09:00 UTC every day across the whole three year window.
+        let windowStart = Self.date("2024-12-21T09:00:00Z")
+        let daily = (0..<1_095).map { day in
+            CalendarEventSnapshot(
+                calendarItemIdentifier: "daily",
+                eventIdentifier: "event-daily",
+                isRecurring: true,
+                recurrenceSummary: "Every day",
+                title: "Morning review",
+                calendarTitle: "Work",
+                startDate: windowStart.addingTimeInterval(TimeInterval(day) * 86_400),
+                endDate: windowStart.addingTimeInterval(TimeInterval(day) * 86_400 + 1_800),
+                location: "Desk",
+                attendeeNames: ["Ada"],
+                notes: "Check the fixture queue."
+            )
+        }
+        let single = CalendarEventSnapshot.fixture(id: "single", title: "Old one-off", start: Self.date("2025-03-01T12:00:00Z"))
+        let store = FakeCalendarStore(events: daily + [single])
+
+        let documents = try await connector(store: store, calendar: Self.utc).sync(record: record)
+
+        let series = documents.filter { $0.metadata["series"] == "true" }
+        let occurrences = documents.filter { $0.title == "Morning review" && $0.metadata["series"] == nil }
+        // 30 days back, today, 90 days ahead.
+        #expect(occurrences.count == 121)
+        #expect(occurrences.first?.externalID == "event-daily|2026-11-21T09:00:00Z")
+        #expect(occurrences.last?.externalID == "event-daily|2027-03-21T09:00:00Z")
+        #expect(series.count == 1)
+        #expect(documents.count == 123)
+        #expect(Set(documents.map(\.externalID)).count == documents.count)
+        #expect(documents.contains { $0.title == "Old one-off" }, "Single events are indexed wherever they fall in the window")
+
+        let document = try #require(series.first)
+        #expect(document.externalID == "event-daily|series")
+        #expect(document.title == "Morning review")
+        #expect(document.sourceLabel == "Calendar: Work")
+        #expect(document.metadata == [
+            "calendar": "Work",
+            "start": "2024-12-21T09:00:00Z",
+            "end": "2027-12-20T09:30:00Z",
+            "location": "Desk",
+            "attendees": "Ada",
+            "url": "",
+            "series": "true",
+            "recurrence": "Every day",
+            "occurrences": "1095",
+        ])
+        #expect(document.text.hasPrefix("Calendar: Work\nRepeats: Every day\nFirst occurrence in indexed period: "))
+        #expect(document.text.contains("\nOccurrences in indexed period: 1095\n"))
+        #expect(document.text.hasSuffix("Location: Desk\nAttendees: Ada\n\nCheck the fixture queue."))
+    }
+
+    @Test("A repeating event with no nearby occurrence is still findable through its series document")
+    func distantOnlySeriesKeepsOneDocument() {
+        let yearly = [Self.date("2025-06-10T18:00:00Z"), Self.date("2026-06-10T18:00:00Z"), Self.date("2027-06-10T18:00:00Z")]
+            .map { CalendarEventSnapshot.fixture(id: "review", title: "Annual review", start: $0, isRecurring: true) }
+
+        let selection = CalendarConnector.selectDocuments(
+            for: yearly, connectorID: record.id, now: Self.now, calendar: Self.utc
+        )
+
+        #expect(selection.omittedCount == 0)
+        #expect(selection.documents.map(\.externalID) == ["event-review|series"])
+        #expect(selection.documents.first?.metadata["recurrence"] == "Repeating event")
+        #expect(selection.documents.first?.metadata["occurrences"] == "3")
+        #expect(selection.documents.first?.metadata["start"] == "2025-06-10T18:00:00Z")
+        #expect(selection.documents.first?.metadata["end"] == "2027-06-10T19:00:00Z")
+    }
+
+    @Test("The window in which repeating occurrences are kept is the past 30 and next 90 days and is configurable")
+    func recurringDetailRange() {
+        let range = CalendarSyncWindow().recurringDetailRange(around: Self.now, calendar: Self.utc)
+        #expect(range.lowerBound == Self.date("2026-11-21T00:00:00Z"))
+        #expect(range.upperBound == Self.date("2027-03-22T00:00:00Z"), "The 90th day ahead is included in full")
+
+        let narrow = CalendarSyncWindow(recurringDetailPastDays: 1, recurringDetailFutureDays: 0)
+            .recurringDetailRange(around: Self.now, calendar: Self.utc)
+        #expect(narrow == Self.date("2026-12-20T00:00:00Z")..<Self.date("2026-12-22T00:00:00Z"))
+        #expect(CalendarSyncWindow(recurringDetailPastDays: -5, recurringDetailFutureDays: -5)
+            == CalendarSyncWindow(recurringDetailPastDays: 0, recurringDetailFutureDays: 0))
+    }
+
+    @Test("Above the document limit the events nearest to today are kept and the rest are counted")
+    func capsDocumentsNearestFirst() async throws {
+        #expect(CalendarConnector.defaultMaximumDocuments == 5_000)
+        let offsetsInDays: [Double] = [-400, -200, -3, 0.01, 2, 150, 300]
+        let events = offsetsInDays.enumerated().map { index, offset in
+            CalendarEventSnapshot.fixture(
+                id: "event-\(index)", title: "Offset \(offset)", start: Self.now.addingTimeInterval(offset * 86_400)
+            )
+        }
+
+        let capped = CalendarConnector.selectDocuments(
+            for: events, connectorID: record.id, now: Self.now, calendar: Self.utc, maximumDocuments: 4
+        )
+        #expect(capped.omittedCount == 3)
+        // Nearest four, returned in start order.
+        #expect(capped.documents.map(\.title) == ["Offset -3.0", "Offset 0.01", "Offset 2.0", "Offset 150.0"])
+
+        let uncapped = CalendarConnector.selectDocuments(
+            for: events, connectorID: record.id, now: Self.now, calendar: Self.utc, maximumDocuments: 7
+        )
+        #expect(uncapped.omittedCount == 0)
+        #expect(uncapped.documents.count == 7)
+
+        // The connector applies its limit to what it commits.
+        let synced = try await connector(store: FakeCalendarStore(events: events), maximumDocuments: 2, calendar: Self.utc)
+            .sync(record: record)
+        #expect(synced.map(\.title) == ["Offset 0.01", "Offset 2.0"])
+    }
+
+    @Test(
+        "An all-day event is stored as its local calendar date, not as an instant that lands on another day",
+        arguments: ["Asia/Kolkata", "America/Los_Angeles", "Pacific/Kiritimati", "UTC"]
+    )
+    func allDayEventsUseLocalCalendarDates(timeZoneIdentifier: String) throws {
+        let calendar = Self.calendar(timeZoneIdentifier)
+        let christmas = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 25)))
+        let boxingDay = try #require(calendar.date(byAdding: .day, value: 1, to: christmas))
+        let dayAfter = try #require(calendar.date(byAdding: .day, value: 2, to: christmas))
+        func allDay(_ id: String, end: Date) -> CalendarEventSnapshot {
+            var event = CalendarEventSnapshot.fixture(id: id, title: id, start: christmas, end: end)
+            event.isAllDay = true
+            return event
+        }
+        let events = [
+            // EventKit's form: the last second of the last day.
+            allDay("one-day", end: boxingDay.addingTimeInterval(-1)),
+            allDay("two-days", end: dayAfter.addingTimeInterval(-1)),
+            // An end at the following midnight covers the same days.
+            allDay("exclusive-end", end: boxingDay),
+            allDay("instant", end: christmas),
+        ]
+
+        let documents = CalendarConnector.selectDocuments(
+            for: events, connectorID: record.id, now: Self.now, calendar: calendar
+        ).documents
+        func metadata(_ title: String) -> [String: String] {
+            documents.first { $0.title == title }?.metadata ?? [:]
+        }
+
+        #expect(metadata("one-day")["start"] == "2026-12-25")
+        #expect(metadata("one-day")["end"] == "2026-12-25")
+        #expect(metadata("one-day")["allDay"] == "true")
+        #expect(metadata("two-days")["start"] == "2026-12-25")
+        #expect(metadata("two-days")["end"] == "2026-12-26")
+        #expect(metadata("exclusive-end")["end"] == "2026-12-25")
+        #expect(metadata("instant")["end"] == "2026-12-25")
+        let text = try #require(documents.first { $0.title == "one-day" }?.text)
+        #expect(text.contains("(all day)\nEnd: "))
+
+        // The stored date reads back as that local day, and is told apart from an instant.
+        let parsed = try #require(ConnectorMetadataDate.parse("2026-12-25", timeZone: calendar.timeZone))
+        #expect(parsed.isDateOnly)
+        #expect(parsed.date == christmas)
+        // It is shown as a day, without the midnight an instant would carry.
+        var dayStyle = Date.FormatStyle(date: .abbreviated, time: .omitted)
+        dayStyle.timeZone = calendar.timeZone
+        #expect(ConnectorMetadataDate.displayText("2026-12-25", timeZone: calendar.timeZone) == christmas.formatted(dayStyle))
+    }
+
+    @Test("A timed event keeps ISO 8601 instants and no all-day marker; metadata dates parse in both forms")
+    func timedEventsKeepInstants() throws {
+        let event = CalendarEventSnapshot.fixture(id: "timed", title: "Timed", start: Self.date("2026-12-24T18:30:00Z"))
+        let document = try #require(CalendarConnector.selectDocuments(
+            for: [event], connectorID: record.id, now: Self.now, calendar: Self.calendar("Asia/Kolkata")
+        ).documents.first)
+
+        #expect(document.metadata["start"] == "2026-12-24T18:30:00Z")
+        #expect(document.metadata["end"] == "2026-12-24T19:30:00Z")
+        #expect(document.metadata["allDay"] == nil)
+
+        let instant = try #require(ConnectorMetadataDate.parse("2026-12-24T18:30:00Z"))
+        #expect(instant.date == event.startDate)
+        #expect(!instant.isDateOnly)
+        let offset = try #require(ConnectorMetadataDate.parse("2026-12-25T00:00:00+05:30"))
+        #expect(offset.date == event.startDate)
+        #expect(ConnectorMetadataDate.parse("") == nil)
+        #expect(ConnectorMetadataDate.parse("next Tuesday") == nil)
+        #expect(ConnectorMetadataDate.parse("2026-13-45") == nil)
+        #expect(ConnectorMetadataDate.displayText("next Tuesday") == nil)
+        let kolkata = try #require(TimeZone(identifier: "Asia/Kolkata"))
+        var instantStyle = Date.FormatStyle(date: .abbreviated, time: .shortened)
+        instantStyle.timeZone = kolkata
+        #expect(
+            ConnectorMetadataDate.displayText("2026-12-24T18:30:00Z", timeZone: kolkata)
+                == event.startDate.formatted(instantStyle)
+        )
+    }
+
+    @Test("Recurrence rules are summarised in a short phrase")
+    func recurrenceSummaries() throws {
+        let utc = try #require(TimeZone(identifier: "UTC"))
+        func summary(_ rule: EKRecurrenceRule) -> String? {
+            EventKitCalendarStore.recurrenceSummary(for: [rule], timeZone: utc)
+        }
+
+        #expect(EventKitCalendarStore.recurrenceSummary(for: []) == nil)
+        #expect(summary(EKRecurrenceRule(recurrenceWith: .daily, interval: 1, end: nil)) == "Every day")
+        #expect(summary(EKRecurrenceRule(recurrenceWith: .yearly, interval: 1, end: nil)) == "Every year")
+        #expect(summary(EKRecurrenceRule(recurrenceWith: .monthly, interval: 3, end: nil)) == "Every 3 months")
+        #expect(summary(EKRecurrenceRule(
+            recurrenceWith: .weekly, interval: 2,
+            daysOfTheWeek: [EKRecurrenceDayOfWeek(.monday), EKRecurrenceDayOfWeek(.wednesday)],
+            daysOfTheMonth: nil, monthsOfTheYear: nil, weeksOfTheYear: nil, daysOfTheYear: nil, setPositions: nil,
+            end: EKRecurrenceEnd(end: Self.date("2027-06-30T12:00:00Z"))
+        )) == "Every 2 weeks on Monday, Wednesday until 2027-06-30")
+        #expect(summary(EKRecurrenceRule(
+            recurrenceWith: .weekly, interval: 1, end: EKRecurrenceEnd(occurrenceCount: 10)
+        )) == "Every week, 10 times")
     }
 
     @Test("Date metadata stays ISO 8601 and the document keeps its fields")

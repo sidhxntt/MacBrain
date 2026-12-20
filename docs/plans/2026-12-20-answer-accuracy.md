@@ -102,3 +102,33 @@ Not measurable on this machine yet (no populated DB); implement from the code re
 - 9.1: support check per cited sentence: numbers, dates, email addresses, identifiers and capitalised names must appear (normalised) in the cited excerpt(s). On failure retry once with a corrective instruction, then fall back to the existing fallback.
 - 9.2: when the question is clearly about the user's own data (possessive/personal, or scoped) and no evidence is accepted, reply deterministically that nothing was found in the connected sources (name the scope if any) instead of calling the model.
 - 9.3 only if trivial after 9.1: stream grounded answers sentence by sentence, holding back only the unverified tail. Otherwise leave and say so in the report.
+
+## Connector fixes (run after Task 1, before Task 2)
+
+Added 2026-12-20 after live diagnosis on the user's machine. Evidence files (read them): `/private/tmp/claude-501/-Users-sidhxntt-Desktop-Code-Products-NotchBrain/116e7ba5-36e1-4623-a201-8e6e14492afc/scratchpad/sync-calendar-diagnosis.md` and `.../scratchpad/connector-audit.md`. The verified atomic-commit guarantee (section 7) still binds: a source becomes searchable only after a complete, verified generation commit. A permission denial must surface as needsAuthorization/permissionDenied, never as "Ready · no indexed items".
+
+## Task C1: Sync watchdog, folder scan scale, retry backoff, Git bounds
+
+- Replace the fixed 120 s wall-clock `syncTimeout` (`LocalSourceCoordinator.swift:18`, `withTimeout` :399-434) with a progress-based watchdog: connectors report a heartbeat (per file / per batch / per row page); fail only after 120 s without progress. Keep an overall safety cap (e.g. 2 h) for runaway scans.
+- `LocalFileIndexer.scan` checks `Task.checkCancellation()` in enumeration and read loops; a timed-out or cancelled scan stops promptly.
+- Folder exclusions: add `.venv`, `venv`, `__pycache__`, `site-packages`, `target`, `.next`, `.nuxt`, `.turbo`, `.cache`, `coverage`, `.gradle`, `.idea` to the existing excluded directory names. Extensionless files are indexed only if they sniff as text (no NUL byte in the first 8 KiB and valid UTF-8); binaries are skipped.
+- Failed sources that never succeeded retry with exponential backoff (5 min, 10, 20, … capped at 2 h) instead of every 300 s forever; `recoverInterruptedSyncs` also picks up `.failed` sources on launch (subject to backoff).
+- Git: kill the `git` Process on cancellation/timeout; bound `git log` (e.g. `--max-count=5000`); TCC denial maps to needsAuthorization.
+- Notes AppleScript must not run on the MainActor (UI freeze); map -1712 (timeout) and missing app to distinct errors.
+- Tests for each behaviour with fakes (no real user data): watchdog resets on heartbeat and fires without one; cancellation stops scan; exclusions and binary sniffing; backoff schedule; git process termination.
+
+## Task C2: Calendar window, browser/Books/SQLite error handling, empty vs failed
+
+- Calendar: EventKit predicates span at most ~4 years; `distantPast..distantFuture` returns []. Fetch in ≤ 1-year slices covering the past 2 years and next 1 year (configurable), dedupe by `calendarItemIdentifier` + occurrence start. "No calendars visible" (0 calendars) reports distinctly from "0 events".
+- SQLite reader (`AppleLibraryConnectors.swift:244-284`): open read-only with a busy timeout; when the DB is locked (Chromium/Firefox History while the browser runs), copy the DB (+ `-wal`, `-shm`) to a private temp dir and read the copy, then delete it. Map "locked/busy" distinctly from permission denial (FDA).
+- Browser connector: stop swallowing errors with `try?` (`BrowserProfileConnector.swift:54,57,68,71,74,87,168`); permission and read failures surface as errors; a profile that is genuinely empty shows empty. Safari: read `History.db` (history_items + history_visits) in addition to Bookmarks.plist, with the same FDA handling.
+- Books: missing DB → sourceUnavailable, not empty Ready.
+- Presentation: distinguish "no items found" (scan succeeded, 0 items) from failures in `ConnectorPresentationState`.
+- Tests with fixture DBs/plists in temp dirs (locked-DB copy path, error mapping, Safari history parsing, calendar slicing with a fake event store).
+
+## Task C3: Mail and Messages content completeness
+
+- Mail stores previews only. Read full message bodies from the `.emlx` files under `~/Library/Mail/V*/…` matched to Envelope Index rows (ROWID → `<id>.emlx` / `.partial.emlx`), parse MIME (text/plain preferred, else text/html stripped to text; decode quoted-printable/base64 and charsets), cap body at 64 KiB. Fall back to the preview when the file is missing. Index subject + sender + recipients + date + body so chunking produces real multi-chunk documents.
+- Mail sync is incremental: don't re-walk all history on every sync (use the max ROWID/date watermark plus a periodic full reconcile, consistent with the verified-generation commit rules).
+- Messages: rows with NULL `text` but non-NULL `attributedBody` are currently dropped (`AppleLibraryConnectors.swift:47`). Decode `attributedBody` (typedstream NSAttributedString: try `NSUnarchiver`/`NSKeyedUnarchiver` as appropriate, with a defensive fallback parser) and index the text.
+- Tests with synthetic `.emlx` files (multipart, QP, base64, non-UTF-8 charset) and a synthetic chat.db row with attributedBody only. Never use the user's real mail/messages in tests.

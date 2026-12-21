@@ -10,6 +10,10 @@ struct ConnectorIndexHealth: Codable, Equatable, Sendable {
     var lastSuccessfulSync: Date?
     var lastVerifiedAt: Date?
     var lastError: String?
+    /// Semantic-index coverage for the current embedding identifier. Derived
+    /// from the index on demand (`LocalSourceRepository.sourceHealth(embeddingModel:)`);
+    /// it is not part of the committed, verified health row.
+    var embeddingCoverage: EmbeddingCoverage?
 
     init(
         sourceID: UUID,
@@ -19,7 +23,8 @@ struct ConnectorIndexHealth: Codable, Equatable, Sendable {
         initialSyncCompleted: Bool = false,
         lastSuccessfulSync: Date? = nil,
         lastVerifiedAt: Date? = nil,
-        lastError: String? = nil
+        lastError: String? = nil,
+        embeddingCoverage: EmbeddingCoverage? = nil
     ) {
         self.sourceID = sourceID
         self.documentCount = documentCount
@@ -29,6 +34,7 @@ struct ConnectorIndexHealth: Codable, Equatable, Sendable {
         self.lastSuccessfulSync = lastSuccessfulSync
         self.lastVerifiedAt = lastVerifiedAt
         self.lastError = lastError
+        self.embeddingCoverage = embeddingCoverage
     }
 
     var isSearchable: Bool {

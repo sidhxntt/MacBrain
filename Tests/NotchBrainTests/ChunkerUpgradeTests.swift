@@ -422,6 +422,75 @@ extension ChunkerUpgradeEmbeddingTests {
     }
 }
 
+extension ChunkerUpgradeEmbeddingTests {
+    /// The coordinator itself notices documents split by an older chunker
+    /// before it scans a file-backed source, with no other caller involved:
+    /// the scan is handed no fingerprints, reads every file, and the commit
+    /// re-chunks and queues all of it for embedding.
+    @Test(.timeLimit(.minutes(1)))
+    func theCoordinatorInvalidatesAnOutdatedFolderBeforeScanningIt() async throws {
+        let fixture = try ChunkerUpgradeFixture()
+        let folder = fixture.directory.appendingPathComponent("Vault", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data(fixture.longDocument.text.utf8).write(to: folder.appendingPathComponent("planning.md"))
+        try Data(fixture.shortDocument.text.utf8).write(to: folder.appendingPathComponent("contract.md"))
+        let database = try NotchBrainDatabase(url: fixture.databaseURL)
+        let repository = LocalSourceRepository(
+            fileURL: fixture.directory.appendingPathComponent("local-sources.json"),
+            database: database
+        )
+        try await repository.bootstrap()
+        let connector = FingerprintRecordingFolderConnector()
+        let coordinator = LocalSourceCoordinator(
+            repository: repository,
+            indexingJobs: IndexingJobCoordinator(database: database),
+            connectors: [connector]
+        )
+        let record = try await coordinator.create(
+            kind: .folder,
+            displayName: "Vault",
+            configuration: .init(localPath: folder.path)
+        )
+        _ = try await coordinator.sync(id: record.id)
+        let indexedHealth = try #require(await repository.verifiedIndexHealth(for: record.id))
+        _ = try await coordinator.sync(id: record.id)
+        // The second sync trusted both fingerprints and took the shortcut.
+        #expect(connector.knownFingerprintCounts == [0, 2])
+        #expect(await repository.verifiedIndexHealth(for: record.id)?.lastVerifiedAt == indexedHealth.lastVerifiedAt)
+
+        try fixture.execute("UPDATE documents SET chunker_version = 1 WHERE source_id = '\(record.id.uuidString)'")
+        let jobsBefore = try await database.indexingJobs(sourceID: record.id).count
+        _ = try await coordinator.sync(id: record.id)
+
+        #expect(connector.knownFingerprintCounts == [0, 2, 0])
+        #expect(await repository.sourceIDsWithOutdatedChunks().isEmpty)
+        #expect(try #require(await repository.verifiedIndexHealth(for: record.id)?.lastVerifiedAt)
+            > (try #require(indexedHealth.lastVerifiedAt)))
+        #expect(try await database.indexingJobs(sourceID: record.id).count > jobsBefore)
+        #expect(await repository.record(id: record.id)?.configuration.fileFingerprints.count == 2)
+    }
+}
+
+/// The folder connector, recording how many fingerprints each scan was given.
+private final class FingerprintRecordingFolderConnector: FileBackedSourceConnector, @unchecked Sendable {
+    let kind: SourceConnectorKind = .folder
+    var fingerprintsListEveryPresentDocument: Bool { true }
+    private let folder = FolderConnector()
+    private let lock = NSLock()
+    private var counts: [Int] = []
+
+    var knownFingerprintCounts: [Int] { lock.withLock { counts } }
+
+    func sync(record: ConnectorRecord) async throws -> [ConnectorDocument] {
+        try await scan(record: record).changedDocuments
+    }
+
+    func scan(record: ConnectorRecord) async throws -> FileBackedSyncResult {
+        lock.withLock { counts.append(record.configuration.fileFingerprints.count) }
+        return try await folder.scan(record: record)
+    }
+}
+
 /// A first index that runs until the test lets it finish.
 private actor BlockingCalendarConnector: SourceConnector {
     nonisolated let kind = SourceConnectorKind.calendar

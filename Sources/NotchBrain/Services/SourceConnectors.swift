@@ -25,6 +25,17 @@ struct FileBackedSyncResult: Sendable {
 
 protocol FileBackedSourceConnector: SourceConnector {
     func scan(record: ConnectorRecord) async throws -> FileBackedSyncResult
+
+    /// True when the scan's fingerprints name, one per item, every document it
+    /// reports present, so a present document missing from the index means the
+    /// fingerprints are wrong. A connector that lists identifiers with no
+    /// document behind them on purpose (a budgeted scan listing items it has
+    /// not rebuilt yet) or keeps one packed sync state returns false.
+    var fingerprintsListEveryPresentDocument: Bool { get }
+}
+
+extension FileBackedSourceConnector {
+    var fingerprintsListEveryPresentDocument: Bool { false }
 }
 
 protocol AppleScriptExecuting: Sendable {
@@ -104,9 +115,15 @@ struct AppleNotesConnector: SourceConnector {
     /// Notes read per script. Each script blocks the main thread while it
     /// runs, so this bounds how long the app is unresponsive at a time.
     static let pageSize = 25
-    /// Seconds one request to Notes may take before the script gives up,
-    /// instead of AppleScript's default two minutes on the main thread.
-    static let requestTimeout = 30
+    /// Seconds one Apple event of the listing script may take before the
+    /// script gives up, instead of AppleScript's default two minutes on the
+    /// main thread. The listing asks for every note identifier of a folder in
+    /// one event, so it gets longer than a page.
+    static let listingRequestTimeout = 30
+    /// Seconds one Apple event of a page script may take. A page sends a few
+    /// small events per note, so a Notes that has stopped answering holds the
+    /// main thread for at most this long per event.
+    static let pageRequestTimeout = 15
 
     static let unreadableNotesMessage =
         "Notes listed its notes but returned none of them. The previous index was kept."
@@ -138,8 +155,10 @@ struct AppleNotesConnector: SourceConnector {
                 let page = remaining.prefix(Self.pageSize)
                 remaining = remaining.dropFirst(page.count)
                 try Task.checkCancellation()
-                // The script runs on the main actor. Yielding here lets the
-                // main run loop handle events between two pages.
+                // Each page is its own hop onto the main actor, so the main
+                // thread is free between pages whether or not this task
+                // yields. Yielding only lets other work on this task's
+                // executor run first; it is not what keeps the UI responsive.
                 await Task.yield()
                 let output = try await scriptExecutor.execute(Self.pageScript(noteIDs: Array(page)))
                 documents += ConnectorRowParser.notes(
@@ -173,7 +192,7 @@ struct AppleNotesConnector: SourceConnector {
     static func listingScript(account: String, folder: String) -> String {
         """
         \(scrubHandler)
-        with timeout of \(requestTimeout) seconds
+        with timeout of \(listingRequestTimeout) seconds
         tell application "Notes"
             set outputRows to {}
             repeat with sourceAccount in every account
@@ -201,7 +220,7 @@ struct AppleNotesConnector: SourceConnector {
         let identifiers = noteIDs.map { "\"\($0.appleScriptLiteral)\"" }.joined(separator: ", ")
         return """
         \(scrubHandler)
-        with timeout of \(requestTimeout) seconds
+        with timeout of \(pageRequestTimeout) seconds
         tell application "Notes"
             set outputRows to {}
             repeat with noteID in {\(identifiers)}
@@ -337,6 +356,8 @@ struct AppleMailConnector: BatchedSourceConnector {
 
 struct FolderConnector: FileBackedSourceConnector {
     let kind: SourceConnectorKind = .folder
+    /// One fingerprint per file, naming the documents read from it.
+    var fingerprintsListEveryPresentDocument: Bool { true }
 
     func sync(record: ConnectorRecord) async throws -> [ConnectorDocument] {
         try await scan(record: record).changedDocuments
@@ -540,6 +561,10 @@ private final class GitProcessExecution: @unchecked Sendable {
 }
 
 struct GitRepositoryConnector: FileBackedSourceConnector {
+    /// One fingerprint per tracked file, naming its documents; every commit
+    /// is read again by each scan.
+    var fingerprintsListEveryPresentDocument: Bool { true }
+
     /// The newest commits indexed per repository. Full history of a long-lived
     /// repository is unbounded in both runtime and memory.
     static let maximumCommitCount = 5_000

@@ -201,7 +201,7 @@ actor LocalSourceCoordinator {
         guard unwindingScanCounts[id] == nil else {
             // Not a failure of this attempt: the record, its failure count
             // and its backoff are left exactly as the earlier sync set them.
-            throw ConnectorError.failed(Self.previousSyncStoppingMessage)
+            throw PreviousSyncStillStopping()
         }
 
         let priorStatus = record.status
@@ -399,9 +399,14 @@ actor LocalSourceCoordinator {
         // hold (an earlier build could persist fingerprints for a commit that
         // failed). Forget them, so the next scan reads every item and the
         // commit after it restores what is missing. A scan that already read
-        // everything cannot be helped by reading it again.
+        // everything cannot be helped by reading it again. Only a connector
+        // whose fingerprints list every present document can be judged this
+        // way: Mail and Messages list items they have not rebuilt yet, and
+        // their fingerprints are the sync state that resumes that work.
         let presentCount = Set(result.presentExternalIDs).count
-        if health.documentCount != presentCount, result.changedDocuments.count < presentCount {
+        if connector.fingerprintsListEveryPresentDocument,
+           health.documentCount != presentCount,
+           result.changedDocuments.count < presentCount {
             logger.notice("Connector fingerprints did not match the index and were cleared: \(record.kind.rawValue, privacy: .public), indexed \(health.documentCount, privacy: .public), scanned \(presentCount, privacy: .public)")
             try await repository.clearFileFingerprints(for: id)
             committed.configuration.fileFingerprints = [:]
@@ -441,7 +446,7 @@ actor LocalSourceCoordinator {
     }
 
     static let previousSyncStoppingMessage =
-        "The previous sync of this source is still stopping. It will be retried."
+        "NotchBrain is still finishing the previous sync of this source. It will try again shortly."
 
     /// True while an earlier scan of the source has been told to stop but has not returned.
     func isStoppingPreviousSync(of sourceID: UUID) -> Bool {
@@ -657,4 +662,11 @@ private extension ConnectorError {
         if case .permissionDenied = self { return true }
         return false
     }
+}
+
+/// A sync that did not start because an earlier sync of the same source was
+/// told to stop and has not returned yet. It is not a failure of the source:
+/// nothing about the source was recorded, and the next refresh tries again.
+struct PreviousSyncStillStopping: LocalizedError, Equatable {
+    var errorDescription: String? { LocalSourceCoordinator.previousSyncStoppingMessage }
 }

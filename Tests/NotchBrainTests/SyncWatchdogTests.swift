@@ -182,7 +182,7 @@ struct SyncWatchdogTests {
         let afterStall = try #require(await fixture.repository.record(id: record.id))
         #expect(await coordinator.isStoppingPreviousSync(of: record.id))
 
-        await #expect(throws: ConnectorError.failed(LocalSourceCoordinator.previousSyncStoppingMessage)) {
+        await #expect(throws: PreviousSyncStillStopping()) {
             try await coordinator.sync(id: record.id)
         }
         // The refused attempt is not a failure of the source: nothing about
@@ -199,6 +199,27 @@ struct SyncWatchdogTests {
         await connector.finish()
         #expect(try await retry.value.status == .ready)
         #expect(await connector.syncCount == 2)
+    }
+
+    @MainActor
+    @Test
+    func theStoreShowsAStillStoppingSyncAsInProgressNotAsAProblem() async throws {
+        let fixture = try WatchdogFixture()
+        let record = ConnectorRecord(kind: .folder, displayName: "Large folder", configuration: .init(), status: .failed)
+        try await fixture.repository.save(record)
+        let coordinator = LocalSourceCoordinator(repository: fixture.repository, connectors: [])
+        let store = SourceLibraryStore(repository: fixture.repository, coordinator: coordinator, database: fixture.database)
+        await store.reload()
+
+        await store.handleRefreshEvent(.started(record.id))
+        await store.handleRefreshEvent(.stillStoppingPreviousSync(record.id))
+
+        let latest = try #require(store.syncActivity.first)
+        #expect(latest.state == .syncing)
+        #expect(latest.detail == SourceLibraryStore.previousSyncStillStoppingDetail)
+        #expect(!store.syncActivity.contains { $0.state == .needsAttention })
+        #expect(store.alertMessage == nil)
+        #expect(store.records.first { $0.id == record.id }?.status == .failed)
     }
 
     @Test(.timeLimit(.minutes(1)))
@@ -639,6 +660,27 @@ struct SyncWatchdogTests {
         #expect(try await fixture.database.searchChunks(matching: "RESTORED-MARKER").count == 2)
     }
 
+    /// Mail and Messages list items a budgeted scan has not rebuilt yet, and
+    /// keep one packed sync state as their fingerprints. A present item with
+    /// no document is expected there, and must not cost them that state.
+    @Test
+    func aConnectorThatListsItemsWithoutDocumentsKeepsItsFingerprintsAcrossTheCommit() async throws {
+        let fixture = try WatchdogFixture()
+        let record = ConnectorRecord(kind: .appleMail, displayName: "Mail", configuration: .init())
+        try await fixture.repository.save(record)
+        let connector = BudgetedLibraryScanConnector()
+        let coordinator = LocalSourceCoordinator(repository: fixture.repository, connectors: [connector])
+
+        let first = try await coordinator.sync(id: record.id)
+        #expect(first.documentCount == 1)
+        #expect(first.configuration.fileFingerprints == BudgetedLibraryScanConnector.state)
+        #expect(try await fixture.database.connectorRecord(id: record.id)?.configuration.fileFingerprints
+            == BudgetedLibraryScanConnector.state)
+
+        _ = try await coordinator.sync(id: record.id)
+        #expect(await connector.statesSeen == [[:], BudgetedLibraryScanConnector.state])
+    }
+
     @Test
     func recordsWrittenBeforeFailureTrackingStillDecode() throws {
         let legacyJSON = """
@@ -796,10 +838,43 @@ private actor SucceedingThenFailingConnector: SourceConnector {
     func recover() { hasRecovered = true }
 }
 
+/// A budgeted library scan: one message rebuilt, one more listed as present
+/// for a later scan, and the resume point kept as a single packed entry.
+private actor BudgetedLibraryScanConnector: FileBackedSourceConnector {
+    nonisolated let kind: SourceConnectorKind = .appleMail
+    static let state = [
+        "library-sync-state": FileFingerprint(byteCount: 1, modifiedAt: nil, documentExternalIDs: ["cursor:42"]),
+    ]
+    private(set) var statesSeen: [[String: FileFingerprint]] = []
+
+    func sync(record: ConnectorRecord) async throws -> [ConnectorDocument] {
+        try await scan(record: record).changedDocuments
+    }
+
+    func scan(record: ConnectorRecord) async throws -> FileBackedSyncResult {
+        statesSeen.append(record.configuration.fileFingerprints)
+        let rebuilt = statesSeen.count == 1
+            ? [ConnectorDocument(
+                connectorID: record.id,
+                externalID: "message-new",
+                title: "Newest",
+                text: "BUDGET-MARKER newest message",
+                sourceLabel: "Apple Mail"
+            )]
+            : []
+        return FileBackedSyncResult(
+            changedDocuments: rebuilt,
+            presentExternalIDs: ["message-new", "message-pending"],
+            fingerprints: Self.state
+        )
+    }
+}
+
 /// Reports every file it has a fingerprint for as present and unchanged, and
 /// reads the two files only when it has none, as the folder connector does.
 private actor FingerprintTrustingScanConnector: FileBackedSourceConnector {
     nonisolated let kind: SourceConnectorKind = .folder
+    nonisolated var fingerprintsListEveryPresentDocument: Bool { true }
     private(set) var rereadCount = 0
 
     func sync(record: ConnectorRecord) async throws -> [ConnectorDocument] {

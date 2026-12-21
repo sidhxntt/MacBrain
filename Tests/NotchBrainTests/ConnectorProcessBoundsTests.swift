@@ -290,6 +290,50 @@ struct ConnectorProcessBoundsTests {
     }
 
     @Test
+    func browserTabsAreReadWithTwoBulkEventsInsteadOfTwoPerTab() {
+        let safari = BrowserTabSnapshotProvider.script(for: .safari)
+        let chrome = BrowserTabSnapshotProvider.script(for: .chrome)
+
+        #expect(safari.contains("set tabURLs to URL of every tab of every window"))
+        #expect(safari.contains("set tabTitles to name of every tab of every window"))
+        #expect(chrome.contains("tell application \"Google Chrome\""))
+        #expect(chrome.contains("set tabTitles to title of every tab of every window"))
+        for script in [safari, chrome] {
+            #expect(script.contains("with timeout of 10 seconds"))
+            // The only statements inside the tell block are the two bulk reads.
+            let tellBlock = script.components(separatedBy: "end tell")[0]
+            #expect(!tellBlock.contains("repeat"))
+            #expect(tellBlock.components(separatedBy: "every tab of every window").count == 3)
+        }
+    }
+
+    @Test
+    func browserTabRowsPairEachURLWithItsTitleWithoutAnyAppleEvent() async throws {
+        // The formatting part of the script, run for real on lists shaped like
+        // the two bulk replies: uneven lists, a missing value, an empty window.
+        let script = """
+            set tabURLs to {{"https://a.example/", missing value, "https://b.example/"}, {}, {"https://c.example/"}}
+            set tabTitles to {{"Alpha", "Blank"}, {}}
+            \(BrowserTabSnapshotProvider.rowFormatting)
+            """
+        let output = try await AppleScriptExecutor().execute(script)
+        #expect(output == [
+            "https://a.example/\u{1F}Alpha",
+            "\u{1F}Blank",
+            "https://b.example/\u{1F}",
+            "https://c.example/\u{1F}",
+        ].joined(separator: "\u{1E}"))
+
+        let snapshots = await BrowserTabSnapshotProvider(scriptExecutor: CannedAppleScriptExecutor(output: output))
+            .snapshots(for: .safari)
+        #expect(snapshots == [
+            BrowserTabSnapshot(title: "Alpha", url: "https://a.example/"),
+            BrowserTabSnapshot(title: "https://b.example/", url: "https://b.example/"),
+            BrowserTabSnapshot(title: "https://c.example/", url: "https://c.example/"),
+        ])
+    }
+
+    @Test
     func aCancelledTaskDoesNotRunItsScript() async throws {
         let ran = BeatCounter()
         let executor = AppleScriptExecutor { _ in
@@ -380,7 +424,7 @@ struct ConnectorProcessBoundsTests {
         #expect(listing.contains("id of every note of sourceFolder"))
         // The listing carries identifiers only: no note content is requested.
         #expect(!listing.contains("body of"))
-        #expect(page.contains("with timeout of 30 seconds"))
+        #expect(page.contains("with timeout of 15 seconds"))
         #expect(page.contains("{\"x-coredata://A/ICNote/p1\", \"id\\\"quoted\"}"))
         #expect(page.contains("note id (noteID as text)"))
         #expect(page.contains("if errorNumber is not -1728 then error errorMessage number errorNumber"))
@@ -536,6 +580,11 @@ private final class ProgressRecorder: @unchecked Sendable {
 
     var values: [SyncProgress] { lock.withLock { recorded } }
     func record(_ progress: SyncProgress) { lock.withLock { recorded.append(progress) } }
+}
+
+private struct CannedAppleScriptExecutor: AppleScriptExecuting {
+    let output: String
+    func execute(_ source: String) async throws -> String { output }
 }
 
 private final class BeatCounter: @unchecked Sendable {

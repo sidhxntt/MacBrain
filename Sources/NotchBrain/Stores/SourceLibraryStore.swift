@@ -337,6 +337,12 @@ final class SourceLibraryStore: ObservableObject {
                 try await operation()
                 // A manual sync or resume commits a generation too.
                 self.startBackgroundIndexing()
+            } catch is PreviousSyncStillStopping {
+                // Not a problem with the source: its earlier sync is still
+                // unwinding, and the next refresh tries again.
+                if let record = await self.record(id: recordID) {
+                    self.appendActivity(for: record, state: .syncing, detail: Self.previousSyncStillStoppingDetail)
+                }
             } catch {
                 self.alertMessage = error.localizedDescription
                 if let record = await self.record(id: recordID) {
@@ -507,6 +513,11 @@ final class SourceLibraryStore: ObservableObject {
                 ? "Authorization required"
                 : "Refresh needs attention"
             appendActivity(for: record, state: .needsAttention, detail: detail)
+        case .stillStoppingPreviousSync(let sourceID):
+            syncingRecordIDs.remove(sourceID)
+            await reload()
+            guard let record = records.first(where: { $0.id == sourceID }) else { return }
+            appendActivity(for: record, state: .syncing, detail: Self.previousSyncStillStoppingDetail)
         case .stopped:
             syncingRecordIDs.removeAll()
             nextAutomaticRefresh = nil
@@ -624,6 +635,8 @@ final class SourceLibraryStore: ObservableObject {
         }
         return "Refresh needs attention"
     }
+
+    static let previousSyncStillStoppingDetail = "Still finishing the previous sync · will try again"
 
     private func appendActivity(
         for record: ConnectorRecord,

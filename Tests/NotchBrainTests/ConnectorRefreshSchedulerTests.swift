@@ -120,6 +120,51 @@ struct ConnectorRefreshSchedulerTests {
         #expect(await scheduler.isRunning == false)
     }
 
+    /// Ticks overlap, so the limit holds across them: a run that finds every
+    /// slot taken starts nothing, and its sources wait for a later run.
+    @Test(.timeLimit(.minutes(1)))
+    func theConcurrencyLimitHoldsAcrossOverlappingRuns() async throws {
+        let now = Date(timeIntervalSince1970: 1_780_000_000)
+        let records = (0..<4).map {
+            ConnectorRecord(kind: .folder, displayName: "Folder \($0)", configuration: .init(), status: .ready)
+        }
+        let probe = SchedulerRefreshProbe(candidates: records)
+        let scheduler = ConnectorRefreshScheduler(
+            maximumConcurrentRefreshes: 3,
+            clock: ManualConnectorRefreshClock(now: now),
+            loadCandidates: { await probe.loadCandidates() },
+            refresh: { try await probe.refresh($0) }
+        )
+
+        let first = Task { await scheduler.runRefresh(Array(records[0..<3])) }
+        await probe.waitUntilStarted(count: 3)
+        await scheduler.runRefresh([records[3]])
+        #expect(await probe.refreshCount(for: records[3].id) == 0)
+
+        await probe.releaseAll()
+        await first.value
+        await scheduler.runRefresh([records[3]])
+        #expect(await probe.refreshCount(for: records[3].id) == 1)
+        #expect(await probe.maximumConcurrency() == 3)
+    }
+
+    @Test
+    func aSourceStillStoppingItsPreviousSyncIsReportedAsSuchNotAsAFailure() async throws {
+        let now = Date(timeIntervalSince1970: 1_780_000_000)
+        let record = ConnectorRecord(kind: .folder, displayName: "Large folder", configuration: .init(), status: .failed)
+        let events = SchedulerEventRecorder()
+        let scheduler = ConnectorRefreshScheduler(
+            clock: ManualConnectorRefreshClock(now: now),
+            loadCandidates: { [record] },
+            refresh: { _ in throw PreviousSyncStillStopping() },
+            onEvent: { await events.record($0) }
+        )
+
+        await scheduler.runRefresh([record])
+
+        #expect(await events.all() == [.started(record.id), .stillStoppingPreviousSync(record.id)])
+    }
+
     /// A first index of a large folder runs for many minutes. The loop must
     /// keep ticking meanwhile: every other source is still refreshed on time,
     /// and the long one is not started a second time.
@@ -269,6 +314,7 @@ private actor SchedulerEventRecorder {
     private var events: [ConnectorRefreshEvent] = []
 
     func record(_ event: ConnectorRefreshEvent) { events.append(event) }
+    func all() -> [ConnectorRefreshEvent] { events }
 
     func failedSourceIDs() -> [UUID] {
         events.compactMap { event in

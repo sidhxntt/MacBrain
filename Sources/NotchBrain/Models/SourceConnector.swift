@@ -161,12 +161,12 @@ enum SourceConnectorKind: String, Codable, CaseIterable, Identifiable, Sendable 
     var privacyDescription: String {
         switch self {
         case .appleNotes: "Reads Notes accounts and folders available on this Mac after macOS Automation permission."
-        case .appleMail: "Reads locally available Mail accounts and mailboxes, including message metadata and body text, after macOS Automation permission."
+        case .appleMail: "Reads mail that Apple Mail stores on this Mac: headers and message text from Inbox, Sent, Archive and your own mailboxes. Trash, Junk and Drafts are skipped. macOS Full Disk Access is required."
         case .calendar: "Reads calendar events after macOS Calendar permission."
         case .reminders: "Reads reminders after macOS Reminders permission."
         case .contacts: "Reads contact names and communication fields after macOS Contacts permission."
         case .browserProfile: "After you confirm, finds installed supported browser profiles and indexes locally stored bookmarks, history, Reading List, downloads, and open tabs where each browser exposes them."
-        case .messages: "Reads local Messages history. macOS Full Disk Access may be required."
+        case .messages: "Reads local Messages history, grouped by conversation and day. macOS Full Disk Access is required."
         case .photos: "Reads Photos metadata only, not original photo or video files."
         case .books: "Reads local Apple Books library metadata. macOS Full Disk Access may be required."
         case .folder: "Indexes supported files recursively, including hidden and secret files. Dependency and build folders are excluded."

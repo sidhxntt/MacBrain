@@ -952,12 +952,11 @@ final class SourceConnectorTests: XCTestCase {
 
     func testMessagesConnectorPreservesConversationProvenance() async throws {
         let directory = try makeTemporaryDirectory()
-        let databaseURL = directory.appendingPathComponent("chat.db")
-        try Data().write(to: databaseURL)
-        let connector = MessagesConnector(
-            reader: FixedSQLiteReader(output: "1\u{1F}message-guid\u{1F}person@example.com\u{1F}Decision: use local-only sources\u{1F}2026-08-24 12:00:00\u{1F}chat-42\n"),
-            databaseURL: databaseURL
-        )
+        let fixture = try MessagesLibraryFixture(directory: directory)
+        try fixture.addHandle(id: 1, "person@example.com")
+        try fixture.addChat(id: 42, identifier: "chat-42", displayName: "Planning", handles: [1])
+        try fixture.addMessage(chats: [42], handle: 1, text: "Decision: use local-only sources", date: 1_787_572_800)
+        let connector = MessagesConnector(databaseURL: fixture.databaseURL)
         let record = ConnectorRecord(kind: .messages, displayName: "Messages", configuration: SourceConnectorConfiguration())
 
         let documents = try await connector.sync(record: record)
@@ -965,6 +964,7 @@ final class SourceConnectorTests: XCTestCase {
         XCTAssertEqual(documents.count, 1)
         XCTAssertEqual(documents[0].metadata["chat"], "chat-42")
         XCTAssertEqual(documents[0].metadata["senderOrHandle"], "person@example.com")
+        XCTAssertTrue(documents[0].text.contains("person@example.com: Decision: use local-only sources"))
     }
 
     func testMessagesConnectorReportsPermissionNeededBeforeReadingAnUnreadableDatabase() async throws {
@@ -974,14 +974,11 @@ final class SourceConnectorTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: databaseURL.path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: databaseURL.path) }
 
-        let connector = MessagesConnector(
-            reader: FixedSQLiteReader(output: "unexpected read"),
-            databaseURL: databaseURL
-        )
+        let connector = MessagesConnector(databaseURL: databaseURL)
         let record = ConnectorRecord(kind: .messages, displayName: "Messages", configuration: .init())
 
         do {
-            _ = try await connector.syncBatch(record: record)
+            _ = try await connector.scan(record: record)
             XCTFail("Expected a Full Disk Access error")
         } catch let error as ConnectorError {
             XCTAssertEqual(
@@ -989,42 +986,6 @@ final class SourceConnectorTests: XCTestCase {
                 .permissionDenied("NotchBrain needs Full Disk Access to read Messages. Enable it in System Settings, then retry this source.")
             )
         }
-    }
-
-    func testMessagesInitialSyncUsesABoundedQuery() async throws {
-        let directory = try makeTemporaryDirectory()
-        let databaseURL = directory.appendingPathComponent("chat.db")
-        try Data().write(to: databaseURL)
-        let reader = CapturingSQLiteReader(output: "")
-        let connector = MessagesConnector(reader: reader, databaseURL: databaseURL)
-        let record = ConnectorRecord(kind: .messages, displayName: "Messages", configuration: SourceConnectorConfiguration())
-
-        _ = try await connector.syncBatch(record: record)
-
-        let query = await reader.lastQuery()
-        XCTAssertTrue(query.contains("ORDER BY m.ROWID DESC"))
-        XCTAssertTrue(query.contains("LIMIT 500"))
-        XCTAssertFalse(query.contains("OFFSET"))
-    }
-
-    func testMessagesSyncUsesRowIDCursorInsteadOfOffsetPagination() async throws {
-        let directory = try makeTemporaryDirectory()
-        let databaseURL = directory.appendingPathComponent("chat.db")
-        try Data().write(to: databaseURL)
-        let reader = CapturingSQLiteReader(output: "")
-        let connector = MessagesConnector(reader: reader, databaseURL: databaseURL)
-        let record = ConnectorRecord(
-            kind: .messages,
-            displayName: "Messages",
-            configuration: .init(syncOffset: 9_001)
-        )
-
-        _ = try await connector.syncBatch(record: record)
-
-        let query = await reader.lastQuery()
-        XCTAssertTrue(query.contains("m.ROWID < 9001"))
-        XCTAssertTrue(query.contains("ORDER BY m.ROWID DESC"))
-        XCTAssertFalse(query.contains("OFFSET"))
     }
 
     func testMessagesAuthorizationDeniedRequestsFullDiskAccess() {
@@ -1047,33 +1008,28 @@ final class SourceConnectorTests: XCTestCase {
         XCTAssertEqual(result.tableNames, ["messages", "mailboxes"])
     }
 
-    func testAppleMailLocalStoreUsesRowIDCursorAndIgnoresLegacyAutomationOffset() async throws {
-        let databaseURL = try makeTemporaryDirectory().appendingPathComponent("Envelope Index")
-        try Data().write(to: databaseURL)
-        let reader = CapturingSQLiteReader(output: "900\u{1F}9\u{1F}<mail@example.com>\u{1F}Subject\u{1F}sender@example.com\u{1F}Sender\u{1F}Preview\u{1F}Inbox\u{1F}1700000000\n")
-        let connector = AppleMailLocalStoreConnector(reader: reader, databaseLocator: { databaseURL })
+    func testAppleMailLocalStorePreservesHeadersAndBodyPreviewWithoutAttachments() async throws {
+        let fixture = try MailStoreFixture(directory: try makeTemporaryDirectory())
+        try fixture.addMailbox(id: 1, path: "INBOX")
+        try fixture.addMessage(
+            rowID: 900,
+            subject: "Subject",
+            sender: .init("sender@example.com", "Sender"),
+            summary: "Body preview",
+            messageIDHeader: "<mail@example.com>"
+        )
+        let databaseURL = fixture.databaseURL
+        let connector = AppleMailLocalStoreConnector(databaseLocator: { databaseURL })
+        // A leftover offset from the AppleScript connector must not skip any mail.
         var record = ConnectorRecord(kind: .appleMail, displayName: "Apple Mail", configuration: .init(syncOffset: 50))
         record.documentCount = 50
 
-        let batch = try await connector.syncBatch(record: record)
-        let query = await reader.lastQuery()
+        let documents = try await connector.sync(record: record)
+        let document = try XCTUnwrap(documents.first)
 
-        XCTAssertEqual(batch.documents.count, 1)
-        XCTAssertEqual(batch.documents[0].title, "Subject")
-        XCTAssertFalse(query.contains("m.ROWID < 50"))
-    }
-
-    func testAppleMailLocalStorePreservesHeadersAndBodyPreviewWithoutAttachments() async throws {
-        let databaseURL = try makeTemporaryDirectory().appendingPathComponent("Envelope Index")
-        try Data().write(to: databaseURL)
-        let reader = FixedSQLiteReader(output: "900\u{1F}9\u{1F}<mail@example.com>\u{1F}Subject\u{1F}sender@example.com\u{1F}Sender\u{1F}Body preview\u{1F}Inbox\u{1F}1700000000\n")
-        let connector = AppleMailLocalStoreConnector(reader: reader, databaseLocator: { databaseURL })
-        let record = ConnectorRecord(kind: .appleMail, displayName: "Apple Mail", configuration: .init())
-
-        let batch = try await connector.syncBatch(record: record)
-        let document = try XCTUnwrap(batch.documents.first)
-
-        XCTAssertTrue(document.text.contains("From: sender@example.com"))
+        XCTAssertEqual(documents.count, 1)
+        XCTAssertEqual(document.title, "Subject")
+        XCTAssertTrue(document.text.contains("From: Sender <sender@example.com>"))
         XCTAssertTrue(document.text.contains("Body preview"))
         XCTAssertEqual(document.metadata["sender"], "sender@example.com")
         XCTAssertFalse(document.text.localizedCaseInsensitiveContains("attachment"))
@@ -1497,22 +1453,6 @@ private struct EmptyConnector: SourceConnector {
 private struct FixedSQLiteReader: LocalSQLiteReading {
     let output: String
     func read(databaseURL: URL, query: String) async throws -> String { output }
-}
-
-private actor CapturingSQLiteReader: LocalSQLiteReading {
-    let output: String
-    private var query = ""
-
-    init(output: String) {
-        self.output = output
-    }
-
-    func read(databaseURL: URL, query: String) async throws -> String {
-        self.query = query
-        return output
-    }
-
-    func lastQuery() -> String { query }
 }
 
 private struct TwoBatchConnector: BatchedSourceConnector {

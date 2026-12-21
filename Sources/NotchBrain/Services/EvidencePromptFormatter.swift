@@ -16,7 +16,7 @@ import Foundation
 /// Everything except the excerpt is bounded, so one block adds at most
 /// `PromptBudgetPolicy.maximumEvidenceBlockOverheadCharacters` to the prompt.
 struct EvidencePromptFormatter: Sendable {
-    /// Time zone that ISO 8601 dates are shown in.
+    /// Time zone that dates are shown in.
     let timeZone: TimeZone
 
     static let maximumHeaderCharacters = 360
@@ -26,24 +26,37 @@ struct EvidencePromptFormatter: Sendable {
     static let maximumReferenceCharacters = 120
 
     func blocks(for evidence: [RetrievalEvidence]) -> String {
-        evidence.map(block).joined(separator: "\n\n")
+        let citationIDs = Set(evidence.map(\.citationID))
+        return evidence.map { block(for: $0, citationIDs: citationIDs) }.joined(separator: "\n\n")
     }
 
+    /// One source block on its own.
     func block(for evidence: RetrievalEvidence) -> String {
+        block(for: evidence, citationIDs: [evidence.citationID])
+    }
+
+    /// One source block.
+    ///
+    /// - Parameter citationIDs: Every citation ID of the prompt the block is
+    ///   part of. Where the excerpt itself contains one of them in brackets,
+    ///   the brackets become parentheses, so the model cannot echo a citation
+    ///   it did not take from a block's first line.
+    func block(for evidence: RetrievalEvidence, citationIDs: Set<String>) -> String {
         """
         \(header(for: evidence))
-        Reference (locates the record; not an answer): \(Self.tail(of: evidence.sourcePath, limit: Self.maximumReferenceCharacters))
+        Reference (locates the record; not an answer): \(Self.field(Self.tail(of: evidence.sourcePath, limit: Self.maximumReferenceCharacters)))
         CONTENT (the facts you must answer from)
-        \(evidence.excerpt)
+        \(Self.neutralizingCitations(in: evidence.excerpt, citationIDs: citationIDs))
         END SOURCE [\(evidence.citationID)]
         """
     }
 
     /// Citation ID, title and source type, then as many record details as fit
-    /// `maximumHeaderCharacters`, dates first.
+    /// `maximumHeaderCharacters`, dates first. Values never carry `[`, `]` or
+    /// `|`, so a title cannot hold a citation ID or forge a field.
     func header(for evidence: RetrievalEvidence) -> String {
-        let title = Self.head(of: evidence.sourceTitle, limit: Self.maximumTitleCharacters)
-        let sourceType = Self.head(of: evidence.sourceType, limit: Self.maximumSourceTypeCharacters)
+        let title = Self.field(Self.head(of: evidence.sourceTitle, limit: Self.maximumTitleCharacters))
+        let sourceType = Self.field(Self.head(of: evidence.sourceType, limit: Self.maximumSourceTypeCharacters))
         var line = "BEGIN SOURCE [\(evidence.citationID)] | Title: \(title) | Source type: \(sourceType)"
         for detail in details(for: evidence) {
             let part = " | \(detail.label): \(detail.value)"
@@ -55,17 +68,22 @@ struct EvidencePromptFormatter: Sendable {
     }
 
     /// What the record's metadata says about when, who and where, in the
-    /// order it is shown. A record with no date of its own in its metadata
-    /// shows the document's date as `Item date`.
+    /// order it is shown. A date that cannot be read is left out, never shown
+    /// as stored, and a record with no readable date of its own shows the
+    /// document's date as `Item date`.
     func details(for evidence: RetrievalEvidence) -> [Detail] {
-        var dates = Self.dateFields.compactMap { field in
-            value(of: field.key, in: evidence).map { Detail(label: field.label, value: displayDate($0)) }
+        let isAllDay = evidence.metadata["allDay"] == "true"
+        var dates = Self.dateFields.compactMap { field -> Detail? in
+            let text = isAllDay && Self.allDayKeys.contains(field.key)
+                ? allDayDate(evidence.metadata[field.key + "Day"])
+                : value(of: field.key, in: evidence).flatMap(displayDate)
+            return text.map { Detail(label: field.label, value: $0) }
         }
         if dates.isEmpty, let date = evidence.sourceDate {
             dates = [Detail(label: "Item date", value: PromptDate(date, timeZone: timeZone).dateAndTime)]
         }
         return dates + Self.recordFields.compactMap { field in
-            value(of: field.key, in: evidence).map { Detail(label: field.label, value: $0) }
+            value(of: field.key, in: evidence).map { Detail(label: field.label, value: Self.field($0)) }
         }
     }
 
@@ -79,13 +97,58 @@ struct EvidencePromptFormatter: Sendable {
         return value.isEmpty ? nil : value
     }
 
-    /// ISO 8601 timestamps become local date, weekday and time; any other
-    /// form is shown as the connector stored it.
-    private func displayDate(_ value: String) -> String {
-        let parsed = (try? Date(value, strategy: .iso8601))
-            ?? (try? Date(value, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
-        return parsed.map { PromptDate($0, timeZone: timeZone).dateAndTime } ?? value
+    /// A stored date as local date, weekday and time in `timeZone`, or `nil`
+    /// when it is in none of the forms the connectors store:
+    ///
+    /// - an ISO 8601 instant with `Z` or an offset (`2026-12-18T03:44:00Z`);
+    /// - SQLite's `datetime(…, 'unixepoch')`, which is UTC without saying so
+    ///   (`2026-12-18 03:44:00`);
+    /// - a calendar day (`2026-12-18`), shown as that day.
+    func displayDate(_ value: String) -> String? {
+        if value.wholeMatch(of: Self.isoInstant) != nil {
+            let instant = (try? Date(value, strategy: .iso8601))
+                ?? (try? Date(value, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
+            return instant.map { PromptDate($0, timeZone: timeZone).dateAndTime }
+        }
+        if value.wholeMatch(of: Self.sqliteUTC) != nil {
+            return (try? Date(value, strategy: Self.sqliteUTCStrategy))
+                .map { PromptDate($0, timeZone: timeZone).dateAndTime }
+        }
+        return Self.day(value).map { "\($0.isoDate) (\($0.weekday))" }
     }
+
+    /// The local day of an all-day event as `allDay` records store it
+    /// (`startDay`, `endDay`). The day is never derived from the instant,
+    /// whose UTC date can be another day.
+    private func allDayDate(_ value: String?) -> String? {
+        value.flatMap(Self.day).map { "\($0.isoDate) (\($0.weekday)), all day" }
+    }
+
+    /// `yyyy-MM-dd` read as a calendar day, with its weekday.
+    private static func day(_ value: String) -> PromptDate? {
+        guard value.wholeMatch(of: calendarDay) != nil,
+              let date = try? Date(value, strategy: dayStrategy)
+        else { return nil }
+        let day = PromptDate(date, timeZone: utc)
+        // Rejects days the parser rolls over, such as 2026-02-30.
+        return day.isoDate == value ? day : nil
+    }
+
+    private static let utc = TimeZone(identifier: "UTC")!
+    nonisolated(unsafe) private static let isoInstant =
+        /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})/
+    nonisolated(unsafe) private static let sqliteUTC = /\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/
+    nonisolated(unsafe) private static let calendarDay = /\d{4}-\d{2}-\d{2}/
+    private static let sqliteUTCStrategy = Date.ISO8601FormatStyle(
+        dateSeparator: .dash,
+        dateTimeSeparator: .space,
+        timeZone: utc
+    ).year().month().day().time(includingFractionalSeconds: false)
+    private static let dayStrategy = Date.ISO8601FormatStyle(timeZone: utc).year().month().day()
+
+    /// Date keys that an all-day event (`allDay` = "true") also stores as a
+    /// local day under `<key>Day`.
+    private static let allDayKeys: Set<String> = ["start", "end"]
 
     /// Metadata keys that hold a date, as the connectors name them.
     private static let dateFields: [(key: String, label: String)] = [
@@ -126,6 +189,31 @@ struct EvidencePromptFormatter: Sendable {
         let line = singleLine(text)
         return line.count <= limit ? line : "…" + line.suffix(limit - 1)
     }
+
+    /// A header value that cannot open or close a citation ID or start a
+    /// new header field.
+    private static func field(_ text: String) -> String {
+        String(text.map { character -> Character in
+            switch character {
+            case "[": "("
+            case "]": ")"
+            case "|": "/"
+            default: character
+            }
+        })
+    }
+
+    /// `excerpt` with every bracketed citation ID of `citationIDs` put in
+    /// parentheses instead. Other bracketed text is left alone.
+    static func neutralizingCitations(in excerpt: String, citationIDs: Set<String>) -> String {
+        guard excerpt.contains("[") else { return excerpt }
+        return excerpt.replacing(citationPattern) { match in
+            let id = String(match.output.1)
+            return citationIDs.contains(id) ? "(\(id))" : String(match.output.0)
+        }
+    }
+
+    nonisolated(unsafe) private static let citationPattern = /\[([A-Za-z]\d+)\]/
 
     private static func singleLine(_ text: String) -> String {
         text.split(whereSeparator: \.isWhitespace).joined(separator: " ")

@@ -153,7 +153,9 @@ final class NotFoundReplyTests: XCTestCase {
         XCTAssertTrue(system.contains(
             "If the source blocks do not contain the answer, reply with exactly NOT_IN_SOURCES and nothing else"
         ))
-        XCTAssertTrue(system.hasSuffix("the only reply without one is the single line NOT_IN_SOURCES."))
+        XCTAssertTrue(system.hasSuffix(
+            "NOT_IN_SOURCES, alone, is the only reply without one; any other reply without a bracketed citation ID is discarded."
+        ))
     }
 
     func testScopedQuestionNamesItsSource() async throws {

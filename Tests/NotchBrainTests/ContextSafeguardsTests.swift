@@ -29,7 +29,7 @@ final class ContextSafeguardsTests: XCTestCase {
     }
 
     func testPromptBudgetCapsHistoryAndContext() {
-        let policy = PromptBudgetPolicy(maximumContextCharacters: 100, maximumHistoryMessages: 2)
+        let policy = PromptBudgetPolicy(maximumContextTokens: 100, maximumHistoryMessages: 2)
         let attachments = [ContextAttachment(kind: .clipboard, value: String(repeating: "c", count: 500))]
         let history = [
             ChatMessage(role: .user, text: "one"),
@@ -37,7 +37,10 @@ final class ContextSafeguardsTests: XCTestCase {
             ChatMessage(role: .user, text: "three")
         ]
 
-        XCTAssertEqual(policy.boundedContext(attachments).count, 100)
-        XCTAssertEqual(policy.boundedHistory(history).map(\.text), ["two", "three"])
+        let context = policy.boundedContext(attachments)
+        XCTAssertTrue(context.hasSuffix(PromptBudgetPolicy.shortenedContextNote))
+        XCTAssertEqual(PromptTokenEstimator.tokens(in: context.dropLast(PromptBudgetPolicy.shortenedContextNote.count)), 100)
+        // "two" answers "one", which no longer fits, so it goes with it.
+        XCTAssertEqual(policy.boundedHistory(history).map(\.text), ["three"])
     }
 }

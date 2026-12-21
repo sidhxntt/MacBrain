@@ -128,6 +128,46 @@ final class OllamaClientTests: XCTestCase {
         XCTAssertTrue(body.contains("\"num_predict\":1024"))
     }
 
+    /// With `truncate` or `shift` on, Ollama drops the start of a prompt that
+    /// does not fit (the grounded instructions and first sources) and answers
+    /// anyway. Off, it refuses with HTTP 400, which the responder handles.
+    func testChatRequestNeverLetsOllamaCutThePrompt() async throws {
+        let client = OllamaClient(baseURL: URL(string: "http://127.0.0.1:11434")!, session: mockSession())
+        let sentBody = SentBody()
+        MockOllamaURLProtocol.handler = { request in
+            sentBody.set(Self.body(of: request))
+            return Self.response(
+                status: 400,
+                body: #"{"error":"the prompt is longer than the context length currently available to the model; shorten the prompt"}"#
+            )
+        }
+
+        do {
+            for try await _ in client.streamChat(model: "qwen3:8b", messages: [.user("Hi")]) {}
+            XCTFail("Expected the refusal")
+        } catch let error as OllamaClientError {
+            XCTAssertTrue(error.isContextOverflow)
+            XCTAssertNil(error.reportedPromptTokens)
+        }
+
+        let body = try XCTUnwrap(sentBody.value)
+        XCTAssertTrue(body.contains("\"truncate\":false"))
+        XCTAssertTrue(body.contains("\"shift\":false"))
+    }
+
+    func testContextOverflowIsRecognisedWithTheSizeItReports() {
+        let sized = OllamaClientError.server(
+            status: 400,
+            message: "request (9480 tokens) exceeds the available context size (8192 tokens), try increasing it"
+        )
+
+        XCTAssertTrue(sized.isContextOverflow)
+        XCTAssertEqual(sized.reportedPromptTokens, 9_480)
+        XCTAssertFalse(OllamaClientError.server(status: 400, message: "invalid model name").isContextOverflow)
+        XCTAssertFalse(OllamaClientError.server(status: 500, message: "context canceled").isContextOverflow)
+        XCTAssertFalse(OllamaClientError.timedOut.isContextOverflow)
+    }
+
     func testServerFailureExposesActionableError() async {
         let client = OllamaClient(baseURL: URL(string: "http://127.0.0.1:11434")!, session: mockSession())
         MockOllamaURLProtocol.handler = { _ in Self.response(status: 500, body: #"{"error":"model missing"}"#) }

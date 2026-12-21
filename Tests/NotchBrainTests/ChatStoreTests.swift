@@ -317,6 +317,50 @@ final class ChatStoreTests: XCTestCase {
         XCTAssertEqual(store.messages.last?.text, "First second third")
     }
 
+    /// A grounded answer is held back until the model has finished it, which
+    /// can take longer than the no-progress timeout. Activity without text
+    /// keeps it alive.
+    func testHeldBackAnswerSurvivesWhileTheResponderReportsActivity() async throws {
+        let store = ChatStore(
+            responder: ActivityThenAnswerResponder(activityDuration: .milliseconds(450), answer: "Answer [S1]"),
+            responseTimeout: .milliseconds(150)
+        )
+        store.draft = "When is the engineer coming?"
+
+        store.startSendingDraft()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(store.isSending)
+        XCTAssertEqual(store.responseActivity, .writing)
+        try await Task.sleep(for: .milliseconds(500))
+
+        XCTAssertFalse(store.isSending)
+        XCTAssertNil(store.responseActivity)
+        XCTAssertEqual(store.messages.last?.text, "Answer [S1]")
+    }
+
+    func testActivityDoesNotOutlastTheOverallDeadline() async throws {
+        let store = ChatStore(
+            responder: ActivityThenAnswerResponder(activityDuration: nil, answer: "Never"),
+            responseTimeout: .milliseconds(150),
+            maximumResponseDuration: .milliseconds(400)
+        )
+        store.draft = "When is the engineer coming?"
+
+        store.startSendingDraft()
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertTrue(store.isSending, "Activity renews the no-progress timeout.")
+        try await Task.sleep(for: .milliseconds(300))
+
+        XCTAssertFalse(store.isSending)
+        XCTAssertNil(store.responseActivity)
+        XCTAssertTrue(store.messages.last?.text.contains("didn't respond in time") == true)
+    }
+
+    func testPendingIndicatorSaysWhatTheResponderIsDoing() {
+        XCTAssertEqual(ChatConversationView.pendingText(for: .writing), "Writing the answer locally…")
+        XCTAssertEqual(ChatConversationView.pendingText(for: nil), "Thinking locally…")
+    }
+
     func testDeletingActiveChatRemovesItFromPersistentSessions() async throws {
         let repository = RecordingChatSessionRepository()
         let store = ChatStore(responder: ImmediateResponder(reply: "Reply"), sessionRepository: repository)
@@ -482,6 +526,35 @@ private struct SlowStreamingResponder: ChatResponder {
                 } catch {
                     continuation.finish(throwing: error)
                 }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}
+
+/// Reports `.writing` every 30 ms for `activityDuration` (forever when
+/// `nil`), then yields `answer` whole.
+private struct ActivityThenAnswerResponder: ChatResponder {
+    let activityDuration: Duration?
+    let answer: String
+
+    func respond(to prompt: String) async throws -> String { answer }
+
+    func stream(_ request: ChatRequest) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                let startedAt = ContinuousClock.now
+                while activityDuration.map({ startedAt.duration(to: .now) < $0 }) ?? true {
+                    request.activity?.report(.writing)
+                    do {
+                        try await Task.sleep(for: .milliseconds(30))
+                    } catch {
+                        continuation.finish(throwing: OllamaClientError.cancelled)
+                        return
+                    }
+                }
+                continuation.yield(answer)
+                continuation.finish()
             }
             continuation.onTermination = { _ in task.cancel() }
         }

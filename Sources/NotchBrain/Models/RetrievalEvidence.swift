@@ -70,9 +70,12 @@ struct EvidenceSearchResult: Equatable, Sendable {
     /// - Fresh evidence keeps its order and at least `limit - maximumCarried`
     ///   slots.
     /// - A cited chunk is carried only when the fresh evidence holds nothing
-    ///   from the same document.
+    ///   from the same document (same document ID, or same reference when a
+    ///   result does not know the document).
     /// - At most `maximumCarried` chunks are carried, and they come after the
     ///   fresh evidence.
+    /// - No document has more than `maximumPerDocument` chunks in the merged
+    ///   evidence; a carried chunk over the cap gives way.
     /// - Evidence made of carried chunks alone is low confidence: this
     ///   question's own search found nothing acceptable.
     /// - `rankedCandidates` stay those of the fresh search, so ranking metrics
@@ -81,18 +84,35 @@ struct EvidenceSearchResult: Equatable, Sendable {
     /// Citation IDs are renumbered in the merged order.
     func carryingOver(
         _ cited: EvidenceSearchResult,
-        limit: Int = 6,
-        maximumCarried: Int = Self.maximumCarriedOverEvidence
+        limit: Int = PromptBudgetPolicy.standard.maximumEvidenceItems,
+        maximumCarried: Int = Self.maximumCarriedOverEvidence,
+        maximumPerDocument: Int = RetrievalConfiguration.standardMaximumEvidencePerDocument
     ) -> EvidenceSearchResult {
-        let freshDocuments = Set(evidence.map(documentKey))
+        // An item's document, as whichever result knows it, and its
+        // reference: two items share a document when either matches.
+        let documentKeys = { (item: RetrievalEvidence) -> Set<String> in
+            var keys = Set<String>()
+            let known = [documentKey(of: item), cited.documentKey(of: item)].first { $0 != item.chunkID }
+            keys.insert("document:" + (known ?? item.chunkID).uuidString)
+            if !item.sourcePath.isEmpty { keys.insert("reference:" + item.sourcePath) }
+            return keys
+        }
+        let freshDocuments = evidence.reduce(into: Set<String>()) { $0.formUnion(documentKeys($1)) }
         let carried = cited.evidence
-            .filter { !freshDocuments.contains(cited.documentKey(of: $0)) }
+            .filter { freshDocuments.isDisjoint(with: documentKeys($0)) }
             .prefix(max(0, min(maximumCarried, limit)))
         guard !carried.isEmpty else { return self }
 
-        let merged = evidence.prefix(max(0, limit - carried.count)) + carried
+        // The per-document cap holds for the merged list too.
+        var perDocument = [String: Int]()
+        let capped = (evidence.prefix(max(0, limit - carried.count)) + carried).filter { item in
+            let keys = documentKeys(item)
+            guard keys.allSatisfy({ perDocument[$0, default: 0] < maximumPerDocument }) else { return false }
+            for key in keys { perDocument[key, default: 0] += 1 }
+            return true
+        }
         return EvidenceSearchResult(
-            evidence: merged.enumerated().map { index, item in
+            evidence: capped.enumerated().map { index, item in
                 item.renumbered(as: "S\(index + 1)")
             },
             isLowConfidence: evidence.isEmpty || isLowConfidence,
@@ -100,30 +120,42 @@ struct EvidenceSearchResult: Equatable, Sendable {
         )
     }
 
-    /// This result cut to what one prompt may carry: at most
+    /// This result cut to what one retrieval may hand the prompt: at most
     /// `maximumEvidenceItems` items whose excerpts total at most
-    /// `maximumEvidenceCharacters`. Items stay in rank order and keep their
-    /// citation IDs. The first excerpt that does not fit keeps its beginning,
-    /// or is dropped when less than `minimumTruncatedCharacters` would remain;
-    /// everything after it is dropped.
+    /// `maximumEvidenceCharacters`. Items stay in rank order, whole, and keep
+    /// their citation IDs; one that does not fit what is left is skipped for
+    /// a lower-ranked one that does. Only an excerpt longer than the whole
+    /// budget, ranked first, is cut, and its cut is marked.
     ///
     /// Retrieval over the index already selects within these bounds. This is
     /// the guarantee for every path, applied before the evidence reaches the
-    /// prompt and the trace.
+    /// prompt and the trace. The prompt then keeps as many of these blocks as
+    /// its token budget allows (`PromptBudgetPolicy.assemble`).
     func fitting(_ budget: PromptBudgetPolicy = .standard) -> EvidenceSearchResult {
         var remaining = budget.maximumEvidenceCharacters
         var kept = [RetrievalEvidence]()
-        for item in evidence.prefix(budget.maximumEvidenceItems) {
+        for item in evidence where kept.count < budget.maximumEvidenceItems {
             if item.excerpt.count <= remaining {
                 kept.append(item)
                 remaining -= item.excerpt.count
-                continue
+            } else if kept.isEmpty, item.excerpt.count > budget.maximumEvidenceCharacters {
+                let marker = PromptBudgetPolicy.truncationMarker
+                let excerpt = String(item.excerpt.prefix(remaining - marker.count)) + marker
+                kept.append(item.copy(excerpt: excerpt))
+                remaining = 0
             }
-            if remaining >= budget.minimumTruncatedCharacters {
-                kept.append(item.copy(excerpt: String(item.excerpt.prefix(remaining))))
-            }
-            break
         }
+        guard kept != evidence else { return self }
+        return EvidenceSearchResult(
+            evidence: kept,
+            isLowConfidence: isLowConfidence,
+            rankedCandidates: rankedCandidates
+        )
+    }
+
+    /// Only the items of `kept`, which must be items of this result, in the
+    /// order given. Citation IDs, confidence and candidates are unchanged.
+    func keeping(_ kept: [RetrievalEvidence]) -> EvidenceSearchResult {
         guard kept != evidence else { return self }
         return EvidenceSearchResult(
             evidence: kept,
@@ -173,10 +205,13 @@ struct RetrievalConfiguration: Sendable, Equatable {
     var maximumEvidencePerDocument: Int
     var lowConfidenceThreshold: Double
 
+    /// Chunks one document may contribute by default.
+    static let standardMaximumEvidencePerDocument = 2
+
     init(
         candidateLimit: Int = 16,
         contextCharacterBudget: Int = PromptBudgetPolicy.standard.maximumEvidenceCharacters,
-        maximumEvidencePerDocument: Int = 2,
+        maximumEvidencePerDocument: Int = Self.standardMaximumEvidencePerDocument,
         lowConfidenceThreshold: Double = 0.35
     ) {
         self.candidateLimit = candidateLimit

@@ -24,7 +24,7 @@ struct LocalSystemProfileProvider: SystemProfileProviding {
             totalDiskBytes: (fileSystem[.systemSize] as? NSNumber)?.int64Value ?? 0,
             availableDiskBytes: (fileSystem[.systemFreeSize] as? NSNumber)?.int64Value ?? 0,
             localeIdentifier: Locale.current.identifier,
-            timeZoneIdentifier: TimeZone.current.identifier,
+            timeZoneIdentifier: TimeZone.autoupdatingCurrent.identifier,
             memoryUsage: LocalLiveMacContextProvider.currentMemoryUsage(),
             architecture: sysctlValue("hw.machine") ?? "Unknown",
             physicalCPUCount: sysctlInteger("hw.physicalcpu"),

@@ -17,17 +17,23 @@ struct ChatRequest: Sendable {
     /// Receives the index chunks the answer cites. `nil` when the caller does
     /// not keep them.
     let grounding: AnswerGroundingRecorder?
+    /// Receives progress that carries no text, such as the model writing an
+    /// answer that is held back until it is complete. `nil` when the caller
+    /// does not watch for it.
+    let activity: ResponseActivityReporter?
 
     init(
         question: String,
         attachedContext: String = "",
         conversation: [ChatMessage] = [],
-        grounding: AnswerGroundingRecorder? = nil
+        grounding: AnswerGroundingRecorder? = nil,
+        activity: ResponseActivityReporter? = nil
     ) {
         self.question = question
         self.attachedContext = attachedContext
         self.conversation = conversation
         self.grounding = grounding
+        self.activity = activity
     }
 
     /// The user turn sent to the model: the question, followed by the
@@ -54,6 +60,51 @@ final class AnswerGroundingRecorder: @unchecked Sendable {
 
     func record(_ chunkIDs: [UUID]) {
         lock.withLock { recorded = chunkIDs }
+    }
+}
+
+/// What a responder is doing while no text reaches the caller.
+enum ResponseActivity: String, Sendable, Equatable {
+    /// Searching the connected sources.
+    case searching
+    /// The model is writing; a grounded answer is shown once it is complete.
+    case writing
+    /// Checking the finished answer's citations.
+    case checking
+}
+
+/// Passes a responder's progress to the caller without any of its content,
+/// so the caller can tell a slow answer from a stalled one. Reports of one
+/// activity are passed on at most once per `minimumInterval`; a change of
+/// activity always is.
+final class ResponseActivityReporter: @unchecked Sendable {
+    private let lock = NSLock()
+    private let minimumInterval: Duration
+    private let handler: @Sendable (ResponseActivity) -> Void
+    private var lastActivity: ResponseActivity?
+    private var lastReportedAt: ContinuousClock.Instant?
+
+    init(
+        minimumInterval: Duration = .milliseconds(250),
+        handler: @escaping @Sendable (ResponseActivity) -> Void
+    ) {
+        self.minimumInterval = minimumInterval
+        self.handler = handler
+    }
+
+    func report(_ activity: ResponseActivity) {
+        let now = ContinuousClock.now
+        let passesOn = lock.withLock { () -> Bool in
+            if activity == lastActivity,
+               let lastReportedAt,
+               lastReportedAt.duration(to: now) < minimumInterval {
+                return false
+            }
+            lastActivity = activity
+            lastReportedAt = now
+            return true
+        }
+        if passesOn { handler(activity) }
     }
 }
 

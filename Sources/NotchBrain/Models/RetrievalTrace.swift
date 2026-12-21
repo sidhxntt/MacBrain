@@ -63,7 +63,8 @@ struct RetrievalTrace: Equatable, Sendable {
     /// the previous answer appear in `evidence`, not here.
     let candidates: [RetrievalTraceItem]
     /// Local content used for the answer, in citation order: the evidence
-    /// passed to the model, or the documents a `file-ready` or
+    /// passed to the model (the blocks the prompt budget kept, in the request
+    /// that was answered when an over-long prompt was retried), or the documents a `file-ready` or
     /// `connector-query` answer was rendered from.
     let evidence: [RetrievalTraceEvidence]
     /// Terminal category, matching the `terminal=` log value except that a

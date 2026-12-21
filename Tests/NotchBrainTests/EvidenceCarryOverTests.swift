@@ -64,6 +64,42 @@ struct EvidenceCarryOverTests {
         #expect(merged.isLowConfidence, "This question's own search found nothing acceptable.")
     }
 
+    @Test("The per-document cap holds across fresh and carried chunks")
+    func perDocumentCapHoldsAfterTheMerge() {
+        let ledger = UUID()
+        // The fresh search did not say which document its chunks are from;
+        // the cited chunks' result did. They share the record's reference.
+        let fresh = EvidenceSearchResult(
+            evidence: [
+                evidence("ledger", citationID: "S1", path: "notes://ledger"),
+                evidence("ledger", citationID: "S2", path: "notes://ledger"),
+                evidence("a", citationID: "S3"),
+            ],
+            isLowConfidence: false
+        )
+        let cited = EvidenceSearchResult(
+            evidence: [
+                evidence("ledger", citationID: "S1", path: "notes://ledger"),
+                evidence("x", citationID: "S2"),
+            ],
+            isLowConfidence: false
+        ).withCandidates(documents: ["ledger": ledger])
+
+        let merged = fresh.carryingOver(cited)
+
+        #expect(merged.evidence.map(\.sourceTitle) == ["ledger", "ledger", "a", "x"])
+
+        // Two carried chunks of one document the fresh search does not hold
+        // still count against that document's cap with each other.
+        let three = EvidenceSearchResult(
+            evidence: (1...3).map { evidence("ledger", citationID: "S\($0)") },
+            isLowConfidence: false
+        ).withCandidates(documents: ["ledger": ledger])
+        let capped = result(["a"]).carryingOver(three, maximumCarried: 3, maximumPerDocument: 2)
+        #expect(capped.evidence.map(\.sourceTitle) == ["a", "ledger", "ledger"])
+        #expect(capped.evidence.map(\.citationID) == ["S1", "S2", "S3"])
+    }
+
     @Test("Nothing cited leaves the fresh result untouched")
     func nothingToCarryIsANoOp() {
         let fresh = result(["a", "b"])
@@ -81,13 +117,13 @@ struct EvidenceCarryOverTests {
         ).withCandidates(documents: documents)
     }
 
-    private func evidence(_ title: String, citationID: String) -> RetrievalEvidence {
+    private func evidence(_ title: String, citationID: String, path: String? = nil) -> RetrievalEvidence {
         RetrievalEvidence(
             citationID: citationID,
             chunkID: UUID(),
             sourceTitle: title,
             sourceType: "appleNotes",
-            sourcePath: title,
+            sourcePath: path ?? title,
             sourceDate: nil,
             excerpt: "Text of \(title)",
             startOffset: 0,

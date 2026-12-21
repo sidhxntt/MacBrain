@@ -213,6 +213,39 @@ final class StreamingChatResponderTests: XCTestCase {
         XCTAssertEqual(ChatCitationCard.parse(from: response).map(\.citationID), ["S1"])
     }
 
+    /// A grounded answer reaches the caller only once it is complete; while
+    /// the model writes, the caller hears progress without any of its text.
+    func testHeldBackGroundedAnswerReportsProgressWithoutText() async throws {
+        let repository = try await seededRepository(
+            title: "Quartz decision",
+            text: "Lookup: AUDITNOTES417\nDecision owner: Nila Quill\nTarget date: 2041-01-17",
+            path: "/tmp/quartz.md"
+        )
+        let responder = StreamingChatResponder(
+            provider: StreamingProvider(
+                statusValue: .ready(models: [.init(name: "qwen3:8b", size: nil, parameterSize: "8B", quantization: "Q4_K_M")]),
+                tokens: ["Nila ", "Quill ", "owns ", "it ", "[S1]."]
+            ),
+            repository: repository,
+            selectedModel: { "qwen3:8b" },
+            fallback: FallbackResponder()
+        )
+        let activities = ActivityLog()
+        let reporter = ResponseActivityReporter(minimumInterval: .zero) { activities.append($0) }
+
+        var chunks = [String]()
+        for try await chunk in responder.stream(ChatRequest(
+            question: "Search my folder for AUDITNOTES417: who owns the decision?",
+            activity: reporter
+        )) { chunks.append(chunk) }
+
+        XCTAssertTrue(chunks.first?.hasPrefix("Nila Quill owns it [S1].") == true, "The answer arrives whole.")
+        let seen = activities.values
+        XCTAssertEqual(seen.first, .searching)
+        XCTAssertEqual(seen.last, .checking)
+        XCTAssertGreaterThanOrEqual(seen.filter { $0 == .writing }.count, 5, "One report per model token.")
+    }
+
     func testGroundedResponseDoesNotPreemptivelyRenderRawEvidence() async throws {
         let repository = LocalSourceRepository(fileURL: try temporaryRepositoryURL())
         let record = ConnectorRecord(kind: .folder, displayName: "Aurora", configuration: .init())
@@ -264,7 +297,7 @@ final class StreamingChatResponderTests: XCTestCase {
         XCTAssertTrue(systemPrompt.contains("the Reference line only locates the record and is not itself an answer"))
         XCTAssertTrue(systemPrompt.contains("CONTENT (the facts you must answer from)"))
         XCTAssertTrue(systemPrompt.contains("Marker: NOTESQUARTZ417"))
-        XCTAssertTrue(systemPrompt.contains("A grounded answer without a bracketed citation ID will be discarded"))
+        XCTAssertTrue(systemPrompt.contains("any other reply without a bracketed citation ID is discarded"))
         XCTAssertTrue(systemPrompt.contains("include every labeled CONTENT field except the lookup key"))
     }
 
@@ -760,6 +793,17 @@ final class StreamingChatResponderTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory.appendingPathComponent("sources.json")
+    }
+}
+
+private final class ActivityLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded = [ResponseActivity]()
+
+    var values: [ResponseActivity] { lock.withLock { recorded } }
+
+    func append(_ activity: ResponseActivity) {
+        lock.withLock { recorded.append(activity) }
     }
 }
 

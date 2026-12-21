@@ -861,7 +861,7 @@ actor LocalSourceRepository {
         _ query: String,
         using provider: any InferenceProvider,
         embeddingModel: String,
-        limit: Int = 6,
+        limit: Int = PromptBudgetPolicy.standard.maximumEvidenceItems,
         sourceKinds: Set<SourceConnectorKind>? = nil
     ) async -> EvidenceSearchResult {
         let sourceIDs = await eligibleSourceIDs(sourceKinds: sourceKinds)
@@ -904,7 +904,7 @@ actor LocalSourceRepository {
     /// deterministic activation gate before hybrid retrieval.
     func searchLexicalEvidence(
         _ query: String,
-        limit: Int = 6,
+        limit: Int = PromptBudgetPolicy.standard.maximumEvidenceItems,
         sourceKinds: Set<SourceConnectorKind>? = nil
     ) async -> EvidenceSearchResult {
         let sourceIDs = await eligibleSourceIDs(sourceKinds: sourceKinds)

@@ -60,7 +60,7 @@ struct SystemProfile: Sendable, Equatable {
     }
 
     /// The time zone dates are shown in to the model.
-    var timeZone: TimeZone { TimeZone(identifier: timeZoneIdentifier) ?? .current }
+    var timeZone: TimeZone { TimeZone(identifier: timeZoneIdentifier) ?? .autoupdatingCurrent }
 
     /// Starts with the date so that it survives any shortening of the context.
     var promptContext: String {

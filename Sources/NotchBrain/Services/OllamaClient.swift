@@ -269,6 +269,24 @@ private actor FirstTokenWatchdog {
     func didTimeOut() -> Bool { timedOut }
 }
 
+extension OllamaClientError {
+    /// The model refused the prompt as longer than its context window. Only
+    /// happens with `truncate` off; see `OllamaChatRequest`.
+    var isContextOverflow: Bool {
+        guard case let .server(status, message) = self, status == 400 else { return false }
+        return message.localizedCaseInsensitiveContains("context")
+    }
+
+    /// The prompt's size in tokens, when the overflow error states it
+    /// ("request (9480 tokens) exceeds the available context size").
+    var reportedPromptTokens: Int? {
+        guard isContextOverflow, case let .server(_, message) = self,
+              let match = message.firstMatch(of: /\((\d+) tokens\)/)
+        else { return nil }
+        return Int(match.output.1)
+    }
+}
+
 private extension OllamaClientError {
     var isTransient: Bool {
         switch self {
@@ -308,11 +326,23 @@ private struct OllamaEmbeddingResponse: Decodable {
     let embeddings: [[Float]]
 }
 
+/// A chat request.
+///
+/// `truncate` and `shift` are always off. With either on, Ollama fits an
+/// over-long conversation to the context window by silently discarding the
+/// start of the prompt, which is the grounded instructions and the first
+/// source blocks. Off, a prompt longer than the window fails with HTTP 400
+/// (`OllamaClientError.isContextOverflow`) and an answer that reaches the end
+/// of the window stops there (`done_reason` "length"). Checked against Ollama
+/// 0.40.21 with qwen3:8b: a 9,400-token prompt returns 400 instead of 200
+/// with its first half gone.
 struct OllamaChatRequest: Encodable {
     let model: String
     let messages: [InferenceChatMessage]
     let stream: Bool
     let think: Bool
+    let truncate = false
+    let shift = false
     let keepAlive: String
     let options: OllamaChatOptions
 
@@ -333,7 +363,7 @@ struct OllamaChatRequest: Encodable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case model, messages, stream, think, options
+        case model, messages, stream, think, truncate, shift, options
         case keepAlive = "keep_alive"
     }
 }

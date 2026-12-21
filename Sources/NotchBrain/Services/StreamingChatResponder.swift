@@ -186,6 +186,7 @@ struct StreamingChatResponder: ChatResponder {
                 var retrievalQuery = prompt
                 var shouldEnrichLexicalEvidence = false
                 if searchesEvidence {
+                    request.activity?.report(.searching)
                     // Evidence always comes from a fresh search. A follow-up is
                     // searched together with the questions it continues, and
                     // keeps a bounded share of the chunks its previous answer
@@ -280,18 +281,16 @@ struct StreamingChatResponder: ChatResponder {
                     trace.rankedCandidates = fresh.rankedCandidates
                 }
 
-                let systemProfile = systemProfileProvider.currentProfile()
-
-                let messages = Self.messages(
+                let parts = Self.promptParts(
                     request: request,
                     retrieval: retrieval,
-                    systemProfile: systemProfile
+                    systemProfile: systemProfileProvider.currentProfile()
                 )
                 await forward(
-                    provider.streamChat(model: selectedModel, messages: messages),
+                    model: selectedModel,
+                    parts: parts,
                     to: continuation,
                     request: request,
-                    evidence: retrieval.evidence,
                     scope: evidenceScope,
                     startedAt: requestStartedAt,
                     trace: trace
@@ -312,25 +311,60 @@ struct StreamingChatResponder: ChatResponder {
         }
     }
 
+    /// Sends the prompt `parts` make to the model and hands its answer on.
+    ///
+    /// The prompt is fitted to the context window first; the evidence it
+    /// keeps is the evidence the answer is checked against and the trace
+    /// records. Should the model still find it too long, the request is
+    /// retried once with the smaller prompt `PromptBudgetPolicy.shrinking`
+    /// gives; a second refusal fails the request.
     private func forward(
-        _ stream: AsyncThrowingStream<String, Error>,
+        model: String,
+        parts: PromptParts,
         to continuation: AsyncThrowingStream<String, Error>.Continuation,
         request: ChatRequest,
-        evidence: [RetrievalEvidence] = [],
         scope: Set<SourceConnectorKind>? = nil,
         startedAt: ContinuousClock.Instant,
         trace: RetrievalTraceRecorder
     ) async {
+        let budget = PromptBudgetPolicy.standard
+        var assembly = budget.assemble(parts)
         var answer = ""
         do {
-            for try await token in stream {
-                try Task.checkCancellation()
-                answer.append(token)
-                if evidence.isEmpty { continuation.yield(token) }
+            var hasRetried = false
+            while true {
+                request.activity?.report(.writing)
+                do {
+                    for try await token in provider.streamChat(model: model, messages: assembly.messages) {
+                        try Task.checkCancellation()
+                        answer.append(token)
+                        if assembly.evidence.isEmpty {
+                            continuation.yield(token)
+                        } else {
+                            // A grounded answer is held back until it can be
+                            // checked; the caller still learns it is coming.
+                            request.activity?.report(.writing)
+                        }
+                    }
+                    break
+                } catch let error as OllamaClientError where error.isContextOverflow && answer.isEmpty && !hasRetried {
+                    hasRetried = true
+                    guard let smaller = budget.shrinking(
+                        assembly,
+                        parts: parts,
+                        reportedPromptTokens: error.reportedPromptTokens
+                    ) else { throw error }
+                    Self.logger.notice(
+                        "stage=prompt-overflow outcome=retry estimated_tokens=\(assembly.estimatedTokens, privacy: .public) retry_tokens=\(smaller.estimatedTokens, privacy: .public) evidence_count=\(smaller.evidence.count, privacy: .public)"
+                    )
+                    assembly = smaller
+                }
             }
+            let evidence = assembly.evidence
             var terminal = "ready"
             var returnedAnswer = answer
             if !evidence.isEmpty {
+                request.activity?.report(.checking)
                 // The model's own text reaches the caller only as a cited
                 // answer. Its "not found" signal becomes a fixed reply, and
                 // anything else uncited becomes the raw evidence.
@@ -360,11 +394,11 @@ struct StreamingChatResponder: ChatResponder {
             continuation.finish()
             Self.logTerminal(terminal == "local-not-found" ? terminal : "ready", startedAt: startedAt)
         } catch is CancellationError {
-            trace.emit(terminal: "cancelled", answer: answer, evidence: evidence)
+            trace.emit(terminal: "cancelled", answer: answer, evidence: assembly.evidence)
             continuation.finish(throwing: OllamaClientError.cancelled)
             Self.logTerminal("cancelled", startedAt: startedAt)
         } catch {
-            trace.emit(terminal: "failed", answer: answer, evidence: evidence)
+            trace.emit(terminal: "failed", answer: answer, evidence: assembly.evidence)
             continuation.finish(throwing: error)
             Self.logTerminal("failed", startedAt: startedAt)
         }
@@ -435,18 +469,19 @@ struct StreamingChatResponder: ChatResponder {
     /// Instructions for a question answered from the source blocks that
     /// `EvidencePromptFormatter` renders after them.
     static let groundedInstruction =
-        "You are NotchBrain, a fast, capable assistant running entirely on this Mac. Answer only from the source blocks below. Each block's first line gives the record's title, source type, and its dates and people when known; CONTENT holds the record's text. Take facts from CONTENT, and use the first line to answer when, who, and which-record questions; the Reference line only locates the record and is not itself an answer. Answer every field the user requests and preserve identifiers, dates, email addresses, paths, capitalization, and punctuation verbatim. If the user asks for every exact fact, include every labeled CONTENT field except the lookup key; a field labeled Marker is a fact and must be included. If the source blocks do not contain the answer, reply with exactly \(NotFoundSentinel.token) and nothing else; never guess and never answer from general knowledge. If they contain part of the answer, give that part with its citation and say what is missing; if they conflict, say so explicitly. Work out relative dates such as today, tomorrow, or last week from the current local date given below. Use concise Markdown and do not reproduce the block labels. Cite every factual sentence or bullet with its source block's exact bracketed citation ID, such as [S1], and never invent an ID."
+        "You are NotchBrain, a fast, capable assistant running entirely on this Mac. Answer only from the source blocks below. Each block's first line gives the record's title, source type, and its dates and people when known; CONTENT holds the record's text. Take facts from CONTENT, and use the first line to answer when, who, and which-record questions; the Reference line only locates the record and is not itself an answer. Answer every field the user requests and preserve identifiers, dates, email addresses, paths, capitalization, and punctuation verbatim. If the user asks for every exact fact, include every labeled CONTENT field except the lookup key; a field labeled Marker is a fact and must be included. If the source blocks do not contain the answer, reply with exactly \(NotFoundSentinel.token) and nothing else; never guess and never answer from general knowledge. If they contain part of the answer, give that part and say what is missing; if they conflict, say so explicitly. Work out relative dates such as today, tomorrow, or last week from the current local date given below. Use concise Markdown and do not reproduce the block labels. Every reply other than \(NotFoundSentinel.token) cites: end each sentence or bullet, including one that says what is missing, with its source block's exact bracketed citation ID, such as [S1], and never invent an ID."
 
     /// Closes a grounded system message. The citation rule is the one the
     /// model most often drops, in bulleted answers above all, so it is the
     /// last thing the model reads before the conversation. It gives no sample
     /// answer: the model copies one out verbatim.
     static let citationReminder =
-        "Reminder: end every sentence and every bullet of your answer with the bracketed citation ID of the source block it comes from. A grounded answer without a bracketed citation ID will be discarded; the only reply without one is the single line \(NotFoundSentinel.token)."
+        "Reminder: end every sentence and every bullet of your answer with the bracketed citation ID of the source block it comes from. \(NotFoundSentinel.token), alone, is the only reply without one; any other reply without a bracketed citation ID is discarded."
 
     /// The system message: instructions, then the date and Mac profile; a
     /// grounded one carries the evidence blocks between them and ends with
-    /// `citationReminder`.
+    /// `citationReminder`. The profile is cut to `maximumProfileTokens`,
+    /// keeping the date, which comes first.
     static func systemMessage(
         retrieval: EvidenceSearchResult,
         systemProfile: SystemProfile,
@@ -454,30 +489,39 @@ struct StreamingChatResponder: ChatResponder {
     ) -> String {
         let context = EvidencePromptFormatter(timeZone: systemProfile.timeZone)
             .blocks(for: retrieval.evidence)
-        let profile = systemProfile.promptContext.prefix(budget.maximumProfileCharacters)
+        let profile = PromptTokenEstimator.prefix(
+            of: systemProfile.promptContext,
+            maximumTokens: budget.maximumProfileTokens
+        )
         guard !context.isEmpty else { return "\(generalInstruction)\n\n\(profile)" }
         let confidence = retrieval.isLowConfidence ? "low — clearly state uncertainty" : "sufficient"
         return "\(groundedInstruction)\n\nSelected local evidence:\n\(context)\n\nRetrieval confidence: \(confidence)\n\n\(profile)\n\n\(citationReminder)"
     }
 
-    private static func messages(
+    /// Everything one turn's prompt is made from, for `PromptBudgetPolicy`
+    /// to fit to the context window.
+    static func promptParts(
         request: ChatRequest,
         retrieval: EvidenceSearchResult,
         systemProfile: SystemProfile
-    ) -> [InferenceChatMessage] {
+    ) -> PromptParts {
         // Earlier answers built from local sources stay out of a prompt that
         // has no local evidence of its own, so a general question never sees
         // source content through the history.
         let eligibleHistory = retrieval.evidence.isEmpty
             ? request.conversation.filter { $0.groundingSourceIDs.isEmpty }
             : request.conversation
-        // `PromptBudgetPolicy` holds the arithmetic that keeps the system
-        // message, the history and the user's turn inside the context window.
-        return PromptBudgetPolicy.standard.messages(
-            system: systemMessage(retrieval: retrieval, systemProfile: systemProfile),
+        let formatter = EvidencePromptFormatter(timeZone: systemProfile.timeZone)
+        let citationIDs = Set(retrieval.evidence.map(\.citationID))
+        return PromptParts(
+            evidence: retrieval.evidence,
             history: eligibleHistory,
             question: request.question,
-            attachedContext: request.attachedContext
+            attachedContext: request.attachedContext,
+            systemMessage: { kept in
+                systemMessage(retrieval: retrieval.keeping(kept), systemProfile: systemProfile)
+            },
+            evidenceBlock: { formatter.block(for: $0, citationIDs: citationIDs) }
         )
     }
 

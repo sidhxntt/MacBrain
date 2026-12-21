@@ -14,11 +14,18 @@ final class ChatStore: ObservableObject {
     @Published private(set) var welcomeGreeting: String
     @Published var draft = ""
     @Published private(set) var isSending = false
+    /// What the pending response is doing while it shows no text; `nil`
+    /// when nothing is pending or the responder does not say.
+    @Published private(set) var responseActivity: ResponseActivity?
 
     private let responder: any ChatResponder
     private let greetingProvider: () -> String
     private let sessionRepository: (any ChatSessionPersisting)?
+    /// How long a response may go without any progress: text, or activity
+    /// the responder reports while it holds its answer back.
     private let responseTimeout: Duration
+    /// How long a response may take in all, however steadily it progresses.
+    private let maximumResponseDuration: Duration
     private let contextSafeguards: ContextSafeguards?
     private var sendingTask: Task<Void, Never>?
     private var sendingTaskID: UUID?
@@ -26,6 +33,7 @@ final class ChatStore: ObservableObject {
     private var activeAssistantMessageID: UUID?
     private var responseWatchdogTask: Task<Void, Never>?
     private var watchdogResponseID: UUID?
+    private var responseDeadlineTask: Task<Void, Never>?
     private var immediatePersistenceTask: Task<Void, Never>?
     private var deferredPersistenceTask: Task<Void, Never>?
     private var ephemeralContextResponseMessageIDs: Set<UUID> = []
@@ -36,7 +44,8 @@ final class ChatStore: ObservableObject {
         greetingProvider: @escaping () -> String = { NotchBrainGreeting.random() },
         sessionRepository: (any ChatSessionPersisting)? = nil,
         contextSafeguards: ContextSafeguards? = nil,
-        responseTimeout: Duration = .seconds(45)
+        responseTimeout: Duration = .seconds(45),
+        maximumResponseDuration: Duration = .seconds(180)
     ) {
         let initialGreeting = greetingProvider()
         let initialSession = ChatSession(messages: [], greeting: initialGreeting)
@@ -44,6 +53,7 @@ final class ChatStore: ObservableObject {
         self.greetingProvider = greetingProvider
         self.sessionRepository = sessionRepository
         self.responseTimeout = responseTimeout
+        self.maximumResponseDuration = maximumResponseDuration
         self.contextSafeguards = contextSafeguards
         self.openSessions = [initialSession]
         self.activeSessionID = initialSession.id
@@ -66,21 +76,30 @@ final class ChatStore: ObservableObject {
         // The question and what the user attached to it travel separately:
         // routing and search use the question, the model sees both.
         let grounding = AnswerGroundingRecorder()
+        let responseID = UUID()
+        // A grounded answer arrives whole once it is written and checked;
+        // until then this activity is what keeps the response alive.
+        let activity = ResponseActivityReporter(
+            minimumInterval: min(.milliseconds(250), responseTimeout / 4)
+        ) { [weak self] activity in
+            Task { @MainActor in self?.noteActivity(activity, for: responseID) }
+        }
         let request = ChatRequest(
             question: prompt,
             attachedContext: context,
             conversation: conversation,
-            grounding: grounding
+            grounding: grounding,
+            activity: activity
         )
         messages.append(ChatMessage(role: .user, text: prompt))
         synchronizeCurrentSession()
-        let responseID = UUID()
         activeResponseID = responseID
         activeAssistantMessageID = nil
         activeResponseUsesEphemeralContext = usesEphemeralContext
         isSending = true
         contextSafeguards?.consumeOneTurnAttachments()
         armResponseWatchdog(for: responseID)
+        armResponseDeadline(for: responseID)
         defer {
             finishResponseIfActive(responseID)
         }
@@ -153,6 +172,9 @@ final class ChatStore: ObservableObject {
         responseWatchdogTask?.cancel()
         responseWatchdogTask = nil
         watchdogResponseID = nil
+        responseDeadlineTask?.cancel()
+        responseDeadlineTask = nil
+        responseActivity = nil
         isSending = false
         synchronizeCurrentSession()
     }
@@ -363,6 +385,28 @@ final class ChatStore: ObservableObject {
         }
     }
 
+    /// Progress without text renews the no-progress timeout; the overall
+    /// deadline stands.
+    private func noteActivity(_ activity: ResponseActivity, for responseID: UUID) {
+        guard activeResponseID == responseID else { return }
+        responseActivity = activity
+        armResponseWatchdog(for: responseID)
+    }
+
+    private func armResponseDeadline(for responseID: UUID) {
+        responseDeadlineTask?.cancel()
+        let deadline = maximumResponseDuration
+        responseDeadlineTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: deadline)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            self?.timeoutResponse(responseID)
+        }
+    }
+
     private func timeoutResponse(_ responseID: UUID) {
         guard activeResponseID == responseID else { return }
 
@@ -398,6 +442,9 @@ final class ChatStore: ObservableObject {
             responseWatchdogTask = nil
             watchdogResponseID = nil
         }
+        responseDeadlineTask?.cancel()
+        responseDeadlineTask = nil
+        responseActivity = nil
         synchronizeCurrentSession()
     }
 
@@ -412,6 +459,9 @@ final class ChatStore: ObservableObject {
             responseWatchdogTask = nil
             watchdogResponseID = nil
         }
+        responseDeadlineTask?.cancel()
+        responseDeadlineTask = nil
+        responseActivity = nil
         synchronizeCurrentSession()
     }
 

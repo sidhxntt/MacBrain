@@ -15,7 +15,7 @@ actor HybridEvidenceRetriever {
 
     func search(
         _ query: String,
-        limit: Int = 6,
+        limit: Int = PromptBudgetPolicy.standard.maximumEvidenceItems,
         sourceIDs: Set<UUID>? = nil
     ) async throws -> EvidenceSearchResult {
         let normalized = query.normalizedRetrievalQuery
@@ -57,7 +57,7 @@ actor HybridEvidenceRetriever {
     /// graph expansion.
     func searchLexical(
         _ query: String,
-        limit: Int = 6,
+        limit: Int = PromptBudgetPolicy.standard.maximumEvidenceItems,
         sourceIDs: Set<UUID>? = nil
     ) async throws -> EvidenceSearchResult {
         let normalized = query.normalizedRetrievalQuery

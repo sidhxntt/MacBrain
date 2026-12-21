@@ -389,22 +389,20 @@ struct MessagesConnectorTests {
         #expect(!exhausted.result.changedDocuments.isEmpty)
     }
 
-    @Test("A very long message is cut, and a full document counts what it leaves out")
-    func capsMessageAndDocumentSize() throws {
+    @Test("A very long message is shortened visibly and nothing is left out of its document")
+    func truncatesLongMessagesWithoutDroppingAny() throws {
         defer { LocalLibraryFixture.remove(directory) }
         let fixture = try makeFixture()
         let huge = String(repeating: "long ", count: 2_000)  // 10,000 bytes
         try fixture.addMessage(chats: [1], handle: 1, text: "Short opener", date: noon)
         try fixture.addMessage(chats: [1], handle: 1, text: huge, date: noon + 1)
         try fixture.addMessage(chats: [1], handle: 1, text: String(repeating: "more ", count: 900), date: noon + 2)
-        try fixture.addMessage(chats: [1], handle: 1, text: "After the limit one", date: noon + 3)
-        try fixture.addMessage(chats: [1], handle: 1, text: "After the limit two", date: noon + 4)
-        // The next part of the same day is unaffected: identifiers stay count-derived.
+        try fixture.addMessage(chats: [1], handle: 1, text: "After the long ones, one", date: noon + 3)
+        try fixture.addMessage(chats: [1], handle: 1, text: "After the long ones, two", date: noon + 4)
         try fixture.addMessage(chats: [1], handle: 1, text: "Next part message", date: noon + 5)
 
         let defaults = MessagesConnector.Options()
         #expect(defaults.maximumMessageTextBytes == 4 * 1024)
-        #expect(defaults.maximumDocumentTextBytes == 8 * 1024)
         #expect(defaults.maximumRebuiltConversationDaysPerScan == 5_000)
         #expect(defaults.maximumRebuiltTextBytesPerScan == 64 * 1024 * 1024)
 
@@ -414,18 +412,107 @@ struct MessagesConnectorTests {
 
         #expect(documents.map(\.externalID) == ["messages:+15550100:2026-08-24:0", "messages:+15550100:2026-08-24:1"])
         let first = documents[0]
-        #expect(first.text.contains("Short opener"))
-        #expect(first.text.contains("long long long"))
-        #expect(first.text.contains(" […]"))
-        #expect(first.text.contains("more more more"))
-        #expect(!first.text.contains("After the limit"))
-        #expect(first.text.hasSuffix("[2 more messages here not shown]"))
-        #expect(first.text.utf8.count < 10 * 1024)
-        #expect(first.metadata["messageCount"] == "3")
+        let lines = first.text.components(separatedBy: "\n").filter { $0.hasPrefix("[") }
+        #expect(lines.count == 5)
+        #expect(lines[0].hasSuffix("Short opener"))
+        #expect(lines[1].contains(": long long long"))
+        #expect(lines[1].hasSuffix(" …[truncated]"))
+        #expect(lines[1].utf8.count < 4 * 1024 + 64)
+        #expect(lines[2].contains(": more more more"))
+        #expect(lines[2].hasSuffix(" …[truncated]"))
+        // The messages after the long ones are all still there.
+        #expect(lines[3].hasSuffix("After the long ones, one"))
+        #expect(lines[4].hasSuffix("After the long ones, two"))
+        #expect(first.metadata["messageCount"] == "5")
         #expect(documents[1].text.contains("Next part message"))
         #expect(outcome.summary.truncatedMessages == 2)
-        #expect(outcome.summary.omittedMessages == 2)
-        #expect(outcome.summary.rebuiltMessages == 4)
+        #expect(outcome.summary.rebuiltMessages == 6)
+        #expect(MessagesConnector.logLine(for: outcome.summary).contains("truncated_lines 2"))
+        #expect(!MessagesConnector.logLine(for: outcome.summary).contains("omitted"))
+    }
+
+    @Test("Every message of a long, chatty day is indexed across its parts, with stable identifiers")
+    func indexesEveryMessageOfALongDay() throws {
+        defer { LocalLibraryFixture.remove(directory) }
+        let fixture = try makeFixture()
+        // 130 messages in one day: short ones, long ones near the line limit, a few over it,
+        // attributed-body-only ones, and rows the skip rules remove.
+        var expected: [String] = []
+        for index in 0..<130 {
+            let marker = "msg-\(String(format: "%03d", index))"
+            let date = noon + Int64(index) * 20
+            switch index % 10 {
+            case 3:
+                let text = marker + " " + String(repeating: "chatty ", count: 500)  // ~3.5 KiB, under the limit
+                try fixture.addMessage(chats: [1], handle: 1, text: text, date: date)
+            case 6:
+                let text = marker + " " + String(repeating: "verylong ", count: 700)  // ~6 KiB, over the limit
+                try fixture.addMessage(chats: [1], fromMe: true, text: text, date: date)
+            case 8:
+                try fixture.addMessage(
+                    chats: [1], handle: 1,
+                    attributedBody: MessagesLibraryFixture.attributedBody(marker + " from the attributed body"),
+                    date: date
+                )
+            default:
+                try fixture.addMessage(chats: [1], handle: 1, fromMe: index % 2 == 0, text: marker + " short", date: date)
+            }
+            expected.append(marker)
+            if index % 13 == 0 {
+                // Skipped by rule, and must not disturb anything else.
+                try fixture.addMessage(chats: [1], handle: 1, text: "Liked a message", date: date + 1, associatedMessageType: 2_000)
+                try fixture.addMessage(chats: [1], handle: 1, text: nil, date: date + 2)
+            }
+        }
+        let connector = connector(fixture)
+        var record = newRecord()
+
+        let first = try connector.scanReportingSummary(record: record)
+        let documents = first.result.changedDocuments.sorted {
+            (Int($0.externalID.split(separator: ":").last ?? "") ?? 0) < (Int($1.externalID.split(separator: ":").last ?? "") ?? 0)
+        }
+        let expectedIDs = (0..<7).map { "messages:+15550100:2026-08-24:\($0)" }
+        #expect(documents.map(\.externalID) == expectedIDs)
+        #expect(Set(first.result.presentExternalIDs) == Set(expectedIDs))
+
+        // Every message appears exactly once, in order, across the parts.
+        let allLines = documents.flatMap { $0.text.components(separatedBy: "\n").filter { $0.hasPrefix("[") } }
+        #expect(allLines.count == 130)
+        for (line, marker) in zip(allLines, expected) {
+            #expect(line.contains(marker), "\(marker) is missing or out of order")
+        }
+        let joined = documents.map(\.text).joined(separator: "\n")
+        for marker in expected {
+            #expect(joined.components(separatedBy: marker).count == 2, "\(marker) should appear exactly once")
+        }
+        #expect(documents.map { $0.metadata["messageCount"] } == ["20", "20", "20", "20", "20", "20", "10"])
+        #expect(first.summary.rebuiltMessages == 130)
+        #expect(first.summary.truncatedMessages == 13)
+        #expect(first.summary.decodedAttributedBodies == 13)
+        #expect(first.summary.skippedReactions == 10)
+        #expect(first.summary.skippedEmpty == 10)
+        #expect(!joined.contains("Liked a message"))
+        // The largest part stays within 20 lines of at most 4 KiB each.
+        #expect(documents.allSatisfy { $0.text.utf8.count < 20 * (4 * 1024 + 128) })
+        record = record.applying(first.result)
+
+        // Unchanged: nothing rebuilt, same identifiers.
+        let second = try connector.scanReportingSummary(record: record)
+        #expect(second.result.changedDocuments.isEmpty)
+        #expect(Set(second.result.presentExternalIDs) == Set(expectedIDs))
+
+        // One more message at the end of the day: the same identifiers, and the last part gains it.
+        try fixture.addMessage(chats: [1], handle: 1, text: "msg-130 late addition", date: noon + 130 * 20)
+        let third = try connector.scanReportingSummary(record: record)
+        #expect(Set(third.result.presentExternalIDs) == Set(expectedIDs))
+        let lastPart = try #require(third.result.changedDocuments.first { $0.externalID == expectedIDs[6] })
+        #expect(lastPart.text.contains("msg-130 late addition"))
+        #expect(lastPart.metadata["messageCount"] == "11")
+        // The earlier parts are rebuilt to identical content, so the index does not replace them.
+        for (old, new) in zip(documents.prefix(6), third.result.changedDocuments.sorted { $0.externalID < $1.externalID }.prefix(6)) {
+            #expect(old.externalID == new.externalID)
+            #expect(old.contentHash == new.contentHash)
+        }
     }
 
     @Test("One scan is bounded by text size, and after a format change the index never shrinks")

@@ -146,10 +146,8 @@ struct MessagesScanSummary: Equatable, Sendable {
     var skippedAttachmentOnly = 0
     /// Rows whose attributed body could not be decoded.
     var skippedUndecodable = 0
-    /// Messages cut to the per-message size limit.
+    /// Message lines cut to the per-message size limit. The message is still indexed.
     var truncatedMessages = 0
-    /// Messages left out of a document that had reached its size limit.
-    var omittedMessages = 0
     /// Conversation days waiting for a later sync because this scan reached its budget.
     var pendingConversationDays = 0
     var elapsedMilliseconds = 0
@@ -166,12 +164,11 @@ struct MessagesConnector: FileBackedSourceConnector {
     struct Options: Sendable {
         /// Messages per conversation document before a new part starts.
         var messagesPerDocument = 20
-        /// One very long message is cut to this many bytes of text.
+        /// One very long message is cut to this many bytes of text and marked
+        /// as truncated. No message is ever left out of its document, so a
+        /// document holds at most `messagesPerDocument` times this much text;
+        /// the chunker splits whatever is longer than a chunk.
         var maximumMessageTextBytes = 4 * 1024
-        /// A document stops taking messages at about this many bytes of text;
-        /// the rest of its part is counted as omitted. Document identifiers
-        /// stay derived from the message count, so they do not move.
-        var maximumDocumentTextBytes = 8 * 1024
         /// A scan that runs longer stops rebuilding and resumes at the next sync.
         var scanTimeBudget: Duration = .seconds(70)
         /// Bounds on what one scan hands to the index, and so on its memory:
@@ -226,7 +223,7 @@ struct MessagesConnector: FileBackedSourceConnector {
             "skipped_undecodable \(summary.skippedUndecodable)", "documents \(summary.conversationDocuments)",
             "rebuilt_documents \(summary.rebuiltDocuments)", "rebuilt_messages \(summary.rebuiltMessages)",
             "decoded_attributed_body \(summary.decodedAttributedBodies)",
-            "truncated_messages \(summary.truncatedMessages)", "omitted_messages \(summary.omittedMessages)",
+            "truncated_lines \(summary.truncatedMessages)",
             "pending_days \(summary.pendingConversationDays)", "elapsed_ms \(summary.elapsedMilliseconds)",
         ].joined(separator: ", ")
     }
@@ -258,7 +255,6 @@ struct MessagesConnector: FileBackedSourceConnector {
             timeZone: timeZone,
             messagesPerDocument: max(1, options.messagesPerDocument),
             maximumMessageTextBytes: max(1, options.maximumMessageTextBytes),
-            maximumDocumentTextBytes: max(1, options.maximumDocumentTextBytes),
             maximumRebuiltWindows: max(0, options.maximumRebuiltConversationDaysPerScan),
             maximumRebuiltTextBytes: options.maximumRebuiltTextBytesPerScan,
             deadline: startedAt.advanced(by: options.scanTimeBudget)
@@ -359,7 +355,6 @@ private struct MessagesLibraryReader {
     let timeZone: TimeZone
     let messagesPerDocument: Int
     let maximumMessageTextBytes: Int
-    let maximumDocumentTextBytes: Int
     let maximumRebuiltWindows: Int
     let maximumRebuiltTextBytes: Int
     let deadline: ContinuousClock.Instant
@@ -670,20 +665,13 @@ private struct MessagesLibraryReader {
             var senders: [String] = []
             var firstDate: Date?
             var lastDate: Date?
-            var textBytes = 0
-            var omitted = 0
             for light in slice {
                 guard let message = content[light.rowID] else { continue }
                 guard var text = messageText(message, summary: &summary) else { continue }
-                if textBytes >= maximumDocumentTextBytes {
-                    // The document is full. Later messages of this part are
-                    // counted rather than moved, so identifiers stay put.
-                    omitted += 1
-                    continue
-                }
+                // A very long message is shortened, visibly; it is never dropped.
                 let limited = MailMessageParser.truncate(text, maximumUTF8Bytes: maximumMessageTextBytes)
                 if limited.wasTruncated {
-                    text = limited.text + " […]"
+                    text = limited.text + " …[truncated]"
                     summary.truncatedMessages += 1
                 }
                 let date = Date(timeIntervalSince1970: TimeInterval(light.seconds + Self.appleEpochOffset))
@@ -698,22 +686,13 @@ private struct MessagesLibraryReader {
                     sender = "Unknown sender"
                 }
                 if !senders.contains(sender) { senders.append(sender) }
-                let line = "[\(ZonedDateParts(date: date, timeZone: timeZone).clockTime)] \(sender): \(text)"
-                textBytes += line.utf8.count + 1
-                lines.append(line)
+                lines.append("[\(ZonedDateParts(date: date, timeZone: timeZone).clockTime)] \(sender): \(text)")
                 firstDate = firstDate ?? date
                 lastDate = date
             }
-            guard !lines.isEmpty, let firstDate, let lastDate else {
-                summary.omittedMessages += omitted
-                continue
-            }
+            guard !lines.isEmpty, let firstDate, let lastDate else { continue }
             let messageCount = lines.count
             summary.rebuiltMessages += messageCount
-            if omitted > 0 {
-                summary.omittedMessages += omitted
-                lines.append("[\(omitted) more \(omitted == 1 ? "message" : "messages") here not shown]")
-            }
 
             let header = [
                 "Conversation: \(title)",

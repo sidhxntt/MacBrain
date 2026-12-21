@@ -17,10 +17,33 @@ struct RetrievalTraceItem: Equatable, Sendable {
     let documentTitle: String
 }
 
-/// An evidence block as passed to the model, keyed by its citation ID.
+/// One piece of local content an answer was built from, keyed by its
+/// citation ID: an evidence block passed to the model, or a whole document
+/// rendered directly by a route that skips the model.
 struct RetrievalTraceEvidence: Equatable, Sendable {
+    /// Empty when the answer lists the document without a citation marker
+    /// (`connector-query`).
     let citationID: String
     let item: RetrievalTraceItem
+
+    /// A whole document rendered into the answer without retrieval. It has no
+    /// chunk, so `chunkID` repeats the document ID.
+    static func document(
+        _ document: ConnectorDocument,
+        connectorKind: String,
+        citationID: String = ""
+    ) -> Self {
+        Self(
+            citationID: citationID,
+            item: RetrievalTraceItem(
+                chunkID: document.id,
+                documentID: document.id,
+                sourceID: document.connectorID,
+                connectorKind: connectorKind,
+                documentTitle: document.title
+            )
+        )
+    }
 }
 
 /// How one question was answered: the route, what retrieval ranked, what the
@@ -31,10 +54,16 @@ struct RetrievalTrace: Equatable, Sendable {
     let plan: LocalQueryPlan
     /// Stable route name, matching the `plan=` log value.
     let route: String
+    /// False when no retrieval stage ran for this question (a route that
+    /// skips retrieval, or evidence inherited from the conversation), so
+    /// `candidates` says nothing about ranking quality.
+    let retrievalRan: Bool
     /// Ranked candidates of the last retrieval stage that ran, before
     /// per-source and budget truncation; at most `candidateLimit`.
     let candidates: [RetrievalTraceItem]
-    /// Evidence used for the answer, in citation order.
+    /// Local content used for the answer, in citation order: the evidence
+    /// passed to the model, or the documents a `file-ready` or
+    /// `connector-query` answer was rendered from.
     let evidence: [RetrievalTraceEvidence]
     /// Terminal category, matching the `terminal=` log value except that a
     /// model answer replaced by the raw-evidence fallback is `citation-fallback`.
@@ -44,16 +73,23 @@ struct RetrievalTrace: Equatable, Sendable {
     /// Evidence whose citation ID appears in `answer`, in evidence order.
     let citations: [RetrievalTraceEvidence]
 
+    /// - Parameters:
+    ///   - rankedCandidates: `nil` when no retrieval stage ran.
+    ///   - evidence: Evidence blocks passed to the model.
+    ///   - documents: Whole documents the answer was rendered from directly.
     init(
         plan: LocalQueryPlan,
         route: String,
-        rankedCandidates: [RetrievalTraceItem],
+        rankedCandidates: [RetrievalTraceItem]?,
         evidence: [RetrievalEvidence],
+        documents: [RetrievalTraceEvidence] = [],
         terminal: String,
         answer: String
     ) {
         self.plan = plan
         self.route = route
+        self.retrievalRan = rankedCandidates != nil
+        let rankedCandidates = rankedCandidates ?? []
         self.candidates = Array(rankedCandidates.prefix(Self.candidateLimit))
         let tracedEvidence = evidence.map { evidence in
             RetrievalTraceEvidence(
@@ -67,7 +103,7 @@ struct RetrievalTrace: Equatable, Sendable {
                         documentTitle: evidence.sourceTitle
                     )
             )
-        }
+        } + documents
         self.evidence = tracedEvidence
         self.terminal = terminal
         self.answer = answer
@@ -82,15 +118,22 @@ struct RetrievalTraceRecorder: Sendable {
     let sink: RetrievalTraceSink?
     let plan: LocalQueryPlan
     let route: String
-    var rankedCandidates: [RetrievalTraceItem] = []
+    /// `nil` until a retrieval stage has run.
+    var rankedCandidates: [RetrievalTraceItem]?
 
-    func emit(terminal: String, answer: String, evidence: [RetrievalEvidence] = []) {
+    func emit(
+        terminal: String,
+        answer: String,
+        evidence: [RetrievalEvidence] = [],
+        documents: @autoclosure () -> [RetrievalTraceEvidence] = []
+    ) {
         guard let sink else { return }
         sink(RetrievalTrace(
             plan: plan,
             route: route,
             rankedCandidates: rankedCandidates,
             evidence: evidence,
+            documents: documents(),
             terminal: terminal,
             answer: answer
         ))

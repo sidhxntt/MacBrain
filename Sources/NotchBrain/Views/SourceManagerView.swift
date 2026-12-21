@@ -177,6 +177,7 @@ struct SourceManagerView: View {
                             SourceRecordRow(
                                 record: record,
                                 health: store.indexHealthBySourceID[record.id],
+                                isBuildingSemanticIndex: store.isBuildingSemanticIndex,
                                 isWorking: store.isSyncing(record),
                                 sync: { store.sync(record) },
                                 pause: { store.pause(record) },
@@ -396,6 +397,7 @@ private struct SyncActivityGroupCard: View {
 private struct SourceRecordRow: View {
     let record: ConnectorRecord
     let health: ConnectorIndexHealth?
+    let isBuildingSemanticIndex: Bool
     let isWorking: Bool
     let sync: () -> Void
     let pause: () -> Void
@@ -493,7 +495,15 @@ private struct SourceRecordRow: View {
         if coverage.isComplete {
             return "Semantic index complete · \(total) \(coverage.liveChunkCount == 1 ? "passage" : "passages")"
         }
-        return "Semantic index · \(coverage.embeddedChunkCount.formatted()) of \(total) passages"
+        // Embedding runs in the background and is shown as its own state: the
+        // source is already searchable by keyword and never appears as syncing.
+        let isBuilding = isBuildingSemanticIndex && coverage.pendingChunkCount > 0
+        var description = "\(isBuilding ? "Building semantic index" : "Semantic index") · "
+            + "\(coverage.embeddedChunkCount.formatted()) of \(total) passages"
+        if coverage.skippedChunkCount > 0 {
+            description += " · \(coverage.skippedChunkCount.formatted()) could not be embedded"
+        }
+        return description
     }
 
     private var statusColor: Color {

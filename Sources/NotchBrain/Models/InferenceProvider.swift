@@ -50,6 +50,9 @@ protocol InferenceProvider: Sendable {
     func status() async -> InferenceProviderStatus
     func streamChat(model: String, messages: [InferenceChatMessage]) -> AsyncThrowingStream<String, Error>
     func embeddings(model: String, input: [String]) async throws -> [InferenceEmbedding]
+    /// One embed request with no retry inside the provider. For callers that
+    /// run their own retry policy (the indexing jobs).
+    func embeddingsOnce(model: String, input: [String]) async throws -> [InferenceEmbedding]
     func pull(model: String) -> AsyncThrowingStream<OllamaPullProgress, Error>
     func unload(model: String) async
 }
@@ -57,4 +60,9 @@ protocol InferenceProvider: Sendable {
 extension InferenceProvider {
     /// Providers that cannot explicitly unload retain their existing lifecycle behavior.
     func unload(model: String) async {}
+
+    /// Providers that do not retry internally need no separate path.
+    func embeddingsOnce(model: String, input: [String]) async throws -> [InferenceEmbedding] {
+        try await embeddings(model: model, input: input)
+    }
 }

@@ -334,13 +334,15 @@ struct EmbeddingVectorStorageTests {
         }
     }
 
-    /// A database as the previous build left it: schema 14, JSON vectors
-    /// stored under the bare model name. Opening it with this build must drop
-    /// those vectors and re-embed every chunk without the user doing anything.
+    /// A database as the previous build left it: schema 23, the old vector
+    /// table (JSON vectors under the bare model name, no `source_id`, no
+    /// change counters) and a chunk set aside under the old identifier.
+    /// Opening it with this build must drop those vectors and re-embed every
+    /// chunk, the set-aside one included, without the user doing anything.
     @Test(.timeLimit(.minutes(1)))
     func upgradingFromJSONVectorsReembedsEverythingThroughTheBackfill() async throws {
         let fixture = try VectorFixture()
-        try await fixture.database.migrate(upTo: 14)
+        try await fixture.database.migrate(upTo: 23)
         let sourceID = UUID()
         let documentID = UUID()
         let chunkIDs = [UUID(), UUID(), UUID()]
@@ -352,16 +354,20 @@ struct EmbeddingVectorStorageTests {
             statements.append("INSERT INTO chunks(id, document_id, source_id, text, start_offset, end_offset, is_deleted) VALUES ('\(chunkID.uuidString)', '\(documentID.uuidString)', '\(sourceID.uuidString)', 'passage \(offset)', \(offset), \(offset + 1), 0);")
             statements.append("INSERT INTO embeddings(chunk_id, vector, index_identifier, updated_at) VALUES ('\(chunkID.uuidString)', CAST('[0.6,0.8]' AS BLOB), 'nomic-embed-text', 0);")
         }
+        statements.append("INSERT INTO embedding_failures(chunk_id, index_identifier, attempts, next_eligible_at, category, updated_at) VALUES ('\(chunkIDs[0].uuidString)', 'nomic-embed-text', 3, 99999999999, 'rejected', 0);")
         _ = try fixture.sqlite(statements.joined(separator: "\n"), readOnly: false)
-        #expect(try fixture.sqlite("PRAGMA user_version;") == "14")
+        #expect(try fixture.sqlite("PRAGMA user_version;") == "23")
         #expect(try fixture.sqlite("SELECT COUNT(*) FROM embeddings;") == "3")
+        #expect(try fixture.sqlite("SELECT COUNT(*) FROM pragma_table_info('embeddings') WHERE name IN ('id', 'source_id');") == "0")
+        #expect(try fixture.sqlite("SELECT COUNT(*) FROM sqlite_master WHERE name = 'embedding_revisions';") == "0")
 
         try await fixture.database.migrate()
 
         #expect(await fixture.database.schemaVersion == NotchBrainDatabase.currentSchemaVersion)
-        #expect(NotchBrainDatabase.currentSchemaVersion >= 19)
+        #expect(NotchBrainDatabase.currentSchemaVersion >= 25)
         #expect(try fixture.sqlite("SELECT COUNT(*) FROM embeddings;") == "0")
-        #expect(try fixture.sqlite("SELECT COUNT(*) FROM schema_migrations WHERE version = 19;") == "1")
+        #expect(try fixture.sqlite("SELECT COUNT(*) FROM schema_migrations WHERE version = 25;") == "1")
+        #expect(try fixture.sqlite("SELECT COUNT(*) FROM pragma_table_info('embeddings') WHERE name IN ('id', 'source_id');") == "2")
         let schema = try fixture.sqlite("SELECT name FROM sqlite_master WHERE type IN ('index', 'trigger', 'table') ORDER BY name;")
         for name in [
             "embeddings_identifier_chunk_index", "embeddings_identifier_source_index", "embedding_revisions",
@@ -380,6 +386,8 @@ struct EmbeddingVectorStorageTests {
         #expect(try await fixture.database.embeddingCoverage(indexIdentifier: identifier)[sourceID]
             == EmbeddingCoverage(embeddedChunkCount: 3, liveChunkCount: 3))
         #expect(await provider.log.inputs.allSatisfy { $0.hasPrefix("search_document: Plan | file\npassage ") })
+        // The marker written under the old identifier did not hold its chunk back.
+        #expect(try fixture.sqlite("SELECT COUNT(*) FROM embedding_failures;") == "0")
         #expect(try fixture.sqlite("SELECT DISTINCT hex(vector) || ' ' || index_identifier || ' ' || source_id FROM embeddings;")
             == "9A99193FCDCC4C3F \(identifier) \(sourceID.uuidString)")
         #expect(Set(try await fixture.database.nearest(to: [3, 4], indexIdentifier: identifier, limit: 10)) == Set(chunkIDs))

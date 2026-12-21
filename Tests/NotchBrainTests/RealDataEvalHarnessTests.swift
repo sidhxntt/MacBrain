@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import SQLite3
 import XCTest
 @testable import NotchBrain
 
@@ -90,8 +91,16 @@ final class RealDataEvalHarnessTests: XCTestCase {
         XCTAssertTrue(owner.answerCorrect)
         XCTAssertGreaterThan(owner.candidateCount, 0)
 
+        XCTAssertEqual(owner.expectedRank, 1)
+        XCTAssertFalse(owner.fallback)
+        XCTAssertTrue(owner.answerCorrectModel)
+
         let source = try XCTUnwrap(scores["notes-source"])
         XCTAssertEqual(source.citationHit, true)
+        XCTAssertEqual(source.evidenceHit, true)
+        XCTAssertNil(source.hitAt6, "The follow-up inherits its evidence; no retrieval ran.")
+        XCTAssertNil(source.hitAt16)
+        XCTAssertNil(source.expectedRank)
         XCTAssertTrue(source.answerCorrect)
         let followUpMessages = try XCTUnwrap(provider.messages(forPromptContaining: "Where did you get that answer?"))
         XCTAssertTrue(
@@ -122,7 +131,14 @@ final class RealDataEvalHarnessTests: XCTestCase {
         XCTAssertEqual(overall.n, 5)
         XCTAssertEqual(overall.answerCorrect, EvalRatio([true, true, false, true, true]))
         XCTAssertEqual(overall.leakFailures, 0)
+        XCTAssertEqual(overall.hitAt6, EvalRatio([true, true]), "Only the two lookups were ranked.")
+        XCTAssertEqual(overall.meanReciprocalRank, 1)
+        XCTAssertEqual(overall.fallbacks, 0)
         XCTAssertEqual(result.report.summary.map(\.group), ["overall", "(none)", "appleMail", "appleNotes"])
+        XCTAssertEqual(
+            result.report.categorySummary.map(\.group),
+            ["lookup", "structured", "followUp", "public"]
+        )
 
         // Results: a named pair holding identifiers and metrics only.
         XCTAssertEqual(result.markdownURL.deletingLastPathComponent().path, resultsDirectory.path)
@@ -141,6 +157,251 @@ final class RealDataEvalHarnessTests: XCTestCase {
         }
 
         XCTAssertEqual(try digests(of: dataDirectory), digestsBefore, "The source data directory must stay untouched.")
+        XCTAssertEqual(
+            try workDirectories(in: workspace), [],
+            "The temporary copy of the data directory must be removed."
+        )
+    }
+
+    func testFallbackAnswerCountsOnlyInTheLenientColumn() async throws {
+        let dataDirectory = try await seededDataDirectory()
+        let workspace = try temporaryDirectory("fallback")
+        let questionsFile = workspace.appendingPathComponent("questions.local.json")
+        try writeQuestions([
+            EvalQuestion(
+                id: "notes-owner",
+                question: "Use my Apple Notes only. Who is the decision owner for AUDITNOTES417?",
+                connector: "appleNotes", expectedItemTitle: "quartz",
+                expectedFacts: ["Nila Quill"], category: .lookup
+            ),
+        ], to: questionsFile)
+
+        let result = try await RealDataEvalRunner(
+            configuration: configuration(
+                dataDirectory: dataDirectory,
+                questionsFile: questionsFile,
+                resultsDirectory: workspace.appendingPathComponent("results", isDirectory: true)
+            ),
+            // No citation: the responder replaces the answer with raw excerpts.
+            provider: ScriptedEvalProvider(answers: ["AUDITNOTES417": "Somebody owns it."])
+        ).run()
+
+        let score = try XCTUnwrap(result.report.questions.first)
+        XCTAssertEqual(score.terminal, "citation-fallback")
+        XCTAssertTrue(score.fallback)
+        XCTAssertTrue(score.answerCorrect, "The excerpt dump contains the fact and cites the note.")
+        XCTAssertFalse(score.answerCorrectModel)
+        let overall = try XCTUnwrap(result.report.summary.first)
+        XCTAssertEqual(overall.fallbacks, 1)
+        XCTAssertEqual(overall.answerCorrect.hits, 1)
+        XCTAssertEqual(overall.answerCorrectModel.hits, 0)
+    }
+
+    func testHarnessReadsAnOpenDatabaseThroughASnapshotWithoutChangingIt() async throws {
+        let (dataDirectory, liveRepository) = try await seededSource()
+        let database = dataDirectory.appendingPathComponent("macbrain.sqlite")
+        let logSize = try XCTUnwrap(
+            FileManager.default.attributesOfItem(atPath: database.path + "-wal")[.size] as? Int
+        )
+        XCTAssertGreaterThan(logSize, 0, "The open database must hold its content in the write-ahead log.")
+        let digestsBefore = try digests(of: dataDirectory)
+        let workspace = try temporaryDirectory("live")
+        let questionsFile = workspace.appendingPathComponent("questions.local.json")
+        try writeQuestions([
+            EvalQuestion(
+                id: "notes-owner",
+                question: "Use my Apple Notes only. Who is the decision owner for AUDITNOTES417?",
+                connector: "appleNotes", expectedItemTitle: "quartz",
+                expectedFacts: ["Nila Quill"], category: .lookup
+            ),
+        ], to: questionsFile)
+
+        let result = try await RealDataEvalRunner(
+            configuration: configuration(
+                dataDirectory: dataDirectory,
+                questionsFile: questionsFile,
+                resultsDirectory: workspace.appendingPathComponent("results", isDirectory: true)
+            ),
+            provider: ScriptedEvalProvider(answers: ["AUDITNOTES417": "The decision owner is Nila Quill. [S1]"])
+        ).run()
+
+        let score = try XCTUnwrap(result.report.questions.first)
+        XCTAssertEqual(score.hitAt6, true)
+        XCTAssertTrue(score.answerCorrect)
+        let digestsAfter = try digests(of: dataDirectory)
+        XCTAssertEqual(Set(digestsAfter.keys), Set(digestsBefore.keys))
+        // The -shm file is SQLite's shared reader index, not data.
+        for file in ["macbrain.sqlite", "macbrain.sqlite-wal", "local-sources.json"] {
+            XCTAssertEqual(digestsAfter[file], digestsBefore[file], "\(file) must not change")
+        }
+        let liveRecords = await liveRepository.allRecords()
+        XCTAssertEqual(liveRecords.count, 3, "The open database keeps working.")
+    }
+
+    func testLateTraceOfATimedOutQuestionIsNotScoredAsTheNextQuestion() async throws {
+        let dataDirectory = try await seededDataDirectory()
+        let workspace = try temporaryDirectory("timeout")
+        let questionsFile = workspace.appendingPathComponent("questions.local.json")
+        try writeQuestions([
+            EvalQuestion(
+                id: "notes-owner",
+                question: "Use my Apple Notes only. Who is the decision owner for AUDITNOTES417?",
+                connector: "appleNotes", expectedItemTitle: "quartz",
+                expectedFacts: ["Nila Quill"], category: .lookup
+            ),
+            EvalQuestion(
+                id: "mail-request",
+                question: "Use my Apple Mail only. What did the email about AUDITMAIL582 ask me to do?",
+                connector: "appleMail", expectedItemTitle: "ember",
+                expectedFacts: ["Approve cobalt sample"], category: .lookup
+            ),
+        ], to: questionsFile)
+        // Each question blocks in the embedding call for 300 ms, a stage the
+        // watchdog's cancellation cannot interrupt. Question 1 times out at
+        // 100 ms and is scored at 200 ms; its trace arrives at about 300 ms,
+        // while question 2 (scored at about 400 ms) is still blocked.
+        let provider = ScriptedEvalProvider(
+            answers: ["AUDITNOTES417": "Nila Quill. [S1]", "AUDITMAIL582": "Approve cobalt sample. [S1]"],
+            embeddingDelay: .milliseconds(300)
+        )
+        var settings = configuration(
+            dataDirectory: dataDirectory,
+            questionsFile: questionsFile,
+            resultsDirectory: workspace.appendingPathComponent("results", isDirectory: true)
+        )
+        settings.questionTimeout = .milliseconds(100)
+        settings.traceGracePeriod = .milliseconds(100)
+
+        let result = try await RealDataEvalRunner(configuration: settings, provider: provider).run()
+
+        let scores = result.report.questions
+        XCTAssertEqual(scores.map(\.id), ["notes-owner", "mail-request"])
+        XCTAssertEqual(scores.map(\.terminal), ["timeout", "timeout"])
+        XCTAssertEqual(scores.map(\.answerCorrect), [false, false])
+        // The notes question's trace ranks only the note. Read as the mail
+        // question's trace it would be a ranked miss.
+        XCTAssertNotEqual(scores[1].hitAt6, false)
+    }
+
+    // MARK: Data directory copy
+
+    func testSnapshotOfALiveWALDatabaseIsConsistentAndLeavesTheSourceUntouched() throws {
+        let directory = try temporaryDirectory("wal")
+        let source = directory.appendingPathComponent("macbrain.sqlite")
+        var writer: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(source.path, &writer), SQLITE_OK)
+        defer { sqlite3_close(writer) }
+        for statement in [
+            "PRAGMA journal_mode = WAL",
+            "PRAGMA wal_autocheckpoint = 0",
+            "CREATE TABLE marker (value TEXT)",
+            "INSERT INTO marker VALUES ('in-the-wal')",
+        ] {
+            XCTAssertEqual(sqlite3_exec(writer, statement, nil, nil, nil), SQLITE_OK, statement)
+        }
+        // A crash image: the committed row lives only in the write-ahead log
+        // and no connection is open, as after an unclean app exit.
+        let crashed = try temporaryDirectory("wal-crashed")
+        for suffix in ["", "-wal", "-shm"] {
+            try FileManager.default.copyItem(
+                atPath: source.path + suffix,
+                toPath: crashed.appendingPathComponent("macbrain.sqlite").path + suffix
+            )
+        }
+
+        for (name, database) in [("open", source), ("crashed", crashed.appendingPathComponent("macbrain.sqlite"))] {
+            let before = try digests(of: database.deletingLastPathComponent())
+            let copy = try temporaryDirectory("wal-copy").appendingPathComponent("macbrain.sqlite")
+
+            let method = try EvalDatabaseSnapshot.copy(from: database, to: copy)
+
+            XCTAssertEqual(method, .onlineBackup, name)
+            XCTAssertEqual(
+                try FileManager.default.contentsOfDirectory(atPath: copy.deletingLastPathComponent().path),
+                ["macbrain.sqlite"],
+                "\(name): the snapshot is one file"
+            )
+            XCTAssertEqual(try markerRows(in: copy), ["in-the-wal"], name)
+            let after = try digests(of: database.deletingLastPathComponent())
+            XCTAssertEqual(Set(after.keys), Set(before.keys), name)
+            for file in ["macbrain.sqlite", "macbrain.sqlite-wal"] {
+                XCTAssertEqual(after[file], before[file], "\(name): \(file) must not change")
+            }
+        }
+    }
+
+    func testSnapshotCopiesFilesWhenThereIsNoWriteAheadLogOrTheBackupFails() throws {
+        let directory = try temporaryDirectory("plain")
+        let source = directory.appendingPathComponent("macbrain.sqlite")
+        var writer: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(source.path, &writer), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(writer, "PRAGMA journal_mode = WAL", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(
+            sqlite3_exec(writer, "CREATE TABLE marker (value TEXT); INSERT INTO marker VALUES ('checkpointed')", nil, nil, nil),
+            SQLITE_OK
+        )
+        XCTAssertEqual(sqlite3_close(writer), SQLITE_OK)
+        // A clean close leaves no log, or (system SQLite on macOS) an empty one.
+        let logSize = (try? FileManager.default.attributesOfItem(atPath: source.path + "-wal")[.size]) as? Int
+        XCTAssertEqual(logSize ?? 0, 0)
+        let before = try digests(of: directory)
+        let copy = try temporaryDirectory("plain-copy").appendingPathComponent("macbrain.sqlite")
+
+        XCTAssertEqual(try EvalDatabaseSnapshot.copy(from: source, to: copy), .fileCopy)
+
+        XCTAssertEqual(try markerRows(in: copy), ["checkpointed"])
+        XCTAssertEqual(try digests(of: directory), before, "A database at rest is copied without opening it.")
+
+        // Not a database, but with a non-empty -wal sibling: the backup fails
+        // and the files are copied as they are.
+        let broken = try temporaryDirectory("broken")
+        let brokenSource = broken.appendingPathComponent("macbrain.sqlite")
+        try Data("not a database".utf8).write(to: brokenSource)
+        try Data("log".utf8).write(to: URL(fileURLWithPath: brokenSource.path + "-wal"))
+        let brokenCopy = try temporaryDirectory("broken-copy").appendingPathComponent("macbrain.sqlite")
+
+        XCTAssertEqual(try EvalDatabaseSnapshot.copy(from: brokenSource, to: brokenCopy), .fileCopy)
+
+        XCTAssertEqual(try Data(contentsOf: brokenCopy), Data("not a database".utf8))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: brokenCopy.path + "-wal")), Data("log".utf8))
+    }
+
+    func testStaleWorkDirectoriesAreSweptAndLiveOnesKept() throws {
+        let root = try temporaryDirectory("sweep")
+        let now = Date.now
+        func make(_ name: String, created: Date = now) throws -> URL {
+            let directory = root.appendingPathComponent(name, isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data("copy".utf8).write(to: directory.appendingPathComponent("macbrain.sqlite"))
+            try FileManager.default.setAttributes([.creationDate: created], ofItemAtPath: directory.path)
+            return directory
+        }
+        let deadOwner = try make("notchbrain-eval-4242-\(UUID().uuidString)")
+        let liveOwner = try make("notchbrain-eval-4343-\(UUID().uuidString)")
+        let oldUnowned = try make("notchbrain-eval-\(UUID().uuidString)", created: now.addingTimeInterval(-7 * 3_600))
+        let recentUnowned = try make("notchbrain-eval-\(UUID().uuidString)", created: now.addingTimeInterval(-600))
+        let unrelated = try [
+            make("notchbrain-eval-harness-data-\(UUID().uuidString)"),
+            make("notchbrain-eval-4242-notes"),
+            make("notchbrain-retrieval-trace-\(UUID().uuidString)"),
+        ]
+
+        EvalWorkDirectory.sweepStale(in: root, now: now, isProcessAlive: { $0 == 4343 })
+
+        let exists = { (url: URL) in FileManager.default.fileExists(atPath: url.path) }
+        XCTAssertFalse(exists(deadOwner))
+        XCTAssertFalse(exists(oldUnowned))
+        XCTAssertTrue(exists(liveOwner))
+        XCTAssertTrue(exists(recentUnowned))
+        XCTAssertEqual(unrelated.map(exists), [true, true, true])
+
+        let created = try EvalWorkDirectory.create(in: root)
+        EvalWorkDirectory.sweepStale(in: root)
+        XCTAssertTrue(exists(created), "A run never sweeps its own work directory.")
+        XCTAssertEqual(
+            try FileManager.default.attributesOfItem(atPath: created.path)[.posixPermissions] as? Int,
+            0o700
+        )
     }
 
     func testHarnessSkipsWhenDataOrQuestionsAreMissing() async throws {
@@ -188,6 +449,7 @@ final class RealDataEvalHarnessTests: XCTestCase {
             }
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: workspace.appendingPathComponent("results").path))
+        XCTAssertEqual(try workDirectories(in: workspace), [])
     }
 
     // MARK: Helpers
@@ -204,8 +466,32 @@ final class RealDataEvalHarnessTests: XCTestCase {
             chatModel: "qwen3:8b",
             embeddingModel: "nomic-embed-text",
             revision: "test123",
-            questionTimeout: .seconds(20)
+            questionTimeout: .seconds(20),
+            workRoot: questionsFile.deletingLastPathComponent()
         )
+    }
+
+    private func workDirectories(in root: URL) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: root.path)
+            .filter { $0.hasPrefix(EvalWorkDirectory.prefix) }
+    }
+
+    private func markerRows(in database: URL) throws -> [String] {
+        var handle: OpaquePointer?
+        defer { sqlite3_close(handle) }
+        guard sqlite3_open_v2(database.path, &handle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else {
+            throw EvalDatabaseSnapshot.BackupError(code: sqlite3_errcode(handle))
+        }
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(handle, "SELECT value FROM marker", -1, &statement, nil) == SQLITE_OK else {
+            throw EvalDatabaseSnapshot.BackupError(code: sqlite3_errcode(handle))
+        }
+        var rows = [String]()
+        while sqlite3_step(statement) == SQLITE_ROW {
+            rows.append(String(cString: sqlite3_column_text(statement, 0)))
+        }
+        return rows
     }
 
     private func temporaryDirectory(_ name: String) throws -> URL {
@@ -219,6 +505,13 @@ final class RealDataEvalHarnessTests: XCTestCase {
     /// A data directory laid out like `Application Support/MacBrain`, with
     /// verified Notes, Mail, and Folder sources from the adversarial fixtures.
     private func seededDataDirectory() async throws -> URL {
+        try await seededSource().directory
+    }
+
+    /// The seeded directory together with the repository that wrote it. While
+    /// the repository is alive its database connection stays open, as the
+    /// app's does.
+    private func seededSource() async throws -> (directory: URL, repository: LocalSourceRepository) {
         let directory = try temporaryDirectory("data")
         let database = try NotchBrainDatabase(url: directory.appendingPathComponent("macbrain.sqlite"))
         let repository = LocalSourceRepository(
@@ -246,7 +539,7 @@ final class RealDataEvalHarnessTests: XCTestCase {
                 ]
             )
         }
-        return directory
+        return (directory, repository)
     }
 
     private func writeQuestions(_ questions: [EvalQuestion], to url: URL) throws {
@@ -269,11 +562,15 @@ final class ScriptedEvalProvider: InferenceProvider, @unchecked Sendable {
     private let lock = NSLock()
     private let answers: [String: String]
     private let ready: Bool
+    private let embeddingDelay: Duration?
     private var calls = [[InferenceChatMessage]]()
 
-    init(answers: [String: String], ready: Bool = true) {
+    /// - Parameter embeddingDelay: How long every embedding call blocks,
+    ///   whether or not its caller has been cancelled.
+    init(answers: [String: String], ready: Bool = true, embeddingDelay: Duration? = nil) {
         self.answers = answers
         self.ready = ready
+        self.embeddingDelay = embeddingDelay
     }
 
     func messages(forPromptContaining text: String) -> [InferenceChatMessage]? {
@@ -287,7 +584,10 @@ final class ScriptedEvalProvider: InferenceProvider, @unchecked Sendable {
     }
 
     func embeddings(model: String, input: [String]) async throws -> [InferenceEmbedding] {
-        input.map { _ in .init(values: [1, 0]) }
+        if let embeddingDelay {
+            await Task.detached { try? await Task.sleep(for: embeddingDelay) }.value
+        }
+        return input.map { _ in .init(values: [1, 0]) }
     }
 
     func pull(model: String) -> AsyncThrowingStream<OllamaPullProgress, Error> {

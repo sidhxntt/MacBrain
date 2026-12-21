@@ -251,18 +251,21 @@ actor LocalSourceRepository {
         return health
     }
 
+    /// `timeZone` decides which day is "today" for `.nextEvent`.
     func executeConnectorQuery(
         _ operation: ConnectorQueryOperation,
         scope: Set<SourceConnectorKind>?,
-        now: Date
+        now: Date,
+        timeZone: TimeZone = .current
     ) async -> ConnectorQueryExecution {
-        await executeConnectorQuery(operation, scope: scope, now: now, retriesRemaining: 1)
+        await executeConnectorQuery(operation, scope: scope, now: now, timeZone: timeZone, retriesRemaining: 1)
     }
 
     private func executeConnectorQuery(
         _ operation: ConnectorQueryOperation,
         scope: Set<SourceConnectorKind>?,
         now: Date,
+        timeZone: TimeZone,
         retriesRemaining: Int
     ) async -> ConnectorQueryExecution {
         let effectiveScope = Self.effectiveScope(for: operation, requestedScope: scope)
@@ -303,6 +306,7 @@ actor LocalSourceRepository {
                     operation: operation,
                     sourceIDs: eligibleIDs,
                     now: now,
+                    timeZone: timeZone,
                     database: database
                 )
             } else {
@@ -310,7 +314,8 @@ actor LocalSourceRepository {
                     operation: operation,
                     sourceIDs: eligibleIDs,
                     documents: snapshot.documents,
-                    now: now
+                    now: now,
+                    timeZone: timeZone
                 )
             }
         } catch {
@@ -343,6 +348,7 @@ actor LocalSourceRepository {
                 operation,
                 scope: scope,
                 now: now,
+                timeZone: timeZone,
                 retriesRemaining: retriesRemaining - 1
             )
         }
@@ -372,6 +378,7 @@ actor LocalSourceRepository {
         operation: ConnectorQueryOperation,
         sourceIDs: Set<UUID>,
         now: Date,
+        timeZone: TimeZone,
         database: NotchBrainDatabase
     ) async throws -> ConnectorQueryResult {
         let totalCount: Int?
@@ -396,14 +403,37 @@ actor LocalSourceRepository {
             )
         case .nextEvent:
             totalCount = nil
-            documents = try await database.documents(
+            // `start` is an instant for every event, so the index can order
+            // it. Which candidate is next depends on the user's day, which
+            // `CalendarNextEvent` decides for this path and the in-memory one.
+            // Today's all-day events began at or before `now`, hence the
+            // earlier bound; the second query guarantees the first events
+            // after `now` are present however many came before them.
+            let sinceToday = try await database.documents(
+                sourceIDs: sourceIDs,
+                metadataDateKey: "start",
+                after: CalendarNextEvent.candidateLowerBound(now: now, timeZone: timeZone),
+                metadataEquals: [:],
+                ascending: true,
+                limit: 100
+            )
+            let upcoming = try await database.documents(
                 sourceIDs: sourceIDs,
                 metadataDateKey: "start",
                 after: now,
                 metadataEquals: [:],
                 ascending: true,
-                limit: 1
+                limit: 10
             )
+            let candidates = sinceToday + upcoming.filter { document in
+                !sinceToday.contains { $0.id == document.id }
+            }
+            let next = CalendarNextEvent.select(
+                from: candidates.map(ConnectorDocument.init),
+                now: now,
+                timeZone: timeZone
+            )
+            documents = candidates.filter { $0.id == next?.id }
         case .firstDueReminder:
             totalCount = nil
             documents = try await database.documents(
@@ -427,7 +457,8 @@ actor LocalSourceRepository {
         operation: ConnectorQueryOperation,
         sourceIDs: Set<UUID>,
         documents: [ConnectorDocument],
-        now: Date
+        now: Date,
+        timeZone: TimeZone
     ) -> ConnectorQueryResult {
         let eligible = documents.filter { sourceIDs.contains($0.connectorID) }
         let totalCount: Int?
@@ -444,18 +475,7 @@ actor LocalSourceRepository {
             selected = Array(eligible.sorted(by: Self.oldestFirst).prefix(Self.boundedLimit(limit)))
         case .nextEvent:
             totalCount = nil
-            selected = Array(
-                eligible
-                    .compactMap { document -> (ConnectorDocument, Date)? in
-                        guard let date = Self.metadataDate(document.metadata["start"]), date > now else {
-                            return nil
-                        }
-                        return (document, date)
-                    }
-                    .sorted { $0.1 < $1.1 }
-                    .prefix(1)
-                    .map(\.0)
-            )
+            selected = CalendarNextEvent.select(from: eligible, now: now, timeZone: timeZone).map { [$0] } ?? []
         case .firstDueReminder:
             totalCount = nil
             selected = Array(
@@ -809,6 +829,14 @@ actor LocalSourceRepository {
             try persist()
         }
         return reconciled.count
+    }
+
+    /// Sources whose stored chunks predate the current `DocumentChunker`.
+    /// Their next verified commit re-chunks them; until then they answer from
+    /// the chunks they have.
+    func sourceIDsWithOutdatedChunks() async -> Set<UUID> {
+        guard let database else { return [] }
+        return (try? await database.sourceIDsWithOutdatedChunks()) ?? []
     }
 
     func indexedChunkIDs(for connectorID: UUID, externalIDs: Set<String>) async -> [UUID] {

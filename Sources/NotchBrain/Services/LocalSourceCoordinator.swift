@@ -117,8 +117,15 @@ actor LocalSourceCoordinator {
             )
     }
 
-    func processQueuedIndexing(using provider: any InferenceProvider, embeddingModel: String) async {
+    /// Returns when failed embedding work becomes eligible again, if any is waiting.
+    @discardableResult
+    func processQueuedIndexing(using provider: any InferenceProvider, embeddingModel: String) async -> Date? {
         await indexingJobs?.processPending(using: provider, embeddingModel: embeddingModel)
+    }
+
+    /// Chunks embedded per source since launch; counters, no database query.
+    func indexingEmbeddedChunkCounts() async -> [UUID: Int] {
+        await indexingJobs?.embeddedChunkCounts() ?? [:]
     }
 
     func cancelQueuedIndexing() async {

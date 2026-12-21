@@ -1,5 +1,4 @@
 import Foundation
-import SQLite3
 
 struct MessagesConnector: BatchedSourceConnector {
     let kind: SourceConnectorKind = .messages
@@ -77,16 +76,25 @@ struct MessagesConnector: BatchedSourceConnector {
     }
 }
 
+/// Where the Apple Books library database is, or why it cannot be used.
+enum BooksLibraryLocation: Equatable, Sendable {
+    case found(URL)
+    /// Books has never created a library on this Mac.
+    case missing
+    /// The Books container exists but macOS will not let the app look inside.
+    case permissionDenied
+}
+
 struct BooksConnector: SourceConnector {
     let kind: SourceConnectorKind = .books
     let reader: any LocalSQLiteReading
     let databaseURL: URL?
-    let libraryLocator: @Sendable () -> URL?
+    let libraryLocator: @Sendable () -> BooksLibraryLocation
 
     init(
         reader: any LocalSQLiteReading = LocalSQLiteReader(),
         databaseURL: URL? = nil,
-        libraryLocator: @escaping @Sendable () -> URL? = { BooksLibraryLocator.firstExistingDatabase() }
+        libraryLocator: @escaping @Sendable () -> BooksLibraryLocation = { BooksLibraryLocator.locate() }
     ) {
         self.reader = reader
         self.databaseURL = databaseURL
@@ -94,13 +102,13 @@ struct BooksConnector: SourceConnector {
     }
 
     func sync(record: ConnectorRecord) async throws -> [ConnectorDocument] {
-        guard let databaseURL = databaseURL ?? libraryLocator() else {
-            // Full Disk Access can be correctly granted while Books has not
-            // created any local database yet. That is an empty source, not a failure.
-            return []
-        }
+        let databaseURL = try resolvedDatabaseURL()
         let query = "SELECT ZASSETID, COALESCE(ZTITLE, ''), COALESCE(ZAUTHOR, ''), COALESCE(ZPATH, '') FROM ZBKLIBRARYASSET WHERE ZTITLE IS NOT NULL;"
-        let output = try await reader.read(databaseURL: databaseURL, query: query)
+        let output = try await reader.read(
+            databaseURL: databaseURL,
+            queries: [query],
+            sourceName: "your Apple Books library"
+        )[0]
         return output.split(whereSeparator: \.isNewline).compactMap { row in
             let parts = row.split(separator: "\u{1F}", omittingEmptySubsequences: false).map(String.init)
             guard parts.count == 4 else { return nil }
@@ -114,10 +122,43 @@ struct BooksConnector: SourceConnector {
             )
         }
     }
+
+    private func resolvedDatabaseURL() throws -> URL {
+        if let databaseURL { return databaseURL }
+        switch libraryLocator() {
+        case .found(let url):
+            return url
+        case .permissionDenied:
+            throw LocalLibraryReadFailure.permissionDenied.connectorError(source: "your Apple Books library")
+        case .missing:
+            // A library that was never created is reported as unavailable. An
+            // empty result is reserved for a library that was read and holds no books.
+            throw ConnectorError.sourceUnavailable(
+                "Apple Books has no local library on this Mac yet. Open Books, add a book, then sync again."
+            )
+        }
+    }
 }
 
+/// Reads a local SQLite library. Each result is one line per row with columns
+/// separated by U+001F. Failures are thrown as `ConnectorError`.
 protocol LocalSQLiteReading: Sendable {
     func read(databaseURL: URL, query: String) async throws -> String
+
+    /// Runs several queries against one open of the database, so a locked
+    /// library is copied once rather than once per query. `sourceName` names
+    /// the library in error messages, for example "Safari history".
+    func read(databaseURL: URL, queries: [String], sourceName: String) async throws -> [String]
+}
+
+extension LocalSQLiteReading {
+    func read(databaseURL: URL, queries: [String], sourceName: String) async throws -> [String] {
+        var outputs: [String] = []
+        for query in queries {
+            outputs.append(try await read(databaseURL: databaseURL, query: query))
+        }
+        return outputs
+    }
 }
 
 /// Read-only feasibility check for replacing Apple Mail AppleScript access with
@@ -238,70 +279,97 @@ private enum AppleMailStoreLocator {
     }
 }
 
+/// The production `LocalSQLiteReading`. The read-only open, busy timeout,
+/// locked-copy fallback and error classification live in
+/// `LocalSQLiteAccess.withDatabase`; call that directly when a connector needs
+/// typed rows or BLOB columns rather than this text encoding.
 actor LocalSQLiteReader: LocalSQLiteReading {
+    static let defaultSourceName = "this local library"
+
+    private let options: LocalSQLiteAccess.Options
+
+    init(options: LocalSQLiteAccess.Options = LocalSQLiteAccess.Options()) {
+        self.options = options
+    }
+
     func read(databaseURL: URL, query: String) throws -> String {
-        var database: OpaquePointer?
-        let openResult = sqlite3_open_v2(
-            databaseURL.path,
-            &database,
-            SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX,
-            nil
-        )
-        guard openResult == SQLITE_OK, let database else {
-            defer { sqlite3_close(database) }
-            throw Self.connectorError(for: Self.sqliteMessage(database))
-        }
-        defer { sqlite3_close(database) }
+        try outputs(databaseURL: databaseURL, queries: [query], sourceName: Self.defaultSourceName)[0]
+    }
 
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(database, query, -1, &statement, nil) == SQLITE_OK, let statement else {
-            throw Self.connectorError(for: Self.sqliteMessage(database))
-        }
-        defer { sqlite3_finalize(statement) }
+    // `async` so that callers holding the concrete type resolve to this
+    // method; a synchronous one loses to the protocol's default implementation.
+    func read(databaseURL: URL, queries: [String], sourceName: String) async throws -> [String] {
+        try outputs(databaseURL: databaseURL, queries: queries, sourceName: sourceName)
+    }
 
-        var lines: [String] = []
-        while true {
-            switch sqlite3_step(statement) {
-            case SQLITE_ROW:
-                let values = (0..<Int(sqlite3_column_count(statement))).map { index -> String in
-                    guard sqlite3_column_type(statement, Int32(index)) != SQLITE_NULL,
-                          let text = sqlite3_column_text(statement, Int32(index))
-                    else { return "" }
-                    return String(decoding: UnsafeBufferPointer(start: text, count: Int(sqlite3_column_bytes(statement, Int32(index)))), as: UTF8.self)
+    private func outputs(databaseURL: URL, queries: [String], sourceName: String) throws -> [String] {
+        do {
+            return try LocalSQLiteAccess.withDatabase(at: databaseURL, options: options) { connection in
+                try queries.map { query in
+                    let lines = try connection.rows(query).map { $0.joined(separator: "\u{1F}") }
+                    return lines.joined(separator: "\n") + (lines.isEmpty ? "" : "\n")
                 }
-                lines.append(values.joined(separator: "\u{1F}"))
-            case SQLITE_DONE:
-                return lines.joined(separator: "\n") + (lines.isEmpty ? "" : "\n")
-            default:
-                throw Self.connectorError(for: Self.sqliteMessage(database))
             }
+        } catch let failure as LocalLibraryReadFailure {
+            throw failure.connectorError(source: sourceName)
         }
     }
 
+    /// Maps a bare SQLite message to a connector error. Reads classify by
+    /// result code; this remains for callers that only have the text.
     nonisolated static func connectorError(for message: String) -> ConnectorError {
-        if message.localizedCaseInsensitiveContains("permission denied")
-            || message.localizedCaseInsensitiveContains("authorization denied")
-            || message.localizedCaseInsensitiveContains("unable to open database")
-        {
-            return .permissionDenied("NotchBrain needs Full Disk Access to read this local library. Enable it in System Settings, then reauthorize.")
-        }
-        return .sourceUnavailable("This local library could not be read.")
-    }
-
-    nonisolated private static func sqliteMessage(_ database: OpaquePointer?) -> String {
-        database.map { String(cString: sqlite3_errmsg($0)) } ?? "Unable to open SQLite database."
+        LocalSQLiteStatus.failure(forMessage: message).connectorError(source: defaultSourceName)
     }
 }
 
-private enum BooksLibraryLocator {
-    static func firstExistingDatabase() -> URL? {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let candidates = [
-            "Library/Containers/com.apple.iBooksX/Data/Documents/BKLibrary/BKLibrary-1-091020131601.sqlite",
-            "Library/Containers/com.apple.iBooksX/Data/Documents/BKLibrary/BKLibrary.sqlite",
-            "Library/Containers/com.apple.BKAgentService/Data/Documents/iBooks/Books/Metadata.sqlite"
-        ].map { home.appending(path: $0) }
-        return candidates.first { FileManager.default.fileExists(atPath: $0.path) }
+enum BooksLibraryLocator {
+    /// Library folders in preference order, with the file names Books uses in each.
+    private static let libraryFolders: [(path: String, isDatabase: @Sendable (String) -> Bool)] = [
+        (
+            "Library/Containers/com.apple.iBooksX/Data/Documents/BKLibrary",
+            { $0.hasPrefix("BKLibrary") && $0.hasSuffix(".sqlite") }
+        ),
+        (
+            "Library/Containers/com.apple.BKAgentService/Data/Documents/iBooks/Books",
+            { $0 == "Metadata.sqlite" }
+        ),
+    ]
+
+    static func locate(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> BooksLibraryLocation {
+        var permissionDenied = false
+        for folder in libraryFolders {
+            let folderURL = home.appending(path: folder.path)
+            switch LocalLibraryFile.presence(of: folderURL) {
+            case .missing:
+                continue
+            case .permissionDenied:
+                permissionDenied = true
+                continue
+            case .present:
+                break
+            }
+            do {
+                let names = try LocalLibraryFile.entryNames(inDirectory: folderURL)
+                // When the folder holds more than one library database, the
+                // one Books is using is the one it wrote last; recent writes
+                // may still be in its `-wal`. The first name wins a tie.
+                let candidates = names.filter(folder.isDatabase).sorted().map { name in
+                    let url = folderURL.appending(path: name)
+                    let modified = [url, URL(fileURLWithPath: url.path + "-wal")]
+                        .compactMap { try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate }
+                        .max()
+                    return (url: url, modified: modified ?? .distantPast)
+                }
+                if let newest = candidates.max(by: { $0.modified < $1.modified }) {
+                    return .found(newest.url)
+                }
+            } catch {
+                permissionDenied = permissionDenied || (error as? LocalLibraryReadFailure) == .permissionDenied
+            }
+        }
+        return permissionDenied ? .permissionDenied : .missing
     }
 }
 

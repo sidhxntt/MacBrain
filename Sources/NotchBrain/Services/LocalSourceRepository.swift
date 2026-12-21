@@ -892,7 +892,8 @@ actor LocalSourceRepository {
                 excerpt: String(document.text.prefix(1_500)), startOffset: 0,
                 endOffset: min(document.text.utf16.count, 1_500), pageNumber: nil,
                 score: 1 / Double(index + 1),
-                sourceURL: location.url
+                sourceURL: location.url,
+                metadata: document.metadata
             )
         }
         return EvidenceSearchResult(evidence: evidence, isLowConfidence: evidence.isEmpty)
@@ -934,7 +935,8 @@ actor LocalSourceRepository {
                 excerpt: String(document.text.prefix(1_500)), startOffset: 0,
                 endOffset: min(document.text.utf16.count, 1_500), pageNumber: nil,
                 score: 1 / Double(index + 1),
-                sourceURL: location.url
+                sourceURL: location.url,
+                metadata: document.metadata
             )
         }
         return EvidenceSearchResult(evidence: evidence, isLowConfidence: evidence.isEmpty)
@@ -945,7 +947,6 @@ actor LocalSourceRepository {
     /// eligibility and scope as search; chunks that are gone are left out.
     func citedEvidence(
         chunkIDs: [UUID],
-        limit: Int = 6,
         sourceKinds: Set<SourceConnectorKind>? = nil
     ) async -> EvidenceSearchResult {
         guard !chunkIDs.isEmpty, let database else { return .empty }
@@ -953,7 +954,6 @@ actor LocalSourceRepository {
         guard !sourceIDs.isEmpty else { return .empty }
         return (try? await HybridEvidenceRetriever(database: database).evidence(
             forChunkIDs: chunkIDs,
-            limit: limit,
             sourceIDs: sourceIDs
         )) ?? .empty
     }

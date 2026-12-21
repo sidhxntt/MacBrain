@@ -28,21 +28,3 @@ struct ContextAttachment: Identifiable, Sendable, Equatable {
     var preview: String { String(value.prefix(Self.maximumCharacters)) }
     var promptLine: String { "\(kind.title): \(preview)" }
 }
-
-struct PromptBudgetPolicy: Sendable {
-    let maximumContextCharacters: Int
-    let maximumHistoryMessages: Int
-
-    init(maximumContextCharacters: Int = 8_000, maximumHistoryMessages: Int = 8) {
-        self.maximumContextCharacters = maximumContextCharacters
-        self.maximumHistoryMessages = maximumHistoryMessages
-    }
-
-    func boundedContext(_ attachments: [ContextAttachment]) -> String {
-        String(attachments.map(\.promptLine).joined(separator: "\n").prefix(maximumContextCharacters))
-    }
-
-    func boundedHistory(_ history: [ChatMessage]) -> [ChatMessage] {
-        Array(history.suffix(maximumHistoryMessages))
-    }
-}

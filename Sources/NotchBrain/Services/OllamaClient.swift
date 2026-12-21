@@ -343,7 +343,13 @@ struct OllamaChatOptions: Encodable {
     let numContext: Int
     let numPredict: Int
 
-    static let notchBrainDefaults = Self(temperature: 0.2, numContext: 8_192, numPredict: 256)
+    /// The window and answer length come from `PromptBudgetPolicy`, which
+    /// sizes the prompt to fit them.
+    static let notchBrainDefaults = Self(
+        temperature: 0.2,
+        numContext: PromptBudgetPolicy.standard.contextWindowTokens,
+        numPredict: PromptBudgetPolicy.standard.answerTokens
+    )
 
     enum CodingKeys: String, CodingKey {
         case temperature

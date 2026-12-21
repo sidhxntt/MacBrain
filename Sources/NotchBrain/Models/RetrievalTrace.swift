@@ -58,7 +58,7 @@ struct RetrievalTrace: Equatable, Sendable {
     /// skips retrieval), so `candidates` says nothing about ranking quality.
     let retrievalRan: Bool
     /// Ranked candidates of the last retrieval stage that ran, before
-    /// per-source and budget truncation; at most `candidateLimit`. For a
+    /// per-document and budget truncation; at most `candidateLimit`. For a
     /// follow-up, chunks carried over from the previous answer that the fresh
     /// search did not rank come last.
     let candidates: [RetrievalTraceItem]

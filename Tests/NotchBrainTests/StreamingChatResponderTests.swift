@@ -259,8 +259,9 @@ final class StreamingChatResponderTests: XCTestCase {
         _ = try await collect(responder.stream(to: "Search my folder for AUDITNOTES417 and report every exact controlled fact."))
 
         let systemPrompt = try XCTUnwrap(provider.messages.first(where: { $0.role == .system })?.content)
-        XCTAssertTrue(systemPrompt.contains("BEGIN SOURCE [S1]"))
-        XCTAssertTrue(systemPrompt.contains("PROVENANCE (identifies the record; do not use it as the answer)"))
+        XCTAssertTrue(systemPrompt.contains("BEGIN SOURCE [S1] | Title: Quartz decision | Source type: folder"))
+        XCTAssertTrue(systemPrompt.contains("Reference (locates the record; not an answer): /tmp/quartz.md"))
+        XCTAssertTrue(systemPrompt.contains("the Reference line only locates the record and is not itself an answer"))
         XCTAssertTrue(systemPrompt.contains("CONTENT (the facts you must answer from)"))
         XCTAssertTrue(systemPrompt.contains("Marker: NOTESQUARTZ417"))
         XCTAssertTrue(systemPrompt.contains("A grounded answer without a bracketed citation ID will be discarded"))

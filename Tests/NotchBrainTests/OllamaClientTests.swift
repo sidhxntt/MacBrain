@@ -100,7 +100,32 @@ final class OllamaClientTests: XCTestCase {
 
         XCTAssertTrue(payload.contains("\"keep_alive\":\"30m\""))
         XCTAssertTrue(payload.contains("\"temperature\":0.2"))
-        XCTAssertTrue(payload.contains("\"num_predict\":256"))
+        XCTAssertTrue(payload.contains("\"num_predict\":1024"))
+        XCTAssertTrue(payload.contains("\"num_ctx\":8192"))
+    }
+
+    func testStreamingChatAsksForNoThinkingAndNeverSurfacesThinkingText() async throws {
+        let client = OllamaClient(baseURL: URL(string: "http://127.0.0.1:11434")!, session: mockSession())
+        let sentBody = SentBody()
+        MockOllamaURLProtocol.handler = { request in
+            sentBody.set(Self.body(of: request))
+            // A model that reasons anyway reports it in `thinking`, apart
+            // from the visible `content`.
+            return Self.response(body: """
+            {"message":{"role":"assistant","content":"","thinking":"The user wants a greeting."},"done":false}
+            {"message":{"role":"assistant","content":"Hello"},"done":true}
+            """)
+        }
+
+        var tokens: [String] = []
+        for try await token in client.streamChat(model: "qwen3:8b", messages: [.user("Hi")]) {
+            tokens.append(token)
+        }
+
+        XCTAssertEqual(tokens.joined(), "Hello")
+        let body = try XCTUnwrap(sentBody.value)
+        XCTAssertTrue(body.contains("\"think\":false"), "Thinking tokens would be spent from num_predict.")
+        XCTAssertTrue(body.contains("\"num_predict\":1024"))
     }
 
     func testServerFailureExposesActionableError() async {
@@ -153,6 +178,30 @@ final class OllamaClientTests: XCTestCase {
     private static func response(status: Int = 200, body: String) -> MockOllamaURLProtocol.Response {
         .init(status: status, body: Data(body.utf8))
     }
+
+    /// The request body as text. `URLProtocol` hands it over as a stream.
+    private static func body(of request: URLRequest) -> String? {
+        if let data = request.httpBody { return String(data: data, encoding: .utf8) }
+        guard let stream = request.httpBodyStream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4_096)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            guard count > 0 else { break }
+            data.append(buffer, count: count)
+        }
+        return String(data: data, encoding: .utf8)
+    }
+}
+
+private final class SentBody: @unchecked Sendable {
+    private let lock = NSLock()
+    private var body: String?
+
+    var value: String? { lock.withLock { body } }
+    func set(_ body: String?) { lock.withLock { self.body = body } }
 }
 
 private final class MockOllamaURLProtocol: URLProtocol, @unchecked Sendable {

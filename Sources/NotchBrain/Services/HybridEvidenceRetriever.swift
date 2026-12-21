@@ -77,12 +77,8 @@ actor HybridEvidenceRetriever {
     /// Evidence for specific chunks, in the order given, so a follow-up can be
     /// shown the source text its previous answer cited. Chunks that no longer
     /// exist or lie outside `sourceIDs` are left out. No search runs.
-    ///
-    /// - Parameter limit: Evidence slots of the search these chunks join; it
-    ///   sets the excerpt length exactly as it does for `search`.
     func evidence(
         forChunkIDs chunkIDs: [UUID],
-        limit: Int = 6,
         sourceIDs: Set<UUID>
     ) async throws -> EvidenceSearchResult {
         var seen = Set<UUID>()
@@ -97,7 +93,7 @@ actor HybridEvidenceRetriever {
         }
         return EvidenceSearchResult(
             evidence: candidates.enumerated().map { index, candidate in
-                makeEvidence(candidate, citationID: "S\(index + 1)", limit: limit)
+                makeEvidence(candidate, citationID: "S\(index + 1)")
             },
             isLowConfidence: false,
             rankedCandidates: candidates.map(traceItem)
@@ -110,16 +106,20 @@ actor HybridEvidenceRetriever {
         let selected = ranked
             .reduce(into: [Candidate]()) { selected, candidate in
                 guard selected.count < limit else { return }
-                guard selected.filter({ $0.source.id == candidate.source.id }).count < configuration.maximumEvidencePerSource else { return }
+                // The cap is per document, not per connected source: one
+                // mailbox or notes account may fill every slot, one long
+                // document may not.
+                guard selected.filter({ $0.chunk.documentID == candidate.chunk.documentID }).count < configuration.maximumEvidencePerDocument else { return }
                 guard !selected.contains(where: { $0.chunk.documentID == candidate.chunk.documentID && abs($0.chunk.startOffset - candidate.chunk.startOffset) < 160 }) else { return }
-                let excerptLimit = max(1, configuration.contextCharacterBudget / max(limit, 1))
-                let currentCharacters = selected.reduce(0) { $0 + min($1.chunk.text.count, excerptLimit) }
-                guard currentCharacters + min(candidate.chunk.text.count, excerptLimit) <= configuration.contextCharacterBudget else { return }
+                // Chunks are passed whole. One that does not fit the budget
+                // left is skipped in favour of a lower-ranked one that does.
+                let currentCharacters = selected.reduce(0) { $0 + excerpt(of: $1.chunk).count }
+                guard currentCharacters + excerpt(of: candidate.chunk).count <= configuration.contextCharacterBudget else { return }
                 selected.append(candidate)
             }
 
         let evidence = selected.enumerated().map { index, candidate in
-            makeEvidence(candidate, citationID: "S\(index + 1)", limit: limit)
+            makeEvidence(candidate, citationID: "S\(index + 1)")
         }
         return EvidenceSearchResult(
             evidence: evidence,
@@ -128,8 +128,14 @@ actor HybridEvidenceRetriever {
         )
     }
 
-    private func makeEvidence(_ candidate: Candidate, citationID: String, limit: Int) -> RetrievalEvidence {
-        let excerptLimit = max(1, configuration.contextCharacterBudget / max(limit, 1))
+    /// The chunk's whole text. Only a chunk longer than the entire budget is
+    /// cut, to the budget.
+    private func excerpt(of chunk: StoredChunk) -> Substring {
+        chunk.text.prefix(max(1, configuration.contextCharacterBudget))
+    }
+
+    private func makeEvidence(_ candidate: Candidate, citationID: String) -> RetrievalEvidence {
+        let excerpt = excerpt(of: candidate.chunk)
         let location = CitationSourceLocation.resolve(
             sourceType: candidate.source.kind,
             externalID: candidate.document.externalID,
@@ -140,12 +146,13 @@ actor HybridEvidenceRetriever {
             sourceTitle: candidate.document.title, sourceType: candidate.source.kind,
             sourcePath: location.reference,
             sourceDate: candidate.document.modifiedAt ?? candidate.document.createdAt,
-            excerpt: String(candidate.chunk.text.prefix(excerptLimit)).trimmingCharacters(in: .whitespacesAndNewlines),
+            excerpt: excerpt.trimmingCharacters(in: .whitespacesAndNewlines),
             startOffset: candidate.chunk.startOffset,
-            endOffset: candidate.chunk.startOffset + min(candidate.chunk.text.utf16.count, excerptLimit),
+            endOffset: candidate.chunk.startOffset + excerpt.utf16.count,
             pageNumber: candidate.chunk.pageNumber,
             score: candidate.score,
-            sourceURL: location.url
+            sourceURL: location.url,
+            metadata: candidate.document.metadata
         )
     }
 

@@ -17,6 +17,9 @@ struct SystemProfile: Sendable, Equatable {
     let logicalCPUCount: Int?
     let performanceCoreCount: Int?
     let efficiencyCoreCount: Int?
+    /// The moment this profile was taken. `promptContext` tells the model the
+    /// date and time from it.
+    let currentDate: Date
 
     init(
         userDisplayName: String,
@@ -34,7 +37,8 @@ struct SystemProfile: Sendable, Equatable {
         physicalCPUCount: Int? = nil,
         logicalCPUCount: Int? = nil,
         performanceCoreCount: Int? = nil,
-        efficiencyCoreCount: Int? = nil
+        efficiencyCoreCount: Int? = nil,
+        currentDate: Date = .now
     ) {
         self.userDisplayName = userDisplayName
         self.computerName = computerName
@@ -52,13 +56,35 @@ struct SystemProfile: Sendable, Equatable {
         self.logicalCPUCount = logicalCPUCount
         self.performanceCoreCount = performanceCoreCount
         self.efficiencyCoreCount = efficiencyCoreCount
+        self.currentDate = currentDate
     }
 
+    /// The time zone dates are shown in to the model.
+    var timeZone: TimeZone { TimeZone(identifier: timeZoneIdentifier) ?? .current }
+
+    /// Starts with the date so that it survives any shortening of the context.
     var promptContext: String {
         """
+        \(currentDateContext)
         Local Mac context, supplied by the user’s device: user display name: \(userDisplayName); computer: \(computerName) (\(hardwareModel)); processor: \(processor); architecture: \(architecture); memory: \(byteCount(memoryBytes)); operating system: \(operatingSystem); storage: \(byteCount(totalDiskBytes)) total, \(byteCount(availableDiskBytes)) available; locale: \(localeIdentifier); time zone: \(timeZoneIdentifier).
         \(memoryUsage?.promptContext ?? "")
         """
+    }
+
+    /// Today's date, weekday and time in the profile's time zone, with the
+    /// neighbouring days spelled out so the model does no date arithmetic for
+    /// "yesterday" and "tomorrow".
+    private var currentDateContext: String {
+        let now = PromptDate(currentDate, timeZone: timeZone)
+        let yesterday = PromptDate(
+            PromptDate.date(currentDate, addingDays: -1, in: timeZone),
+            timeZone: timeZone
+        )
+        let tomorrow = PromptDate(
+            PromptDate.date(currentDate, addingDays: 1, in: timeZone),
+            timeZone: timeZone
+        )
+        return "Current local date and time: \(now.longDate) (ISO \(now.isoDate)), \(now.time) in 24-hour time, \(now.utcOffset). Yesterday was \(yesterday.isoDate) (\(yesterday.weekday)); tomorrow is \(tomorrow.isoDate) (\(tomorrow.weekday))."
     }
 
     var liveMemoryResponse: String? {

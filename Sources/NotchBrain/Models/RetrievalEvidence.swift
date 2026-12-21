@@ -14,6 +14,9 @@ struct RetrievalEvidence: Codable, Equatable, Identifiable, Sendable {
     let pageNumber: Int?
     let score: Double
     let sourceURL: URL?
+    /// The record's metadata as its connector stored it (sender, dates,
+    /// location, …). `EvidencePromptFormatter` picks what the model is shown.
+    let metadata: [String: String]
 
     init(
         citationID: String,
@@ -27,7 +30,8 @@ struct RetrievalEvidence: Codable, Equatable, Identifiable, Sendable {
         endOffset: Int,
         pageNumber: Int?,
         score: Double,
-        sourceURL: URL? = nil
+        sourceURL: URL? = nil,
+        metadata: [String: String] = [:]
     ) {
         self.citationID = citationID
         self.chunkID = chunkID
@@ -41,13 +45,14 @@ struct RetrievalEvidence: Codable, Equatable, Identifiable, Sendable {
         self.pageNumber = pageNumber
         self.score = score
         self.sourceURL = sourceURL
+        self.metadata = metadata
     }
 }
 
 struct EvidenceSearchResult: Equatable, Sendable {
     let evidence: [RetrievalEvidence]
     let isLowConfidence: Bool
-    /// Every ranked retrieval candidate before per-source and budget
+    /// Every ranked retrieval candidate before per-document and budget
     /// truncation, best first. Identifiers and titles only; surfaced solely
     /// through an opt-in `RetrievalTraceSink`.
     var rankedCandidates: [RetrievalTraceItem] = []
@@ -87,37 +92,83 @@ struct EvidenceSearchResult: Equatable, Sendable {
             }
         )
     }
+
+    /// This result cut to what one prompt may carry: at most
+    /// `maximumEvidenceItems` items whose excerpts total at most
+    /// `maximumEvidenceCharacters`. Items stay in rank order and keep their
+    /// citation IDs. The first excerpt that does not fit keeps its beginning,
+    /// or is dropped when less than `minimumTruncatedCharacters` would remain;
+    /// everything after it is dropped.
+    ///
+    /// Retrieval over the index already selects within these bounds. This is
+    /// the guarantee for every path, applied before the evidence reaches the
+    /// prompt and the trace.
+    func fitting(_ budget: PromptBudgetPolicy = .standard) -> EvidenceSearchResult {
+        var remaining = budget.maximumEvidenceCharacters
+        var kept = [RetrievalEvidence]()
+        for item in evidence.prefix(budget.maximumEvidenceItems) {
+            if item.excerpt.count <= remaining {
+                kept.append(item)
+                remaining -= item.excerpt.count
+                continue
+            }
+            if remaining >= budget.minimumTruncatedCharacters {
+                kept.append(item.copy(excerpt: String(item.excerpt.prefix(remaining))))
+            }
+            break
+        }
+        guard kept != evidence else { return self }
+        return EvidenceSearchResult(
+            evidence: kept,
+            isLowConfidence: isLowConfidence,
+            rankedCandidates: rankedCandidates
+        )
+    }
 }
 
 private extension RetrievalEvidence {
     func renumbered(as citationID: String) -> RetrievalEvidence {
+        copy(citationID: citationID)
+    }
+
+    func copy(citationID: String? = nil, excerpt: String? = nil) -> RetrievalEvidence {
         RetrievalEvidence(
-            citationID: citationID,
+            citationID: citationID ?? self.citationID,
             chunkID: chunkID,
             sourceTitle: sourceTitle,
             sourceType: sourceType,
             sourcePath: sourcePath,
             sourceDate: sourceDate,
-            excerpt: excerpt,
+            excerpt: excerpt ?? self.excerpt,
             startOffset: startOffset,
-            endOffset: endOffset,
+            endOffset: excerpt.map { startOffset + $0.utf16.count } ?? endOffset,
             pageNumber: pageNumber,
             score: score,
-            sourceURL: sourceURL
+            sourceURL: sourceURL,
+            metadata: metadata
         )
     }
 }
 
 struct RetrievalConfiguration: Sendable, Equatable {
     var candidateLimit: Int
+    /// Characters of chunk text one result may carry. Chunks are passed whole,
+    /// so this decides how many fit, not how much of each is shown.
     var contextCharacterBudget: Int
-    var maximumEvidencePerSource: Int
+    /// Chunks one document may contribute, so a long document cannot fill the
+    /// result while any number of documents of one connected source can appear.
+    var maximumEvidencePerDocument: Int
     var lowConfidenceThreshold: Double
 
-    init(candidateLimit: Int = 16, contextCharacterBudget: Int = 6_000, maximumEvidencePerSource: Int = 2, lowConfidenceThreshold: Double = 0.35) {
+    init(
+        candidateLimit: Int = 16,
+        contextCharacterBudget: Int = PromptBudgetPolicy.standard.maximumEvidenceCharacters,
+        maximumEvidencePerDocument: Int = 2,
+        lowConfidenceThreshold: Double = 0.35
+    ) {
         self.candidateLimit = candidateLimit
         self.contextCharacterBudget = contextCharacterBudget
-        self.maximumEvidencePerSource = maximumEvidencePerSource
+        self.maximumEvidencePerDocument = maximumEvidencePerDocument
         self.lowConfidenceThreshold = lowConfidenceThreshold
     }
 }

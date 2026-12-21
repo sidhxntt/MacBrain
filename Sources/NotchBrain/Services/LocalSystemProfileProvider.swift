@@ -2,6 +2,13 @@ import Darwin
 import Foundation
 
 struct LocalSystemProfileProvider: SystemProfileProviding {
+    /// The clock the profile's date and time are read from.
+    let now: @Sendable () -> Date
+
+    init(now: @escaping @Sendable () -> Date = { Date() }) {
+        self.now = now
+    }
+
     func currentProfile() -> SystemProfile {
         let processInfo = ProcessInfo.processInfo
         let version = processInfo.operatingSystemVersion
@@ -23,7 +30,8 @@ struct LocalSystemProfileProvider: SystemProfileProviding {
             physicalCPUCount: sysctlInteger("hw.physicalcpu"),
             logicalCPUCount: sysctlInteger("hw.logicalcpu") ?? processInfo.processorCount,
             performanceCoreCount: sysctlInteger("hw.perflevel0.physicalcpu"),
-            efficiencyCoreCount: sysctlInteger("hw.perflevel1.physicalcpu")
+            efficiencyCoreCount: sysctlInteger("hw.perflevel1.physicalcpu"),
+            currentDate: now()
         )
     }
 

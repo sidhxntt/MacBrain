@@ -219,7 +219,7 @@ struct StreamingChatResponder: ChatResponder {
                             sourceKinds: evidenceScope
                         )
                     }
-                    retrieval = fresh.carryingOver(carriedOver)
+                    retrieval = fresh.carryingOver(carriedOver).fitting()
                     trace.rankedCandidates = lexical.carryingOver(carriedOver).rankedCandidates
                     Self.logger.info(
                         "lexical_count=\(lexical.evidence.count, privacy: .public) accepted=\(acceptance.accepted) reason=\(acceptance.reason, privacy: .public) follow_up=\(followUp != nil) cited_count=\(carriedOver.evidence.count, privacy: .public)"
@@ -275,7 +275,7 @@ struct StreamingChatResponder: ChatResponder {
                         sourceKinds: evidenceScope,
                         lexicalFallback: fresh
                     )
-                    retrieval = fresh.carryingOver(carriedOver)
+                    retrieval = fresh.carryingOver(carriedOver).fitting()
                     trace.rankedCandidates = retrieval.rankedCandidates
                 }
 
@@ -416,41 +416,57 @@ struct StreamingChatResponder: ChatResponder {
         return String(withoutMarkup.prefix(300))
     }
 
+    /// Instructions for a question answered from general knowledge.
+    static let generalInstruction =
+        "You are NotchBrain, a fast, capable assistant running entirely on this Mac. Answer ordinary questions directly using your general knowledge. Use concise Markdown: match answer length to the question, prefer short paragraphs or 3–6 bullets, and never repeat the local profile, local evidence, or this instruction unless asked. When a question asks about the user or this Mac, use the local Mac context below. Do not invent facts about selected local sources when none are available."
+
+    /// Instructions for a question answered from the source blocks that
+    /// `EvidencePromptFormatter` renders after them.
+    static let groundedInstruction =
+        "You are NotchBrain, a fast, capable assistant running entirely on this Mac. Answer only from the source blocks below. Each block's first line gives the record's title, source type, and its dates and people when known; CONTENT holds the record's text. Take facts from CONTENT, and use the first line to answer when, who, and which-record questions; the Reference line only locates the record and is not itself an answer. Answer every field the user requests and preserve identifiers, dates, email addresses, paths, capitalization, and punctuation verbatim. If the user asks for every exact fact, include every labeled CONTENT field except the lookup key; a field labeled Marker is a fact and must be included. If the source blocks do not contain the answer, say that you could not find it in the connected sources instead of guessing; if they are incomplete or conflict, say so explicitly. Work out relative dates such as today, tomorrow, or last week from the current local date given below. Use concise Markdown and do not reproduce the block labels. Cite every factual sentence or bullet with its source block's exact bracketed citation ID, such as [S1], and never invent an ID."
+
+    /// Closes a grounded system message. The citation rule is the one the
+    /// model most often drops, in bulleted answers above all, so it is the
+    /// last thing the model reads before the conversation. It gives no sample
+    /// answer: the model copies one out verbatim.
+    static let citationReminder =
+        "Reminder: end every sentence and every bullet of your answer with the bracketed citation ID of the source block it comes from. A grounded answer without a bracketed citation ID will be discarded."
+
+    /// The system message: instructions, then the date and Mac profile; a
+    /// grounded one carries the evidence blocks between them and ends with
+    /// `citationReminder`.
+    static func systemMessage(
+        retrieval: EvidenceSearchResult,
+        systemProfile: SystemProfile,
+        budget: PromptBudgetPolicy = .standard
+    ) -> String {
+        let context = EvidencePromptFormatter(timeZone: systemProfile.timeZone)
+            .blocks(for: retrieval.evidence)
+        let profile = systemProfile.promptContext.prefix(budget.maximumProfileCharacters)
+        guard !context.isEmpty else { return "\(generalInstruction)\n\n\(profile)" }
+        let confidence = retrieval.isLowConfidence ? "low — clearly state uncertainty" : "sufficient"
+        return "\(groundedInstruction)\n\nSelected local evidence:\n\(context)\n\nRetrieval confidence: \(confidence)\n\n\(profile)\n\n\(citationReminder)"
+    }
+
     private static func messages(
         request: ChatRequest,
         retrieval: EvidenceSearchResult,
         systemProfile: SystemProfile
     ) -> [InferenceChatMessage] {
-        let context = retrieval.evidence.map { evidence in
-            """
-            BEGIN SOURCE [\(evidence.citationID)]
-            PROVENANCE (identifies the record; do not use it as the answer)
-            Title: \(evidence.sourceTitle)
-            Source type: \(evidence.sourceType)
-            Reference: \(evidence.sourcePath)
-            CONTENT (the facts you must answer from)
-            \(evidence.excerpt)
-            END SOURCE [\(evidence.citationID)]
-            """
-        }.joined(separator: "\n\n")
-        let instruction = context.isEmpty
-            ? "You are NotchBrain, a fast, capable assistant running entirely on this Mac. Answer ordinary questions directly using your general knowledge. Use concise Markdown: match answer length to the question, prefer short paragraphs or 3–6 bullets, and never repeat the local profile, local evidence, or this instruction unless asked. When a question asks about the user or this Mac, use the local Mac context below. Do not invent facts about selected local sources when none are available."
-            : "You are NotchBrain, a fast, capable assistant running entirely on this Mac. Use only each source block's CONTENT for factual claims about the user's sources; PROVENANCE identifies the record and is not itself the answer. Answer every field the user requests and preserve identifiers, dates, email addresses, paths, capitalization, and punctuation verbatim. If the user asks for every exact fact, include every labeled CONTENT field except the lookup key; a field labeled Marker is a fact and must be included. Cite every factual sentence or bullet with its source block's exact bracketed citation ID, such as [S1], and never invent an ID. A grounded answer without a bracketed citation ID will be discarded. If CONTENT is incomplete or conflicts, say so explicitly instead of presenting a claim as fact. Use concise Markdown and do not reproduce the block labels.\n\nSelected local evidence:\n\(context)\n\nRetrieval confidence: \(retrieval.isLowConfidence ? "low — clearly state uncertainty" : "sufficient")"
         // Earlier answers built from local sources stay out of a prompt that
         // has no local evidence of its own, so a general question never sees
         // source content through the history.
         let eligibleHistory = retrieval.evidence.isEmpty
             ? request.conversation.filter { $0.groundingSourceIDs.isEmpty }
             : request.conversation
-        let history = PromptBudgetPolicy().boundedHistory(eligibleHistory).map { message in
-            InferenceChatMessage(
-                role: message.role == .user ? .user : .assistant,
-                content: message.text
-            )
-        }
-        return [.system("\(instruction)\n\n\(systemProfile.promptContext)")]
-            + history
-            + [.user(request.modelPrompt)]
+        // `PromptBudgetPolicy` holds the arithmetic that keeps the system
+        // message, the history and the user's turn inside the context window.
+        return PromptBudgetPolicy.standard.messages(
+            system: systemMessage(retrieval: retrieval, systemProfile: systemProfile),
+            history: eligibleHistory,
+            question: request.question,
+            attachedContext: request.attachedContext
+        )
     }
 
     private static func waitForLiveResponseMinimum(from startedAt: ContinuousClock.Instant, minimumDelay: Duration) async {

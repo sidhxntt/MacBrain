@@ -203,8 +203,11 @@ final class OllamaLiveIntegrationTests: XCTestCase {
             } else {
                 switch outcome.item.dimension {
                 case .facts:
+                    // A model answer may set a label in bold; the fact is
+                    // the same as rendered.
+                    let rendered = response.replacingOccurrences(of: "**", with: "")
                     for fact in fixture.expectedFacts {
-                        XCTAssertTrue(response.contains(fact), "\(outcome.item.id) omitted \(fact)")
+                        XCTAssertTrue(rendered.contains(fact), "\(outcome.item.id) omitted \(fact)")
                     }
                 case .citations, .freshness, .crossSourceIsolation:
                     XCTAssertTrue(response.contains(outcome.expectedMarker), "\(outcome.item.id) omitted \(outcome.expectedMarker)")

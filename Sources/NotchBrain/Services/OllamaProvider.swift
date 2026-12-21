@@ -32,7 +32,12 @@ struct OllamaProvider: InferenceProvider {
     }
 
     func embeddingsOnce(model: String, input: [String]) async throws -> [InferenceEmbedding] {
-        try await client.embeddings(model: model, input: input, retriesTransientFailures: false)
+        try await client.embeddings(
+            model: model,
+            input: input,
+            retriesTransientFailures: false,
+            timeout: OllamaClient.indexingEmbedTimeout
+        )
             .map(InferenceEmbedding.init(values:))
     }
 

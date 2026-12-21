@@ -123,6 +123,11 @@ actor LocalSourceCoordinator {
         await indexingJobs?.processPending(using: provider, embeddingModel: embeddingModel)
     }
 
+    /// Chunks embedded per source since launch; counters, no database query.
+    func indexingEmbeddedChunkCounts() async -> [UUID: Int] {
+        await indexingJobs?.embeddedChunkCounts() ?? [:]
+    }
+
     func cancelQueuedIndexing() async {
         await indexingJobs?.cancelProcessing()
     }

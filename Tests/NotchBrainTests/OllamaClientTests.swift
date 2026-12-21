@@ -195,6 +195,54 @@ final class OllamaClientTests: XCTestCase {
         XCTAssertEqual(attempts, 1)
     }
 
+    func testRequestThatTimesOutIsReportedAsTimedOutNotAsUnreachable() async {
+        let client = OllamaClient(
+            baseURL: URL(string: "http://127.0.0.1:11434")!,
+            session: mockSession(),
+            retryDelay: .milliseconds(1)
+        )
+        var attempts = 0
+        MockOllamaURLProtocol.handler = { _ in
+            attempts += 1
+            throw URLError(.timedOut)
+        }
+
+        do {
+            _ = try await client.embeddings(model: "nomic-embed-text", input: ["NotchBrain"], retriesTransientFailures: false)
+            XCTFail("Expected a timeout")
+        } catch let error as OllamaClientError {
+            XCTAssertEqual(error, .timedOut)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertEqual(attempts, 1)
+
+        // A refused connection is still a connection failure.
+        MockOllamaURLProtocol.handler = { _ in throw URLError(.cannotConnectToHost) }
+        do {
+            _ = try await client.embeddings(model: "nomic-embed-text", input: ["NotchBrain"], retriesTransientFailures: false)
+            XCTFail("Expected a connection failure")
+        } catch let error as OllamaClientError {
+            guard case .connection = error else { return XCTFail("Unexpected error: \(error)") }
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
+
+    func testIndexingEmbedRequestGetsTwoMinutesAndInteractiveRequestsThirtySeconds() async throws {
+        let client = OllamaClient(baseURL: URL(string: "http://127.0.0.1:11434")!, session: mockSession())
+        var timeouts: [TimeInterval] = []
+        MockOllamaURLProtocol.handler = { request in
+            timeouts.append(request.timeoutInterval)
+            return Self.response(body: #"{"embeddings":[[0.5]]}"#)
+        }
+
+        _ = try await OllamaProvider(client: client).embeddingsOnce(model: "nomic-embed-text", input: ["NotchBrain"])
+        _ = try await OllamaProvider(client: client).embeddings(model: "nomic-embed-text", input: ["NotchBrain"])
+
+        XCTAssertEqual(timeouts, [120, 30])
+    }
+
     func testEmbeddingRequestBoundsEveryInputAndKeepsItsBeginning() async throws {
         let client = OllamaClient(baseURL: URL(string: "http://127.0.0.1:11434")!, session: mockSession())
         let short = "A short passage"

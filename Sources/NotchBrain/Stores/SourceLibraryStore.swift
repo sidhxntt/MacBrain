@@ -19,7 +19,15 @@ final class SourceLibraryStore: ObservableObject {
     var embeddingProgressRefreshInterval: Duration = .seconds(2)
     /// Waits out a failure cooldown before the retry pass. Replaced in tests.
     var indexingRetrySleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
-    private var indexingTasks: [UUID: Task<Void, Never>] = [:]
+    /// The one background indexing task. A pass requested while it runs sets
+    /// `indexingPassIsRequested` instead of parking another task behind it.
+    private var indexingTask: Task<Void, Never>?
+    private var indexingPassIsRequested = false
+    /// The last full coverage count, and the job coordinator's embedded-chunk
+    /// counters read with it. Progress during a pass is this baseline plus
+    /// what the counters have gained since, so it needs no index-wide query.
+    private var embeddingCoverageBaseline: [UUID: EmbeddingCoverage] = [:]
+    private var embeddedChunkCountsAtBaseline: [UUID: Int] = [:]
     private var embeddingProgressTask: Task<Void, Never>?
     private var indexingRetryTask: Task<Void, Never>?
     private var indexingRetriesAreStopped = false
@@ -57,8 +65,14 @@ final class SourceLibraryStore: ObservableObject {
         // model is known, so the source list shows how much is vector-indexed.
         let embeddingModel = selectedEmbeddingModel?()
         async let loadedHealth = repository.sourceHealth(embeddingModel: embeddingModel)
-        records = await loadedRecords
-        indexHealthBySourceID = await loadedHealth
+        let (newRecords, health) = await (loadedRecords, loadedHealth)
+        // Read after the count: a batch stored in between is then missing from
+        // the progress shown until the next count, never counted twice.
+        let embeddedChunkCounts = await coordinator.indexingEmbeddedChunkCounts()
+        records = newRecords
+        indexHealthBySourceID = health
+        embeddingCoverageBaseline = health.compactMapValues(\.embeddingCoverage)
+        embeddedChunkCountsAtBaseline = embeddedChunkCounts
     }
 
     /// The reload used several times a second while a source syncs. It leaves
@@ -76,7 +90,7 @@ final class SourceLibraryStore: ObservableObject {
     /// Returns once every background indexing pass this store started has
     /// ended. The app never waits for this; tests do.
     func waitForBackgroundIndexing() async {
-        while let task = indexingTasks.values.first {
+        while let task = indexingTask {
             await task.value
         }
     }
@@ -451,29 +465,35 @@ final class SourceLibraryStore: ObservableObject {
     }
 
     /// Starts an indexing pass without holding up the caller or any sync
-    /// state. Passes are serialized by the job coordinator, so overlapping
-    /// starts coalesce.
+    /// state. There is one background task at most: a pass requested while it
+    /// runs is noted and run by the same task, so a long drain never collects
+    /// waiting tasks that would all reload when it ends.
     private func startBackgroundIndexing() {
         guard indexingProvider != nil, selectedEmbeddingModel != nil else { return }
-        let taskID = UUID()
-        indexingTasks[taskID] = Task { [weak self] in
-            guard let self else { return }
-            let retryAt = await self.processIndexingIfConfigured()
-            self.indexingTasks[taskID] = nil
-            if self.indexingTasks.isEmpty {
-                self.embeddingProgressTask?.cancel()
-                self.embeddingProgressTask = nil
-                self.isBuildingSemanticIndex = false
-            }
-            self.scheduleIndexingRetry(at: retryAt)
-            await self.reload()
-        }
+        indexingPassIsRequested = true
+        guard indexingTask == nil else { return }
         isBuildingSemanticIndex = true
         startEmbeddingProgressUpdates()
+        indexingTask = Task { [weak self] in
+            guard let self else { return }
+            var retryAt: Date?
+            while self.indexingPassIsRequested {
+                self.indexingPassIsRequested = false
+                retryAt = await self.processIndexingIfConfigured()
+            }
+            self.indexingTask = nil
+            self.embeddingProgressTask?.cancel()
+            self.embeddingProgressTask = nil
+            self.isBuildingSemanticIndex = false
+            self.scheduleIndexingRetry(at: retryAt)
+            // The one index-wide coverage count of the pass.
+            await self.reload()
+        }
     }
 
-    /// Re-reads the coverage counts at a modest interval while a pass runs, so
-    /// the source list shows embedding progress without any sync event.
+    /// Shows embedding progress at a modest interval while a pass runs, from
+    /// the job coordinator's counters. It runs no database query, so a chat
+    /// question never waits behind it.
     private func startEmbeddingProgressUpdates() {
         guard embeddingProgressTask == nil else { return }
         let interval = embeddingProgressRefreshInterval
@@ -481,11 +501,27 @@ final class SourceLibraryStore: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(for: interval)
                 guard !Task.isCancelled, let self else { return }
-                let health = await self.repository.sourceHealth(embeddingModel: self.selectedEmbeddingModel?())
+                let embeddedChunkCounts = await self.coordinator.indexingEmbeddedChunkCounts()
                 guard !Task.isCancelled else { return }
-                self.indexHealthBySourceID = health
+                self.showEmbeddingProgress(embeddedChunkCounts)
             }
         }
+    }
+
+    private func showEmbeddingProgress(_ embeddedChunkCounts: [UUID: Int]) {
+        var health = indexHealthBySourceID
+        for (sourceID, baseline) in embeddingCoverageBaseline {
+            let embeddedSinceBaseline = (embeddedChunkCounts[sourceID] ?? 0)
+                - (embeddedChunkCountsAtBaseline[sourceID] ?? 0)
+            guard embeddedSinceBaseline > 0 else { continue }
+            var coverage = baseline
+            coverage.embeddedChunkCount = min(
+                baseline.liveChunkCount,
+                baseline.embeddedChunkCount + embeddedSinceBaseline
+            )
+            health[sourceID]?.embeddingCoverage = coverage
+        }
+        if health != indexHealthBySourceID { indexHealthBySourceID = health }
     }
 
     /// Embedding work that failed waits out a cooldown in the job coordinator.

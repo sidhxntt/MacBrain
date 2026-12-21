@@ -17,6 +17,13 @@ import OSLog
 /// rest of the source is embedded. Only Ollama being unreachable, the model
 /// being missing, or the model failing on a fixed harmless input stops the
 /// embedding work of a pass.
+///
+/// A batch that times out is handled the same way once the fixed input shows
+/// Ollama is still answering, and the batches after it are made smaller, so a
+/// slow machine finds the size it can embed inside the request timeout.
+///
+/// A long job does not hold up the rest: every `batchesBeforeYield` batches it
+/// steps aside if other index work is open, and continues after that work.
 actor IndexingJobCoordinator {
     struct Configuration: Sendable {
         /// Chunks sent in one `/api/embed` request.
@@ -26,6 +33,13 @@ actor IndexingJobCoordinator {
         /// Attempts for each part of a given-up batch while it is being split
         /// to find the input the model cannot embed.
         var maximumBisectionAttempts = 2
+        /// Attempts on a batch whose request times out. Each one waits out
+        /// the whole request timeout, so there are fewer of them.
+        var maximumTimeoutAttempts = 2
+        /// Batches one job embeds before it checks whether other index work
+        /// is open and, if so, steps aside until the next pass. At 32 chunks a
+        /// batch this is about 2,000 chunks.
+        var batchesBeforeYield = 64
         /// Delay before the second attempt; doubles for each further attempt.
         var initialRetryDelay: Duration = .seconds(2)
         var maximumRetryDelay: Duration = .seconds(60)
@@ -62,6 +76,11 @@ actor IndexingJobCoordinator {
     private var latestRequest: DrainRequest?
     private var sourceRetryNotBefore: [UUID: Date] = [:]
     private var embeddingResumeNotBefore: Date?
+    /// The batch size the last job ended on, when timeouts made it smaller
+    /// than the configured one. Slowness belongs to the machine, not to one
+    /// job, so later jobs in this process start from it.
+    private var learnedEmbeddingBatchSize: Int?
+    private var embeddedChunkCountBySource: [UUID: Int] = [:]
 
     init(database: NotchBrainDatabase) {
         self.init(database: database, configuration: Configuration())
@@ -141,6 +160,12 @@ actor IndexingJobCoordinator {
         }
     }
 
+    /// Chunks embedded per source since this process started. The jobs keep
+    /// these counts anyway, so reading progress costs no database query.
+    func embeddedChunkCounts() -> [UUID: Int] {
+        embeddedChunkCountBySource
+    }
+
     /// The earliest end of a failure cooldown, if any work is waiting on one.
     private var nextRetryDate: Date? {
         (Array(sourceRetryNotBefore.values) + [embeddingResumeNotBefore].compactMap { $0 }).min()
@@ -193,6 +218,11 @@ actor IndexingJobCoordinator {
                 switch outcome {
                 case .finished:
                     break
+                case .yielded:
+                    // The jobs still in this pass run now; the next pass picks
+                    // up the yielded job, and anything queued meanwhile, with
+                    // the yielded job last.
+                    rerunRequested = true
                 case .paused:
                     return
                 case .failed(let stopsEmbeddingPass):
@@ -217,7 +247,8 @@ actor IndexingJobCoordinator {
             job: queuedJob,
             provider: provider,
             embeddingModel: embeddingModel,
-            indexIdentifier: indexIdentifier
+            indexIdentifier: indexIdentifier,
+            batchSize: max(1, min(configuration.embeddingBatchSize, learnedEmbeddingBatchSize ?? .max))
         )
         guard await sourceExists(run.job.sourceID) else {
             await cancelForMissingSource(run.job)
@@ -225,11 +256,12 @@ actor IndexingJobCoordinator {
         }
         run.job.state = .processing
         run.job.attempts += 1
-        run.job.detail = "Embedding chunks in batches of \(configuration.embeddingBatchSize)."
+        run.job.detail = "Embedding chunks in batches of \(run.batchSize)."
         run.job.updatedAt = now()
         guard await checkpoint(run.job) else { return .finished }
 
         var cursor: UUID?
+        var batchesSinceYieldCheck = 0
         while true {
             guard !Task.isCancelled else { return await pause(run) }
 
@@ -239,7 +271,7 @@ actor IndexingJobCoordinator {
                     sourceID: run.job.sourceID,
                     indexIdentifier: indexIdentifier,
                     afterChunkID: cursor,
-                    limit: configuration.embeddingBatchSize,
+                    limit: run.batchSize,
                     now: now()
                 )
             } catch {
@@ -250,10 +282,25 @@ actor IndexingJobCoordinator {
             }
             guard let lastItem = batch.last else { break }
 
-            switch await embed(batch, attemptLimit: configuration.maximumEmbeddingAttempts, run: &run) {
+            let batchSizeBefore = run.batchSize
+            switch await embed(batch, policy: firstTryPolicy, isSplitPart: false, run: &run) {
             case .done:
                 // Every chunk of the batch is now stored or set aside.
                 cursor = lastItem.chunkID
+                if run.timedOutChunkWasSetAside {
+                    // One chunk was the reason for the timeouts, not the size
+                    // of the batch.
+                    run.batchSize = batchSizeBefore
+                    run.timedOutChunkWasSetAside = false
+                }
+                if run.batchSize < configuration.embeddingBatchSize {
+                    learnedEmbeddingBatchSize = run.batchSize
+                }
+                batchesSinceYieldCheck += 1
+                if batchesSinceYieldCheck >= configuration.batchesBeforeYield {
+                    batchesSinceYieldCheck = 0
+                    if await otherIndexWorkIsOpen(besides: run.job) { return await yield(run) }
+                }
             case .paused:
                 return await pause(run)
             case .stopped(let stop):
@@ -288,10 +335,11 @@ actor IndexingJobCoordinator {
     /// embed stands alone, so it costs only itself.
     private func embed(
         _ items: [EmbeddingWorkItem],
-        attemptLimit: Int,
+        policy: EmbeddingAttemptPolicy,
+        isSplitPart: Bool,
         run: inout EmbeddingRun
     ) async -> EmbeddingRangeResult {
-        switch await store(items, attemptLimit: attemptLimit, run: &run) {
+        switch await store(items, policy: policy, run: &run) {
         case .stored:
             return .done
         case .paused:
@@ -301,14 +349,82 @@ actor IndexingJobCoordinator {
             guard items.count > 1 else {
                 return await setAsideIfModelWorks(items[0], run: &run)
             }
+            if failure.kind == .timedOut {
+                if !isSplitPart {
+                    // A timeout is either this batch (too much for the
+                    // machine, or one input the runner hangs on) or Ollama
+                    // itself hanging. One small request tells them apart
+                    // before any chunk is tried on its own.
+                    switch await vectors(for: [Self.modelCheckInput], policy: oncePolicy, run: &run) {
+                    case .paused:
+                        return .paused
+                    case .failed(let checkFailure):
+                        return .stopped(EmbeddingStop(failure: checkFailure, stopsEmbeddingPass: true))
+                    case .vectors:
+                        break
+                    }
+                }
+                // The split is sticky: the batches after this one start at
+                // the size about to be tried, not at the size that timed out.
+                run.batchSize = min(run.batchSize, max(1, items.count / 2))
+            }
             let middle = items.count / 2
             for half in [Array(items[..<middle]), Array(items[middle...])] {
                 guard !Task.isCancelled else { return .paused }
-                let result = await embed(half, attemptLimit: configuration.maximumBisectionAttempts, run: &run)
+                let result = await embed(half, policy: splitPartPolicy, isSplitPart: true, run: &run)
                 guard case .done = result else { return result }
             }
             return .done
         }
+    }
+
+    private var firstTryPolicy: EmbeddingAttemptPolicy {
+        EmbeddingAttemptPolicy(
+            attempts: configuration.maximumEmbeddingAttempts,
+            timeoutAttempts: configuration.maximumTimeoutAttempts
+        )
+    }
+
+    /// The whole batch was already retried, so its parts get fewer attempts,
+    /// and a part that times out is not waited out twice.
+    private var splitPartPolicy: EmbeddingAttemptPolicy {
+        EmbeddingAttemptPolicy(attempts: configuration.maximumBisectionAttempts, timeoutAttempts: 1)
+    }
+
+    private var oncePolicy: EmbeddingAttemptPolicy {
+        EmbeddingAttemptPolicy(attempts: 1, timeoutAttempts: 1)
+    }
+
+    /// Whether index work other than this job could run now: any open graph
+    /// job, an open embedding job of another source that is not waiting out a
+    /// cooldown, or a source whose cooldown has ended (the next pass re-queues
+    /// it). Another embedding job of the same source would only do this job's
+    /// work, so it is no reason to step aside.
+    private func otherIndexWorkIsOpen(besides job: IndexingJob) async -> Bool {
+        let checkedAt = now()
+        if sourceRetryNotBefore.contains(where: { $0.key != job.sourceID && $0.value <= checkedAt }) {
+            return true
+        }
+        let sourcesToIgnore = Set(sourceRetryNotBefore.keys).union([job.sourceID])
+        let openJobCount = try? await database.openIndexingJobCount(
+            excluding: job.id,
+            ignoringEmbeddingJobsOf: sourcesToIgnore
+        )
+        return (openJobCount ?? 0) > 0
+    }
+
+    /// Steps aside for other open index work. The job stays open with a fresh
+    /// `updated_at`, so the next pass runs it after everything else.
+    private func yield(_ run: EmbeddingRun) async -> EmbeddingJobOutcome {
+        var job = run.job
+        job.state = .pending
+        // Stepping aside is not a try: the count stays at the tries that
+        // started or retried the work.
+        job.attempts = max(0, job.attempts - 1)
+        job.detail = "Embedded \(run.embeddedCount) chunks, then made way for other index work; continues in the next pass."
+        job.updatedAt = now()
+        _ = await checkpoint(job)
+        return .yielded
     }
 
     /// One chunk failed on its own. A crashed or broken model fails every
@@ -318,11 +434,7 @@ actor IndexingJobCoordinator {
         _ item: EmbeddingWorkItem,
         run: inout EmbeddingRun
     ) async -> EmbeddingRangeResult {
-        switch await vectors(
-            for: [Self.modelCheckInput],
-            attemptLimit: configuration.maximumEmbeddingAttempts,
-            run: &run
-        ) {
+        switch await vectors(for: [Self.modelCheckInput], policy: firstTryPolicy, run: &run) {
         case .paused:
             return .paused
         case .failed(let failure):
@@ -333,7 +445,7 @@ actor IndexingJobCoordinator {
             break
         }
 
-        switch await store([item], attemptLimit: 1, run: &run) {
+        switch await store([item], policy: oncePolicy, run: &run) {
         case .stored:
             return .done
         case .paused:
@@ -357,6 +469,7 @@ actor IndexingJobCoordinator {
             }
             run.skippedCount += 1
             run.skippedInARow += 1
+            if failure.kind == .timedOut { run.timedOutChunkWasSetAside = true }
             guard run.skippedInARow < configuration.maximumSkippedChunksInARow else {
                 return .stopped(EmbeddingStop(failure: failure, stopsEmbeddingPass: false))
             }
@@ -368,11 +481,11 @@ actor IndexingJobCoordinator {
     /// durable progress a crash or relaunch resumes from.
     private func store(
         _ items: [EmbeddingWorkItem],
-        attemptLimit: Int,
+        policy: EmbeddingAttemptPolicy,
         run: inout EmbeddingRun
     ) async -> EmbeddingStoreResult {
         let vectors: [InferenceEmbedding]
-        switch await self.vectors(for: items.map(\.text), attemptLimit: attemptLimit, run: &run) {
+        switch await self.vectors(for: items.map(\.text), policy: policy, run: &run) {
         case .vectors(let received): vectors = received
         case .paused: return .paused
         case .failed(let failure): return .failed(failure)
@@ -389,6 +502,7 @@ actor IndexingJobCoordinator {
                 }
             )
             run.embeddedCount += storedCount
+            embeddedChunkCountBySource[run.job.sourceID, default: 0] += storedCount
             if storedCount > 0 { run.skippedInARow = 0 }
         } catch {
             return .failed(EmbeddingAttemptFailure(kind: .storage, description: error.localizedDescription))
@@ -404,7 +518,7 @@ actor IndexingJobCoordinator {
     /// calls the provider, and it sends one request at a time.
     private func vectors(
         for texts: [String],
-        attemptLimit: Int,
+        policy: EmbeddingAttemptPolicy,
         run: inout EmbeddingRun
     ) async -> EmbeddingRequestResult {
         var failedAttempts = 0
@@ -423,6 +537,9 @@ actor IndexingJobCoordinator {
                 let kind = EmbeddingFailure(error)
                 if kind == .cancelled || Task.isCancelled { return .paused }
                 failedAttempts += 1
+                let attemptLimit = kind == .timedOut
+                    ? min(policy.attempts, policy.timeoutAttempts)
+                    : policy.attempts
                 guard kind.isRetryable, failedAttempts < attemptLimit else {
                     return .failed(EmbeddingAttemptFailure(kind: kind, description: error.localizedDescription))
                 }
@@ -542,6 +659,8 @@ private struct DrainRequest: Sendable {
 
 private enum EmbeddingJobOutcome {
     case finished
+    /// Stepped aside for other open index work; still has chunks to embed.
+    case yielded
     case paused
     case failed(stopsEmbeddingPass: Bool)
 }
@@ -552,9 +671,19 @@ private struct EmbeddingRun {
     let provider: any InferenceProvider
     let embeddingModel: String
     let indexIdentifier: String
+    /// Chunks per request. Halved when a batch times out and its parts do not.
+    var batchSize: Int
     var embeddedCount = 0
     var skippedCount = 0
     var skippedInARow = 0
+    var timedOutChunkWasSetAside = false
+}
+
+/// How often one request is tried before it counts as failed.
+private struct EmbeddingAttemptPolicy {
+    let attempts: Int
+    /// A timeout already took the whole request timeout, so it gets fewer.
+    let timeoutAttempts: Int
 }
 
 private struct EmbeddingAttemptFailure {
@@ -612,10 +741,13 @@ private struct IncompleteEmbeddingBatch: LocalizedError {
 /// What an embed failure means for the retry policy.
 private enum EmbeddingFailure: Equatable {
     case cancelled
-    /// No HTTP response: Ollama is not running or the request timed out.
-    /// Retry with backoff; if it persists, every other source would fail the
-    /// same way.
+    /// No connection: Ollama is not running. Retry with backoff; if it
+    /// persists, every other source would fail the same way.
     case unreachable
+    /// Ollama took the request and did not answer in time. Retry once; then
+    /// the fixed model check decides between a hung Ollama (stop the pass)
+    /// and this batch (split it, and make later batches smaller).
+    case timedOut
     /// 404: the embedding model is not installed. Retrying cannot help.
     case modelUnavailable
     /// Another 4xx: Ollama refused this request. Retrying cannot help; the
@@ -638,7 +770,8 @@ private enum EmbeddingFailure: Equatable {
         } else if let clientError = error as? OllamaClientError {
             switch clientError {
             case .cancelled: self = .cancelled
-            case .connection, .timedOut: self = .unreachable
+            case .connection: self = .unreachable
+            case .timedOut: self = .timedOut
             case .malformedResponse: self = .serverFault
             case .server(let status, _):
                 if status == 404 {
@@ -656,7 +789,7 @@ private enum EmbeddingFailure: Equatable {
 
     var isRetryable: Bool {
         switch self {
-        case .unreachable, .serverFault, .unknown: true
+        case .unreachable, .timedOut, .serverFault, .unknown: true
         case .cancelled, .modelUnavailable, .rejected, .storage: false
         }
     }
@@ -666,7 +799,7 @@ private enum EmbeddingFailure: Equatable {
     var stopsEmbeddingPass: Bool {
         switch self {
         case .unreachable, .modelUnavailable: true
-        case .cancelled, .rejected, .serverFault, .storage, .unknown: false
+        case .cancelled, .timedOut, .rejected, .serverFault, .storage, .unknown: false
         }
     }
 
@@ -674,6 +807,7 @@ private enum EmbeddingFailure: Equatable {
         switch self {
         case .cancelled: "cancelled"
         case .unreachable: "unreachable"
+        case .timedOut: "timed-out"
         case .modelUnavailable: "model-unavailable"
         case .rejected: "rejected"
         case .serverFault: "server-fault"

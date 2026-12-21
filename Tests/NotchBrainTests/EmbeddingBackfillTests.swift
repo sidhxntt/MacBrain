@@ -430,6 +430,145 @@ struct EmbeddingBackfillTests {
     }
 
     @Test(.timeLimit(.minutes(1)))
+    func batchThatTimesOutIsSplitAndLaterBatchesStaySmaller() async throws {
+        let fixture = try EmbeddingFixture()
+        let sourceID = try await fixture.seedSource(chunkCount: 100)
+        let delays = DelayLog()
+        let coordinator = IndexingJobCoordinator(
+            database: fixture.database,
+            configuration: .init(),
+            sleep: { await delays.record($0) }
+        )
+        // A machine that cannot embed 32 chunks inside the request timeout,
+        // but can embed 16.
+        let provider = ScriptedEmbeddingProvider { _, input in
+            if input.count > 16 { throw OllamaClientError.timedOut }
+        }
+
+        let retryAt = await coordinator.processPending(using: provider, embeddingModel: Self.model)
+
+        // Two attempts at 32, the model check, then the batch as two halves,
+        // and every batch after it at 16.
+        #expect(await provider.log.batchSizes == [32, 32, 1, 16, 16, 16, 16, 16, 16, 4])
+        #expect(await delays.delays == [.seconds(2)])
+        #expect(try await fixture.coverage(sourceID) == EmbeddingCoverage(embeddedChunkCount: 100, liveChunkCount: 100))
+        #expect(try await fixture.embeddingJobs(sourceID).map(\.state) == [.completed])
+        #expect(retryAt == nil)
+
+        // The next job in this process starts at the size that worked.
+        let nextSourceID = try await fixture.seedSource(chunkCount: 40)
+        await coordinator.processPending(using: provider, embeddingModel: Self.model)
+        #expect(await provider.log.batchSizes.suffix(3) == [16, 16, 8])
+        #expect(try await fixture.coverage(nextSourceID)?.missingChunkCount == 0)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func chunkThatTimesOutAloneIsSetAsideAndTheRestEmbedAtFullSize() async throws {
+        let fixture = try EmbeddingFixture()
+        let sourceID = try await fixture.seedSource(chunkCount: 40, poisonedChunkIndexes: [7])
+        let coordinator = IndexingJobCoordinator(database: fixture.database, configuration: .init(), sleep: { _ in })
+        // The runner hangs on one input. Everything else, including the model
+        // check, is answered.
+        let provider = ScriptedEmbeddingProvider.failingOn(EmbeddingFixture.poisonMarker) {
+            OllamaClientError.timedOut
+        }
+
+        let retryAt = await coordinator.processPending(using: provider, embeddingModel: Self.model)
+
+        #expect(try await fixture.coverage(sourceID) == EmbeddingCoverage(
+            embeddedChunkCount: 39,
+            liveChunkCount: 40,
+            skippedChunkCount: 1
+        ))
+        #expect(try await fixture.embeddingJobs(sourceID).map(\.state) == [.completed])
+        #expect(retryAt == nil)
+        // A whole batch that times out is waited out twice, a part of it once,
+        // and the lone chunk once more after the model check.
+        let poisonRequests = await provider.log.requests(containing: EmbeddingFixture.poisonMarker)
+        #expect(poisonRequests.count(where: { $0.count == poisonRequests[0].count }) == 2)
+        #expect(poisonRequests.count(where: { $0.count == 1 }) <= 3)
+
+        // One chunk was the cause, not the batch size: the next job is not
+        // slowed down to single chunks.
+        let nextSourceID = try await fixture.seedSource(chunkCount: 32)
+        await coordinator.processPending(using: provider, embeddingModel: Self.model)
+        #expect(await provider.log.batchSizes.last == 32)
+        #expect(try await fixture.coverage(nextSourceID)?.missingChunkCount == 0)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func ollamaThatHangsStopsThePassAndBlamesNoChunk() async throws {
+        let fixture = try EmbeddingFixture()
+        let sourceID = try await fixture.seedSource(chunkCount: 40)
+        let clock = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 1_800_000_000))
+        let coordinator = IndexingJobCoordinator(
+            database: fixture.database,
+            configuration: .init(),
+            sleep: { _ in },
+            now: { clock.withLock { $0 } }
+        )
+        let hung = ScriptedEmbeddingProvider { _, _ in throw OllamaClientError.timedOut }
+
+        let retryAt = await coordinator.processPending(using: hung, embeddingModel: Self.model)
+
+        // Two attempts on the batch and one model check: three requests, no
+        // split, nothing set aside.
+        #expect(await hung.log.batchSizes == [32, 32, 1])
+        #expect(try await fixture.coverage(sourceID) == EmbeddingCoverage(embeddedChunkCount: 0, liveChunkCount: 40))
+        #expect(try await fixture.embeddingJobs(sourceID).map(\.state) == [.failed])
+        #expect(retryAt == clock.withLock { $0 }.addingTimeInterval(240))
+
+        // All embedding work waits for the cooldown.
+        let secondSourceID = try await fixture.seedSource(chunkCount: 3)
+        await coordinator.processPending(using: hung, embeddingModel: Self.model)
+        #expect(await hung.log.batchSizes.count == 3)
+
+        // When Ollama answers again, batches are full size: a hang taught
+        // nothing about what the machine can embed.
+        let healthy = ScriptedEmbeddingProvider()
+        clock.withLock { $0 = $0.addingTimeInterval(241) }
+        await coordinator.processPending(using: healthy, embeddingModel: Self.model)
+        #expect(await healthy.log.batchSizes.sorted() == [3, 8, 32])
+        #expect(try await fixture.coverage(sourceID)?.missingChunkCount == 0)
+        #expect(try await fixture.coverage(secondSourceID)?.missingChunkCount == 0)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func longJobStepsAsideSoALaterSmallJobCompletesFirst() async throws {
+        let fixture = try EmbeddingFixture()
+        let largeSourceID = try await fixture.seedSource(chunkCount: 200, textTag: "LARGE")
+        let smallSourceID = try await fixture.seedSource(chunkCount: 5, textTag: "SMALL")
+        var configuration = IndexingJobCoordinator.Configuration()
+        configuration.batchesBeforeYield = 2
+        let coordinator = IndexingJobCoordinator(database: fixture.database, configuration: configuration)
+        // The large source was synced first, the small one after it.
+        await coordinator.enqueue(sourceID: largeSourceID, changedChunkIDs: [UUID()])
+        try await Task.sleep(for: .milliseconds(5))
+        await coordinator.enqueue(sourceID: smallSourceID, changedChunkIDs: [UUID()])
+        let provider = ScriptedEmbeddingProvider()
+
+        await coordinator.processPending(using: provider, embeddingModel: Self.model)
+
+        // Two batches of the large job, then the small job, then the rest of
+        // the large job without another stop (nothing else is open by then).
+        let order = await provider.log.requests.compactMap { $0.first?.split(separator: " ").first.map(String.init) }
+        #expect(order == ["LARGE", "LARGE", "SMALL", "LARGE", "LARGE", "LARGE", "LARGE", "LARGE"])
+        let largeJob = try #require(try await fixture.embeddingJobs(largeSourceID).first)
+        let smallJob = try #require(try await fixture.embeddingJobs(smallSourceID).first)
+        #expect(largeJob.state == .completed)
+        #expect(smallJob.state == .completed)
+        #expect(smallJob.updatedAt < largeJob.updatedAt)
+        // Stepping aside is not counted as a try.
+        #expect(largeJob.attempts == 1)
+        #expect(try await fixture.coverage(largeSourceID) == EmbeddingCoverage(embeddedChunkCount: 200, liveChunkCount: 200))
+        // Graph jobs do not wait for the large job either: all are done.
+        let allJobs = try await fixture.database.indexingJobs(sourceID: largeSourceID)
+            + fixture.database.indexingJobs(sourceID: smallSourceID)
+        #expect(allJobs.count == 4)
+        #expect(allJobs.allSatisfy { $0.state == .completed })
+    }
+
+    @Test(.timeLimit(.minutes(1)))
     func sourceThatFailedRunsAfterSourcesThatHaveNotBeenTried() async throws {
         let fixture = try EmbeddingFixture()
         let failedSourceID = try await fixture.seedSource(chunkCount: 5, textTag: "FAILED-FIRST")
@@ -680,6 +819,52 @@ struct EmbeddingCoverageWiringTests {
         #expect(await provider.log.batchSizes == [3, 3])
         let embeddingJobs = try await fixture.database.indexingJobs(sourceID: record.id).filter { $0.kind == .embedding }
         #expect(embeddingJobs.map(\.state) == [.completed])
+    }
+
+    /// At 560,000 chunks one coverage count takes a quarter of a second on the
+    /// database that chat retrieval also uses. Refresh cycles during a long
+    /// pass must not queue up counts for its end, and showing progress must
+    /// not count at all.
+    @MainActor
+    @Test(.timeLimit(.minutes(1)))
+    func refreshCyclesAndProgressDuringALongPassAddNoCoverageCounts() async throws {
+        let gate = RequestGate()
+        let provider = ScriptedEmbeddingProvider { call, _ in await gate.wait(forRequest: call) }
+        let fixture = try await StoreFixture(provider: provider)
+        let record = try await fixture.coordinator.create(kind: .appleNotes, displayName: "Notes", configuration: .init())
+        await fixture.connector.setNoteCount(40)
+        _ = try await fixture.coordinator.sync(id: record.id)
+        let store = fixture.makeStore()
+        store.embeddingProgressRefreshInterval = .milliseconds(10)
+        await store.reload()
+
+        // A refresh cycle starts the pass, whose first request is held.
+        await store.handleRefreshEvent(.succeeded(record.id, 40))
+        try await gate.waitUntilRequestArrives(1)
+        // Five more cycles complete while the pass is still running. Each
+        // reloads the store once, which is the count an explicit reload makes.
+        for _ in 0..<5 {
+            await store.handleRefreshEvent(.succeeded(record.id, 40))
+        }
+        let countsBeforeProgress = await fixture.database.embeddingCoverageQueryCount
+
+        // Progress moves on the job coordinator's counters, with no count.
+        await gate.open(request: 1)
+        try await gate.waitUntilRequestArrives(2)
+        while store.indexHealthBySourceID[record.id]?.embeddingCoverage
+            != EmbeddingCoverage(embeddedChunkCount: 32, liveChunkCount: 40) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(await fixture.database.embeddingCoverageQueryCount == countsBeforeProgress)
+
+        // The pass ends with exactly one count, not one per cycle that passed.
+        await gate.open(request: 2)
+        await store.waitForBackgroundIndexing()
+        #expect(await fixture.database.embeddingCoverageQueryCount == countsBeforeProgress + 1)
+        #expect(await provider.log.batchSizes == [32, 8])
+        #expect(store.indexHealthBySourceID[record.id]?.embeddingCoverage
+            == EmbeddingCoverage(embeddedChunkCount: 40, liveChunkCount: 40))
     }
 
     @MainActor

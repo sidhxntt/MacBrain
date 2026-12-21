@@ -31,6 +31,9 @@ actor NotchBrainDatabase: VectorStore {
     private let logger = Logger(subsystem: "com.macbrain.app", category: "connector-index")
     private let connection: SQLiteConnection
     private(set) var schemaVersion = 0
+    /// How many times `embeddingCoverage` has run. That count is proportional
+    /// to the whole index, so tests hold its callers to "once per pass".
+    private(set) var embeddingCoverageQueryCount = 0
 
     init() throws {
         try self.init(url: NotchBrainDatabase.defaultURL())
@@ -968,6 +971,21 @@ actor NotchBrainDatabase: VectorStore {
         ).map(IndexingJob.init(row:))
     }
 
+    /// Open jobs other than `jobID`, not counting the embedding jobs of
+    /// `sourceIDs`. A long embedding job asks this to decide whether to step
+    /// aside; it reads no chunk lists.
+    func openIndexingJobCount(excluding jobID: UUID, ignoringEmbeddingJobsOf sourceIDs: Set<UUID>) throws -> Int {
+        try ensureMigrated()
+        let orderedSourceIDs = sourceIDs.sorted { $0.uuidString < $1.uuidString }
+        let ignoredSources = orderedSourceIDs.isEmpty
+            ? ""
+            : " AND NOT (kind = 'embedding' AND source_id IN (\(Array(repeating: "?", count: orderedSourceIDs.count).joined(separator: ","))))"
+        return try connection.integer(
+            "SELECT COUNT(*) FROM indexing_jobs WHERE state IN ('pending', 'processing') AND id != ?\(ignoredSources)",
+            [.text(jobID.uuidString)] + orderedSourceIDs.map { .text($0.uuidString) }
+        )
+    }
+
     /// Updates a job's mutable progress fields without re-encoding its chunk
     /// list, so a long embedding job can checkpoint after every batch.
     func saveProgress(of job: IndexingJob) throws {
@@ -987,6 +1005,7 @@ actor NotchBrainDatabase: VectorStore {
     /// counts as missing. Runs entirely on covering indexes (migration 14).
     func embeddingCoverage(indexIdentifier: String) throws -> [UUID: EmbeddingCoverage] {
         try ensureMigrated()
+        embeddingCoverageQueryCount += 1
         let rows = try connection.rows(
             """
             SELECT c.source_id AS source_id, COUNT(*) AS live_count, COUNT(e.chunk_id) AS embedded_count

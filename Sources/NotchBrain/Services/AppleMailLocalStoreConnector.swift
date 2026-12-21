@@ -4,16 +4,8 @@ import os
 /// One mailbox row of Mail's Envelope Index, classified from its URL
 /// (for example `imap://ACCOUNT-UUID/%5BGmail%5D/All%20Mail`).
 struct MailMailbox: Equatable, Sendable {
-    enum Kind: String, Sendable {
+    enum Kind: String, CaseIterable, Sendable {
         case inbox, sent, archive, user, trash, junk, drafts
-
-        /// Trash, junk and drafts are left out of the index.
-        var isIndexed: Bool {
-            switch self {
-            case .inbox, .sent, .archive, .user: true
-            case .trash, .junk, .drafts: false
-            }
-        }
 
         /// Which copy to keep when one message sits in several mailboxes.
         fileprivate var preference: Int {
@@ -34,9 +26,15 @@ struct MailMailbox: Equatable, Sendable {
     let pathComponents: [String]
     let kind: Kind
 
-    private static let trashNames: Set<String> = ["trash", "bin", "deleted", "deleted messages", "deleted items"]
+    // Names as they appear in mailbox URLs: the IMAP special-use folders of
+    // iCloud, Gmail ("[Gmail]/Bin", "[Gmail]/Spam", "[Gmail]/All Mail"),
+    // Exchange ("Deleted Items", "Junk E-mail", "Sent Items") and Yahoo
+    // ("Bulk Mail"). Matching is by whole path component, lowercased.
+    private static let trashNames: Set<String> = [
+        "trash", "bin", "deleted", "deleted messages", "deleted items", "deleted mail",
+    ]
     private static let junkNames: Set<String> = [
-        "junk", "spam", "junk e-mail", "junk email", "junk mail", "bulk", "bulk mail",
+        "junk", "spam", "junk e-mail", "junk email", "junk mail", "bulk", "bulk mail", "bulk e-mail",
     ]
     private static let draftNames: Set<String> = ["drafts", "draft"]
     private static let sentNames: Set<String> = ["sent", "sent messages", "sent items", "sent mail"]
@@ -53,7 +51,7 @@ struct MailMailbox: Equatable, Sendable {
         pathComponents = segments.dropFirst().map { $0.removingPercentEncoding ?? $0 }
 
         let lowered = pathComponents.map { $0.lowercased() }
-        // A mailbox nested inside Trash, Junk or Drafts is excluded with its parent.
+        // A mailbox nested inside Trash, Junk or Drafts is treated as its parent.
         if lowered.contains(where: Self.trashNames.contains) {
             kind = .trash
         } else if lowered.contains(where: Self.junkNames.contains) {
@@ -78,53 +76,98 @@ struct MailMailbox: Equatable, Sendable {
     }
 }
 
-/// Counts for one Mail sync. Holds no message content, so it is safe to log.
+/// Which mailboxes are indexed. One value, so changing the policy is one line.
+struct MailboxPolicy: Equatable, Sendable {
+    /// Mailbox kinds whose mail is left out of the index.
+    var excludedKinds: Set<MailMailbox.Kind>
+
+    /// Junk and Drafts are left out. Trash is indexed and labelled as Trash,
+    /// because for some stores it is where nearly all the mail is.
+    static let standard = MailboxPolicy(excludedKinds: [.junk, .drafts])
+
+    func indexes(_ kind: MailMailbox.Kind) -> Bool {
+        !excludedKinds.contains(kind)
+    }
+}
+
+/// Counts for one Mail sync. Holds no message content, names or paths, so it is safe to log.
 struct AppleMailScanSummary: Equatable, Sendable {
-    /// Messages in indexed mailboxes, after the newest-first cap and de-duplication.
+    /// Every row of the Envelope Index `messages` table.
+    var envelopeRows = 0
+    /// Rows left out because Mail has flagged them deleted (expunged).
+    var excludedDeletedFlag = 0
+    /// Rows left out because their mailbox row is missing, so their placement is unknown.
+    var excludedUnknownMailbox = 0
+    /// Remaining rows by the kind of mailbox they are in, indexed or not.
+    var rowsByMailboxKind: [MailMailbox.Kind: Int] = [:]
+    /// Rows left out by the mailbox policy, by kind.
+    var excludedByMailboxKind: [MailMailbox.Kind: Int] = [:]
+    /// Rows left out because they are older than the newest-first cap.
+    var skippedBeyondLimit = 0
+    /// Rows folded into another row with the same Message-ID header.
+    var collapsedCopies = 0
+    /// Messages to index: rows in indexed mailboxes after the cap and after folding copies.
     var eligibleMessages = 0
+    /// Documents in the index once this scan is committed.
+    var indexedMessages = 0
     /// Documents rebuilt by this scan.
     var rebuiltMessages = 0
     var fullBodies = 0
     var partialBodies = 0
-    /// Messages indexed from Mail's preview because no message file is stored locally.
+    /// Messages indexed from Mail's preview because no message text could be read.
     var previewOnly = 0
-    /// Messages with neither a local file nor a preview; indexed from headers only.
+    /// Messages with neither readable text nor a preview; indexed from headers only.
     var headersOnly = 0
-    /// Message files that exist but could not be read or parsed.
+    /// Message files that exist but could not be read, for any reason.
     var unreadableFiles = 0
-    /// Messages left out because they are in Trash, Junk or Drafts.
-    var skippedExcludedMailboxes = 0
-    /// Messages left out because they are older than the newest-first cap.
-    var skippedBeyondLimit = 0
-    /// Messages still waiting for a later sync because this scan ran out of time.
+    /// The part of `unreadableFiles` that macOS refused.
+    var permissionDeniedFiles = 0
+    /// Folder or file lookups that macOS refused.
+    var permissionDeniedLookups = 0
+    /// Mailboxes whose folder in the Mail store could not be found or listed.
+    var unresolvedMailboxes = 0
+    /// Messages still waiting for a later sync because this scan reached its budget.
     var pendingMessages = 0
+    var elapsedMilliseconds = 0
+
+    /// Messages left out by the mailbox policy, all kinds together.
+    var skippedExcludedMailboxes: Int { excludedByMailboxKind.values.reduce(0, +) }
 }
 
 /// Reads Apple Mail's local store: the Envelope Index for headers and mailbox
 /// placement, and the `.emlx` files for message bodies.
 ///
-/// Every sync reconciles the whole envelope (cheap) so deleted and trashed
-/// mail leaves the index, but only reads message files for mail that is new
-/// or changed since the previous sync.
+/// Every sync reconciles the whole envelope (cheap) so mail that is deleted
+/// or moved to an excluded mailbox leaves the index, but only reads message
+/// files for mail that is new or changed since the previous sync.
 struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
     struct Options: Sendable {
         /// Newest messages kept, so recent mail is always present.
         var messageLimit = 20_000
+        var mailboxPolicy = MailboxPolicy.standard
         var bodyLimit = MailMessageParser.defaultBodyLimit
         /// Bytes read from one message file. Text parts precede attachments.
         var maximumMessageFileBytes = 4 * 1024 * 1024
         /// A scan that runs longer stops rebuilding and resumes at the next
         /// sync, so a first sync of a large store cannot hit the sync timeout.
         var scanTimeBudget: Duration = .seconds(70)
-        var maximumRebuiltMessagesPerScan = Int.max
+        /// Bounds on what one scan hands to the index, and so on its memory:
+        /// whichever is reached first ends the scan, and the next sync continues.
+        var maximumRebuiltMessagesPerScan = 2_000
+        var maximumRebuiltTextBytesPerScan = 64 * 1024 * 1024
         /// Zone for date text; nil uses the system zone.
         var timeZone: TimeZone?
 
         init() {}
     }
 
+    /// The source is reported as needing permission only when this many
+    /// message files were refused in one scan and none could be read. A few
+    /// refused files (wrong ownership after a restore) are just unreadable.
+    static let systematicDenialThreshold = 20
+
     /// Bump when the document format changes, to rebuild every document.
-    static let stateFormatVersion = 1
+    static let stateFormatVersion = 2
     private static let sourceName = "Apple Mail"
     private static let logger = Logger(subsystem: "com.macbrain.app", category: "connectors")
 
@@ -149,11 +192,31 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
 
     func scan(record: ConnectorRecord) async throws -> FileBackedSyncResult {
         let outcome = try scanReportingSummary(record: record)
-        let summary = outcome.summary
-        Self.logger.notice(
-            "Mail scan: eligible \(summary.eligibleMessages, privacy: .public), rebuilt \(summary.rebuiltMessages, privacy: .public), full \(summary.fullBodies, privacy: .public), partial \(summary.partialBodies, privacy: .public), preview \(summary.previewOnly, privacy: .public), headers_only \(summary.headersOnly, privacy: .public), unreadable \(summary.unreadableFiles, privacy: .public), skipped_excluded_mailboxes \(summary.skippedExcludedMailboxes, privacy: .public), skipped_beyond_limit \(summary.skippedBeyondLimit, privacy: .public), pending \(summary.pendingMessages, privacy: .public)"
-        )
+        Self.logger.notice("\(Self.logLine(for: outcome.summary), privacy: .public)")
         return outcome.result
+    }
+
+    /// The diagnostic line for one scan: counts only, no content, names or paths.
+    static func logLine(for summary: AppleMailScanSummary) -> String {
+        func rows(_ kind: MailMailbox.Kind) -> Int { summary.rowsByMailboxKind[kind] ?? 0 }
+        func excluded(_ kind: MailMailbox.Kind) -> Int { summary.excludedByMailboxKind[kind] ?? 0 }
+        return [
+            "Mail scan: envelope_rows \(summary.envelopeRows)",
+            "rows_inbox \(rows(.inbox))", "rows_sent \(rows(.sent))", "rows_archive \(rows(.archive))",
+            "rows_user \(rows(.user))", "rows_trash \(rows(.trash))", "rows_junk \(rows(.junk))",
+            "rows_drafts \(rows(.drafts))",
+            "excluded_trash \(excluded(.trash))", "excluded_junk \(excluded(.junk))",
+            "excluded_drafts \(excluded(.drafts))", "excluded_deleted_flag \(summary.excludedDeletedFlag)",
+            "excluded_unknown_mailbox \(summary.excludedUnknownMailbox)",
+            "beyond_limit \(summary.skippedBeyondLimit)", "collapsed_copies \(summary.collapsedCopies)",
+            "eligible \(summary.eligibleMessages)", "indexed \(summary.indexedMessages)",
+            "rebuilt \(summary.rebuiltMessages)", "full \(summary.fullBodies)",
+            "partial \(summary.partialBodies)", "preview \(summary.previewOnly)",
+            "headers_only \(summary.headersOnly)", "unreadable_files \(summary.unreadableFiles)",
+            "denied_files \(summary.permissionDeniedFiles)", "denied_lookups \(summary.permissionDeniedLookups)",
+            "unresolved_mailboxes \(summary.unresolvedMailboxes)", "pending \(summary.pendingMessages)",
+            "elapsed_ms \(summary.elapsedMilliseconds)",
+        ].joined(separator: ", ")
     }
 
     /// `scan` plus the counts it logs.
@@ -163,7 +226,8 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
         guard let databaseURL = databaseLocator() else {
             throw ConnectorError.sourceUnavailable("Apple Mail’s local index is unavailable on this Mac.")
         }
-        let deadline = ContinuousClock.now.advanced(by: options.scanTimeBudget)
+        let startedAt = ContinuousClock.now
+        let deadline = startedAt.advanced(by: options.scanTimeBudget)
         let timeZone = options.timeZone ?? .current
         let previousState = LibrarySyncState(
             fileFingerprints: record.configuration.fileFingerprints,
@@ -174,29 +238,47 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
         let storeRootURL = databaseURL.deletingLastPathComponent().deletingLastPathComponent()
         let rebuildCap = max(0, options.maximumRebuiltMessagesPerScan)
         let messageLimit = options.messageLimit
+        let policy = options.mailboxPolicy
 
-        // One open of the Envelope Index: read the envelope, decide which
-        // messages need rebuilding, and fetch recipients for just those.
+        // One open of the Envelope Index and one read transaction, so the
+        // rows and the counts describe the same moment: read the envelope,
+        // decide which messages need rebuilding, fetch recipients for those.
         let plan: ScanPlan
         do {
             plan = try LocalSQLiteAccess.withDatabase(at: databaseURL, options: sqliteOptions) { connection in
-                let envelope = try MailEnvelopeReader.snapshot(connection, messageLimit: messageLimit)
+                try connection.forEachRow("BEGIN") { _ in }
+                defer { try? connection.forEachRow("ROLLBACK") { _ in } }
+
+                let envelope = try MailEnvelopeReader.snapshot(connection, messageLimit: messageLimit, policy: policy)
                 var files = MailMessageFileLocator(rootURL: storeRootURL)
                 var plan = ScanPlan(envelope: envelope)
                 // The fingerprint covers the envelope values and which message
                 // file exists, so a body that arrives later (or a partial
                 // download that completes) rebuilds the document, and nothing else does.
                 for item in envelope.items {
-                    let file = try files.file(for: item)
+                    let file = files.file(for: item)
                     let fingerprint = Self.fingerprint(of: item, file: file)
-                    if let stored = previousState.entry(forKey: item.externalID),
-                       stored.matches(fingerprint: fingerprint)
-                    {
-                        plan.unchanged.append((item.externalID, stored))
+                    let stored = previousState.entry(forKey: item.externalID)
+                    if let stored, stored.matches(fingerprint: fingerprint) {
+                        if stored.needsRetry {
+                            // Indexed from a fallback because its file could not be read: try again.
+                            plan.pending.append(
+                                PendingMessage(item: item, file: file, fingerprint: fingerprint, retrying: stored)
+                            )
+                        } else {
+                            plan.unchanged.append((item.externalID, stored))
+                            if let file, plan.readablePathSamples.count < 5 {
+                                plan.readablePathSamples.append(file.path)
+                            }
+                        }
                     } else {
-                        plan.pending.append(PendingMessage(item: item, file: file, fingerprint: fingerprint))
+                        plan.pending.append(
+                            PendingMessage(item: item, file: file, fingerprint: fingerprint, retrying: nil)
+                        )
                     }
                 }
+                plan.permissionDeniedLookups = files.permissionDeniedLookups
+                plan.unresolvedMailboxes = files.unresolvedMailboxCount
                 let rebuildLimit = min(plan.pending.count, rebuildCap)
                 if envelope.hasRecipients, rebuildLimit > 0 {
                     plan.recipients = try MailEnvelopeReader.recipients(
@@ -216,9 +298,16 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
         let rebuildLimit = min(pending.count, rebuildCap)
 
         var summary = AppleMailScanSummary()
-        summary.eligibleMessages = envelope.items.count
-        summary.skippedExcludedMailboxes = envelope.excludedMessageCount
+        summary.envelopeRows = envelope.totalRows
+        summary.excludedDeletedFlag = envelope.deletedFlagRows
+        summary.excludedUnknownMailbox = envelope.unknownMailboxRows
+        summary.rowsByMailboxKind = envelope.rowsByMailboxKind
+        summary.excludedByMailboxKind = envelope.rowsByMailboxKind.filter { !policy.indexes($0.key) && $0.value > 0 }
         summary.skippedBeyondLimit = envelope.messagesBeyondLimit
+        summary.collapsedCopies = envelope.collapsedCopies
+        summary.eligibleMessages = envelope.items.count
+        summary.permissionDeniedLookups = plan.permissionDeniedLookups
+        summary.unresolvedMailboxes = plan.unresolvedMailboxes
 
         var newState = LibrarySyncState(formatVersion: Self.stateFormatVersion)
         var presentExternalIDs: [String] = []
@@ -228,19 +317,40 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
             presentExternalIDs.append(externalID)
         }
 
-        // Rebuild newest first, within the time budget.
+        // Rebuild newest first, within the time, count and size budgets.
         var documents: [ConnectorDocument] = []
-        documents.reserveCapacity(rebuildLimit)
+        documents.reserveCapacity(min(rebuildLimit, 4_096))
+        var processed = 0
+        var rebuiltTextBytes = 0
+        var successfulReads = 0
         for candidate in pending.prefix(rebuildLimit) {
             try Task.checkCancellation()
-            if !documents.isEmpty, ContinuousClock.now >= deadline { break }
-            let loaded: MailLoadedBody
-            do {
-                loaded = try loadBody(for: candidate.file)
-            } catch let failure as LocalLibraryReadFailure {
-                throw Self.connectorError(for: failure)
+            if processed > 0,
+               ContinuousClock.now >= deadline || rebuiltTextBytes >= options.maximumRebuiltTextBytesPerScan
+            {
+                break
             }
+            processed += 1
             let item = candidate.item
+            let loaded = loadBody(for: candidate.file)
+            switch loaded.outcome {
+            case .read:
+                successfulReads += 1
+            case .permissionDenied:
+                summary.unreadableFiles += 1
+                summary.permissionDeniedFiles += 1
+            case .unreadable:
+                summary.unreadableFiles += 1
+            case .noFile:
+                break
+            }
+            if let stored = candidate.retrying, loaded.outcome.isFailure {
+                // Still unreadable: the document indexed from the fallback stands as it is.
+                newState.setEntry(stored, forKey: item.externalID)
+                presentExternalIDs.append(item.externalID)
+                continue
+            }
+
             let status = Self.status(for: loaded, summary: item.primary.summary)
             switch status {
             case .full: summary.fullBodies += 1
@@ -248,26 +358,36 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
             case .preview: summary.previewOnly += 1
             case .none: summary.headersOnly += 1
             }
-            if loaded.wasUnreadable { summary.unreadableFiles += 1 }
-            documents.append(
-                Self.document(
-                    connectorID: record.id,
-                    item: item,
-                    recipients: recipients[item.primary.rowID] ?? [],
-                    content: loaded.content,
-                    status: status,
-                    timeZone: timeZone
-                )
+            let document = Self.document(
+                connectorID: record.id,
+                item: item,
+                recipients: recipients[item.primary.rowID] ?? [],
+                content: loaded.content,
+                status: status,
+                timeZone: timeZone
             )
+            rebuiltTextBytes += document.text.utf8.count
+            documents.append(document)
+            // A failed read is remembered as "retry", not as final, so the
+            // body is picked up once the file can be read.
             newState.setEntry(
-                LibrarySyncState.Entry(fingerprint: candidate.fingerprint, status: status.rawValue),
+                LibrarySyncState.Entry(fingerprint: candidate.fingerprint, needsRetry: loaded.outcome.isFailure),
                 forKey: item.externalID
             )
             presentExternalIDs.append(item.externalID)
         }
 
-        // Messages this scan had no time for keep their previous document, if any.
-        for candidate in pending.dropFirst(documents.count) {
+        // A handful of refused files is an oddity; every file refused means
+        // the app has lost access to the store.
+        if summary.permissionDeniedFiles >= Self.systematicDenialThreshold, successfulReads == 0,
+           !plan.readablePathSamples.contains(where: Self.canRead)
+        {
+            throw LocalLibraryReadFailure.permissionDenied.connectorError(source: Self.sourceName)
+        }
+
+        // Messages this scan did not reach keep their previous document, if
+        // any: the index never shrinks while it is being rebuilt.
+        for candidate in pending.dropFirst(processed) {
             summary.pendingMessages += 1
             if let stored = previousState.entry(forKey: candidate.item.externalID) {
                 newState.setEntry(stored, forKey: candidate.item.externalID)
@@ -275,6 +395,10 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
             }
         }
         summary.rebuiltMessages = documents.count
+        summary.indexedMessages = presentExternalIDs.count
+        let elapsed = ContinuousClock.now - startedAt
+        summary.elapsedMilliseconds = Int(elapsed.components.seconds) * 1_000
+            + Int(elapsed.components.attoseconds / 1_000_000_000_000_000)
 
         return (
             FileBackedSyncResult(
@@ -293,6 +417,11 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
         var unchanged: [(externalID: String, entry: LibrarySyncState.Entry)] = []
         var pending: [PendingMessage] = []
         var recipients: [Int64: [MailRecipient]] = [:]
+        /// A few message files that were read by an earlier sync, to tell a
+        /// store that has become unreadable from a few unreadable files.
+        var readablePathSamples: [String] = []
+        var permissionDeniedLookups = 0
+        var unresolvedMailboxes = 0
 
         init(envelope: MailEnvelopeSnapshot) {
             self.envelope = envelope
@@ -314,6 +443,8 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
         let item: MailEnvelopeItem
         let file: MailMessageFile?
         let fingerprint: UInt64
+        /// The stored entry when the document exists and only its file read is being retried.
+        let retrying: LibrarySyncState.Entry?
     }
 
     private static func fingerprint(of item: MailEnvelopeItem, file: MailMessageFile?) -> UInt64 {
@@ -323,8 +454,14 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
         return hasher.value
     }
 
-    private func loadBody(for file: MailMessageFile?) throws -> MailLoadedBody {
-        guard let file else { return MailLoadedBody(content: nil, isPartial: false, wasUnreadable: false) }
+    private static func canRead(_ path: String) -> Bool {
+        (try? LocalLibraryFileReader.prefix(ofFileAtPath: path, maximumBytes: 1)) != nil
+    }
+
+    /// Reads and parses a message file. A file that cannot be read is an
+    /// outcome, not an error: the message is then indexed from its preview.
+    private func loadBody(for file: MailMessageFile?) -> MailLoadedBody {
+        guard let file else { return MailLoadedBody(content: nil, isPartial: false, outcome: .noFile) }
         do {
             let data = try LocalLibraryFileReader.prefix(
                 ofFileAtPath: file.path,
@@ -334,16 +471,15 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
                 MailMessageParser.messageData(fromEMLX: data),
                 bodyLimit: options.bodyLimit
             )
-            return MailLoadedBody(content: content, isPartial: file.isPartial, wasUnreadable: false)
+            return MailLoadedBody(content: content, isPartial: file.isPartial, outcome: .read)
         } catch LocalLibraryReadFailure.permissionDenied {
-            // Without Full Disk Access every file fails the same way; report
-            // the source as needing permission rather than indexing previews.
-            throw LocalLibraryReadFailure.permissionDenied
+            return MailLoadedBody(content: nil, isPartial: false, outcome: .permissionDenied)
         } catch LocalLibraryReadFailure.missing {
-            // Mail moved or removed the file between the lookup and the read.
-            return MailLoadedBody(content: nil, isPartial: false, wasUnreadable: false)
+            // Mail moved or removed the file between the lookup and the read;
+            // the next sync sees that through the fingerprint.
+            return MailLoadedBody(content: nil, isPartial: false, outcome: .noFile)
         } catch {
-            return MailLoadedBody(content: nil, isPartial: false, wasUnreadable: true)
+            return MailLoadedBody(content: nil, isPartial: false, outcome: .unreadable)
         }
     }
 
@@ -389,15 +525,23 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
         if let receivedParts {
             lines.append("Date: \(receivedParts.longDate) \(receivedParts.clockTime) (\(receivedParts.iso8601))")
         }
-        lines.append("Mailbox: \(row.mailbox.name)")
-        lines.append("")
+        // Trash is indexed, so the text says so and an answer can too.
+        lines.append(
+            row.mailbox.kind == .trash
+                ? "Mailbox: \(row.mailbox.name) (this email is in the Trash)"
+                : "Mailbox: \(row.mailbox.name)"
+        )
         switch status {
         case .full, .partial:
+            lines.append("")
             lines.append(content?.body ?? "")
         case .preview:
+            lines.append("")
             lines.append(row.summary)
         case .none:
-            lines.append("No message text is stored on this Mac for this email.")
+            // Headers only. `content: headers` in the metadata records that;
+            // a placeholder sentence would only add noise to the index.
+            break
         }
 
         var metadata: [String: String] = [
@@ -433,16 +577,16 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
     }
 }
 
-/// How much of a message's text the index holds. Stored as the sync-state status.
-enum MailBodyStatus: UInt8, Sendable {
+/// How much of a message's text the index holds.
+enum MailBodyStatus: Sendable {
     /// Neither a message file nor a preview.
-    case none = 0
+    case none
     /// Mail's preview only.
-    case preview = 1
+    case preview
     /// A partially downloaded message file.
-    case partial = 2
+    case partial
     /// The complete message file.
-    case full = 3
+    case full
 
     var metadataValue: String {
         switch self {
@@ -472,9 +616,18 @@ struct MailRecipient: Equatable, Sendable {
 }
 
 private struct MailLoadedBody {
+    enum Outcome {
+        case read
+        case noFile
+        case permissionDenied
+        case unreadable
+
+        var isFailure: Bool { self == .permissionDenied || self == .unreadable }
+    }
+
     let content: MailMessageContent?
     let isPartial: Bool
-    let wasUnreadable: Bool
+    let outcome: Outcome
 }
 
 /// One `messages` row of the Envelope Index with its joined values.
@@ -519,8 +672,17 @@ struct MailEnvelopeSnapshot: Sendable {
     var items: [MailEnvelopeItem]
     var hasRecipients: Bool
     var recipientSchema: MailEnvelopeReader.RecipientSchema
-    var excludedMessageCount: Int
+    /// Every row of `messages`.
+    var totalRows: Int
+    /// Rows Mail has flagged deleted.
+    var deletedFlagRows: Int
+    /// Rows whose mailbox row is missing.
+    var unknownMailboxRows: Int
+    /// The other rows by mailbox kind, whether indexed or not.
+    var rowsByMailboxKind: [MailMailbox.Kind: Int]
     var messagesBeyondLimit: Int
+    /// Rows folded into another row with the same Message-ID header.
+    var collapsedCopies: Int
 }
 
 /// Queries the Envelope Index. Mail's schema changes between macOS releases,
@@ -533,7 +695,11 @@ enum MailEnvelopeReader {
         var hasComment = false
     }
 
-    static func snapshot(_ connection: LocalSQLiteConnection, messageLimit: Int) throws -> MailEnvelopeSnapshot {
+    static func snapshot(
+        _ connection: LocalSQLiteConnection,
+        messageLimit: Int,
+        policy: MailboxPolicy = .standard
+    ) throws -> MailEnvelopeSnapshot {
         let messages = try columns(of: "messages", connection)
         guard !messages.isEmpty else {
             // Not an Envelope Index this version understands.
@@ -613,17 +779,14 @@ enum MailEnvelopeReader {
                 mailboxes[rowID] = MailMailbox(url: row.text(1))
             }
         }
-        let indexedIDs = mailboxes.filter { $0.value.kind.isIndexed }.keys.sorted()
-        let excludedIDs = mailboxes.filter { !$0.value.kind.isIndexed }.keys.sorted()
+        let indexedIDs = mailboxes.filter { policy.indexes($0.value.kind) }.keys.sorted()
 
         var conditions: [String] = []
         if messages.contains("deleted") { conditions.append("COALESCE(m.deleted, 0) = 0") }
         var indexedConditions = conditions
-        var excludedConditions = conditions
         if filtersByMailbox {
             // A message whose mailbox row is gone has no known placement; keep it out.
             indexedConditions.append("m.mailbox IN (\(indexedIDs.map(String.init).joined(separator: ",")))")
-            excludedConditions.append("m.mailbox IN (\(excludedIDs.map(String.init).joined(separator: ",")))")
         }
         func whereClause(_ conditions: [String]) -> String {
             conditions.isEmpty ? "" : "WHERE " + conditions.joined(separator: " AND ")
@@ -663,6 +826,7 @@ enum MailEnvelopeReader {
             )
         }
 
+        // Counts for the scan summary, from the same read transaction as the rows.
         func count(_ conditions: [String]) throws -> Int {
             var value = 0
             try connection.forEachRow("SELECT count(*) FROM messages m \(whereClause(conditions))") { row in
@@ -670,11 +834,30 @@ enum MailEnvelopeReader {
             }
             return value
         }
-        let indexedTotal = try count(indexedConditions)
-        let excludedTotal = filtersByMailbox ? try count(excludedConditions) : 0
+        let totalRows = try count([])
+        let liveRows = try count(conditions)
+        var rowsByMailboxKind: [MailMailbox.Kind: Int] = [:]
+        var unknownMailboxRows = 0
+        if filtersByMailbox {
+            try connection.forEachRow(
+                "SELECT COALESCE(m.mailbox, 0), count(*) FROM messages m \(whereClause(conditions)) GROUP BY 1"
+            ) { row in
+                let rowCount = Int(row.text(1)) ?? 0
+                if let mailbox = Int64(row.text(0)).flatMap({ mailboxes[$0] }) {
+                    rowsByMailboxKind[mailbox.kind, default: 0] += rowCount
+                } else {
+                    unknownMailboxRows += rowCount
+                }
+            }
+        } else {
+            // No mailbox information: every live row is indexed as an ordinary mailbox.
+            rowsByMailboxKind[.user] = liveRows
+        }
+        let indexedTotal = rowsByMailboxKind.filter { policy.indexes($0.key) }.values.reduce(0, +)
+        let groupedItems = items(from: rows)
 
         return MailEnvelopeSnapshot(
-            items: items(from: rows),
+            items: groupedItems,
             hasRecipients: recipientColumns.contains("message") && recipientColumns.contains("address")
                 && addresses.contains("address"),
             recipientSchema: RecipientSchema(
@@ -682,8 +865,12 @@ enum MailEnvelopeReader {
                 hasPosition: recipientColumns.contains("position"),
                 hasComment: addresses.contains("comment")
             ),
-            excludedMessageCount: excludedTotal,
-            messagesBeyondLimit: max(0, indexedTotal - rows.count)
+            totalRows: totalRows,
+            deletedFlagRows: max(0, totalRows - liveRows),
+            unknownMailboxRows: unknownMailboxRows,
+            rowsByMailboxKind: rowsByMailboxKind,
+            messagesBeyondLimit: max(0, indexedTotal - rows.count),
+            collapsedCopies: rows.count - groupedItems.count
         )
     }
 
@@ -768,9 +955,10 @@ enum MailEnvelopeReader {
         return targets
     }
 
-    /// Envelope dates are Unix epoch seconds; zero and NULL mean "unknown".
+    /// Envelope dates are Unix epoch seconds; zero and NULL mean "unknown",
+    /// and so does a corrupt value outside the years a date can be shown in.
     private static func date(fromEpochSeconds text: String) -> Date? {
-        guard let seconds = Double(text), seconds > 0 else { return nil }
+        guard let seconds = Double(text), seconds > 0, seconds < 253_402_300_800 else { return nil }
         return Date(timeIntervalSince1970: seconds)
     }
 }
@@ -790,8 +978,15 @@ struct MailMessageFile: Equatable, Sendable {
 /// Each mailbox folder is listed once per scan to find its store folder; no
 /// other directory is enumerated. Paths are built as strings because this
 /// runs for every message on every sync.
+///
+/// A folder or file that macOS will not show is treated as not found and
+/// counted: the message is indexed from its preview, and the source keeps working.
 struct MailMessageFileLocator {
     let rootURL: URL
+    /// Lookups that macOS refused (a mailbox folder listing or a file check).
+    private(set) var permissionDeniedLookups = 0
+    /// Mailboxes whose folder could not be found or listed.
+    private(set) var unresolvedMailboxCount = 0
     /// Paths of the folders that hold a mailbox's `Data` folder, by mailbox URL.
     private var storeFoldersByMailboxURL: [String: [String]] = [:]
 
@@ -799,21 +994,20 @@ struct MailMessageFileLocator {
         self.rootURL = rootURL
     }
 
-    /// The file of the first copy of the message that has one. Throws
-    /// `LocalLibraryReadFailure.permissionDenied` when macOS refuses the lookup.
-    mutating func file(for item: MailEnvelopeItem) throws -> MailMessageFile? {
+    /// The file of the first copy of the message that has one.
+    mutating func file(for item: MailEnvelopeItem) -> MailMessageFile? {
         var partial: MailMessageFile?
         for row in item.rows {
-            guard let file = try file(mailbox: row.mailbox, rowID: row.rowID) else { continue }
+            guard let file = file(mailbox: row.mailbox, rowID: row.rowID) else { continue }
             if !file.isPartial { return file }
             partial = partial ?? file
         }
         return partial
     }
 
-    mutating func file(mailbox: MailMailbox, rowID: Int64) throws -> MailMessageFile? {
+    mutating func file(mailbox: MailMailbox, rowID: Int64) -> MailMessageFile? {
         guard rowID > 0 else { return nil }
-        let stores = try storeFolders(for: mailbox)
+        let stores = storeFolders(for: mailbox)
         guard !stores.isEmpty else { return nil }
         let digitPaths = Self.digitFolders(for: rowID).map { $0.isEmpty ? "" : $0.joined(separator: "/") + "/" }
         var partial: MailMessageFile?
@@ -821,12 +1015,10 @@ struct MailMessageFileLocator {
             for digits in digitPaths {
                 let prefix = "\(store)/Data/\(digits)Messages/\(rowID)"
                 let full = prefix + ".emlx"
-                if try LocalLibraryFileReader.exists(atPath: full) { return MailMessageFile(path: full, isPartial: false) }
+                if exists(full) { return MailMessageFile(path: full, isPartial: false) }
                 if partial == nil {
                     let candidate = prefix + ".partial.emlx"
-                    if try LocalLibraryFileReader.exists(atPath: candidate) {
-                        partial = MailMessageFile(path: candidate, isPartial: true)
-                    }
+                    if exists(candidate) { partial = MailMessageFile(path: candidate, isPartial: true) }
                 }
             }
         }
@@ -845,14 +1037,27 @@ struct MailMessageFileLocator {
             : [leastSignificantFirst, mostSignificantFirst]
     }
 
-    private mutating func storeFolders(for mailbox: MailMailbox) throws -> [String] {
+    private mutating func exists(_ path: String) -> Bool {
+        switch LocalLibraryFileReader.presence(atPath: path) {
+        case .present:
+            return true
+        case .missing:
+            return false
+        case .permissionDenied:
+            permissionDeniedLookups += 1
+            return false
+        }
+    }
+
+    private mutating func storeFolders(for mailbox: MailMailbox) -> [String] {
         if let cached = storeFoldersByMailboxURL[mailbox.url] { return cached }
-        let folders = try resolveStoreFolders(for: mailbox)
+        let folders = resolveStoreFolders(for: mailbox)
         storeFoldersByMailboxURL[mailbox.url] = folders
+        if folders.isEmpty, !mailbox.url.isEmpty { unresolvedMailboxCount += 1 }
         return folders
     }
 
-    private func resolveStoreFolders(for mailbox: MailMailbox) throws -> [String] {
+    private mutating func resolveStoreFolders(for mailbox: MailMailbox) -> [String] {
         // Never let a mailbox name walk out of the Mail store.
         let components = [mailbox.account] + mailbox.pathComponents
         guard !mailbox.account.isEmpty, !mailbox.pathComponents.isEmpty,
@@ -867,7 +1072,8 @@ struct MailMessageFileLocator {
         do {
             entries = try LocalLibraryFile.entryNames(inDirectory: mailboxFolder)
         } catch LocalLibraryReadFailure.permissionDenied {
-            throw LocalLibraryReadFailure.permissionDenied
+            permissionDeniedLookups += 1
+            return []
         } catch {
             return []
         }
@@ -876,9 +1082,7 @@ struct MailMessageFileLocator {
         if entries.contains("Data") { folders.append(mailboxPath) }
         for entry in entries.sorted() where !entry.hasPrefix(".") && !entry.hasSuffix(".mbox") && entry != "Data" {
             let candidate = "\(mailboxPath)/\(entry)"
-            if try LocalLibraryFileReader.exists(atPath: candidate + "/Data") {
-                folders.append(candidate)
-            }
+            if exists(candidate + "/Data") { folders.append(candidate) }
         }
         return folders
     }

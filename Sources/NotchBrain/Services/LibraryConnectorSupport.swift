@@ -35,32 +35,47 @@ struct StableHasher: Sendable {
 /// already indexed, so the next sync rebuilds only what changed and can still
 /// tell which items disappeared.
 ///
-/// Each item keeps a 30-bit content fingerprint and a 2-bit status. The state
+/// Each item keeps a 30-bit content fingerprint and two flags. The state
 /// is persisted through `SourceConnectorConfiguration.fileFingerprints`, which
 /// the coordinator saves together with the verified generation, so the state
 /// never runs ahead of the committed index. It is packed into one string
 /// because connector records are decoded on every question.
+///
+/// When the stored state was written by another format version, its keys are
+/// kept as presence-only entries: they never match a fingerprint, so every
+/// document is rebuilt, but a document that a budgeted scan has not reached
+/// yet stays in the index instead of disappearing until a later sync. State
+/// that is lost altogether cannot do that: the index then holds only what
+/// each scan has rebuilt so far, and catches up over the following syncs.
 struct LibrarySyncState: Equatable, Sendable {
     struct Entry: Equatable, Sendable {
         /// Fingerprint of the item's content, truncated to 30 bits.
         let fingerprint: UInt32
-        /// Connector-defined status in the range 0...3.
-        let status: UInt8
+        /// The item was indexed from a fallback because its content could not
+        /// be read; the next sync tries again without re-indexing it meanwhile.
+        let needsRetry: Bool
+        /// Carried over from another format version: proves the item is in
+        /// the index, and never matches a fingerprint.
+        let isPresenceOnly: Bool
 
-        init(fingerprint: UInt64, status: UInt8 = 0) {
+        init(fingerprint: UInt64, needsRetry: Bool = false) {
             self.fingerprint = UInt32(truncatingIfNeeded: fingerprint) & 0x3FFF_FFFF
-            self.status = status & 0b11
+            self.needsRetry = needsRetry
+            isPresenceOnly = false
         }
 
-        fileprivate init(packed: UInt32) {
+        fileprivate init(packed: UInt32, forcePresenceOnly: Bool) {
             fingerprint = packed >> 2
-            status = UInt8(packed & 0b11)
+            needsRetry = packed & 0b01 != 0
+            isPresenceOnly = forcePresenceOnly || packed & 0b10 != 0
         }
 
-        fileprivate var packed: UInt32 { fingerprint << 2 | UInt32(status) }
+        fileprivate var packed: UInt32 {
+            fingerprint << 2 | (isPresenceOnly ? 0b10 : 0) | (needsRetry ? 0b01 : 0)
+        }
 
         func matches(fingerprint other: UInt64) -> Bool {
-            fingerprint == UInt32(truncatingIfNeeded: other) & 0x3FFF_FFFF
+            !isPresenceOnly && fingerprint == UInt32(truncatingIfNeeded: other) & 0x3FFF_FFFF
         }
     }
 
@@ -68,8 +83,8 @@ struct LibrarySyncState: Equatable, Sendable {
     private static let attributePrefix = "attribute:"
     private static let itemsPrefix = "items:"
 
-    /// Bumped by a connector when its document format changes; stored state
-    /// with another version is discarded, which rebuilds every document.
+    /// Bumped by a connector when its document format changes; entries stored
+    /// under another version become presence-only, which rebuilds every document.
     let formatVersion: Int
     var attributes: [String: String] = [:]
     private(set) var entries: [UInt64: Entry] = [:]
@@ -78,13 +93,12 @@ struct LibrarySyncState: Equatable, Sendable {
         self.formatVersion = formatVersion
     }
 
-    /// Restores the state saved by an earlier sync. Anything unexpected reads
+    /// Restores the state saved by an earlier sync. Anything malformed reads
     /// as empty state, which costs a rebuild rather than risking stale documents.
     init(fileFingerprints: [String: FileFingerprint], formatVersion: Int) {
         self.init(formatVersion: formatVersion)
-        guard let stored = fileFingerprints[Self.storageKey],
-              stored.byteCount == Int64(formatVersion)
-        else { return }
+        guard let stored = fileFingerprints[Self.storageKey] else { return }
+        let isOtherVersion = stored.byteCount != Int64(formatVersion)
 
         for line in stored.documentExternalIDs {
             if line.hasPrefix(Self.attributePrefix) {
@@ -102,7 +116,7 @@ struct LibrarySyncState: Equatable, Sendable {
                     for index in 0..<8 { key |= UInt64(bytes[offset + index]) << (8 * UInt64(index)) }
                     var value: UInt32 = 0
                     for index in 0..<4 { value |= UInt32(bytes[offset + 8 + index]) << (8 * UInt32(index)) }
-                    entries[key] = Entry(packed: value)
+                    entries[key] = Entry(packed: value, forcePresenceOnly: isOtherVersion)
                 }
             }
         }
@@ -164,8 +178,12 @@ struct ZonedDateParts: Equatable, Sendable {
     ]
 
     init(date: Date, timeZone: TimeZone) {
-        let offset = timeZone.secondsFromGMT(for: date)
-        let local = Int(date.timeIntervalSince1970.rounded(.down)) + offset
+        // A corrupt stored date must not trap: keep it within years 1...9999.
+        let interval = date.timeIntervalSince1970
+        let clamped = interval.isFinite ? min(max(interval, -62_135_596_800), 253_402_300_799) : 0
+        let instant = Date(timeIntervalSince1970: clamped)
+        let offset = timeZone.secondsFromGMT(for: instant)
+        let local = Int(clamped.rounded(.down)) + offset
         let dayNumber = Self.floorDivide(local, 86_400)
         let secondOfDay = local - dayNumber * 86_400
         let civil = Self.civil(fromDayNumber: dayNumber)
@@ -189,6 +207,9 @@ struct ZonedDateParts: Equatable, Sendable {
     /// `2026-08-24T11:35:09Z`: the form stored in document metadata. One fixed
     /// UTC format, the same one Calendar documents use, so that stored dates
     /// compare correctly as text.
+    ///
+    /// TODO: after the merge with lane/c2, call `ConnectorMetadataDate.instantString`
+    /// instead; it produces the same text and is not on this branch's base.
     static func utcInstant(_ date: Date) -> String {
         date.ISO8601Format()
     }
@@ -258,7 +279,9 @@ struct ZonedDateParts: Equatable, Sendable {
 enum LocalLibraryFileReader {
     /// The first `maximumBytes` bytes of a file. Throws `LocalLibraryReadFailure`.
     static func prefix(ofFileAtPath path: String, maximumBytes: Int) throws -> Data {
-        let descriptor = open(path, O_RDONLY | O_CLOEXEC)
+        // Non-blocking, so opening something that is not a regular file (a
+        // FIFO left in the store) returns at once and is rejected below.
+        let descriptor = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
         guard descriptor >= 0 else { throw failure(forErrno: errno) }
         defer { close(descriptor) }
 
@@ -288,13 +311,17 @@ enum LocalLibraryFileReader {
         return data
     }
 
-    /// Whether a path exists. A refusal by macOS is thrown, never reported as absent.
-    static func exists(atPath path: String) throws -> Bool {
+    enum Presence: Equatable, Sendable {
+        case present
+        case missing
+        /// macOS refused the lookup, so the path may or may not exist.
+        case permissionDenied
+    }
+
+    static func presence(atPath path: String) -> Presence {
         var info = stat()
-        if lstat(path, &info) == 0 { return true }
-        let failure = failure(forErrno: errno)
-        if failure == .permissionDenied { throw failure }
-        return false
+        if lstat(path, &info) == 0 { return .present }
+        return failure(forErrno: errno) == .permissionDenied ? .permissionDenied : .missing
     }
 
     static func failure(forErrno code: Int32) -> LocalLibraryReadFailure {

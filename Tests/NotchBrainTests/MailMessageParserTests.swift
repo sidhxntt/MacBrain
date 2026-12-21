@@ -95,6 +95,83 @@ struct MailMessageParserTests {
         #expect(MailMessageParser.parse(data).body == "Le déjeuner est prêt.")
     }
 
+    @Test("A UTF-8 body cut off mid-character keeps its text instead of turning into mojibake")
+    func decodesDamagedUTF8Lossily() {
+        let text = "Résumé reçu — très bien, à bientôt"
+        var bytes = Array(text.utf8)
+        bytes.removeLast()  // cuts the final "t"; then cut inside the "ô" before it
+        while bytes.last.map({ $0 < 0x80 }) == true { bytes.removeLast() }
+        bytes.removeLast()
+
+        // Declared UTF-8.
+        var declared = message(["Content-Type: text/plain; charset=utf-8", "", ""])
+        declared.append(contentsOf: bytes)
+        let declaredBody = MailMessageParser.parse(declared).body
+        #expect(declaredBody.hasPrefix("Résumé reçu — très bien, à bi"))
+        #expect(!declaredBody.contains("Ã"))
+
+        // No charset declared, but the bytes are plainly UTF-8.
+        var undeclared = message(["Content-Type: text/plain", "", ""])
+        undeclared.append(contentsOf: bytes)
+        #expect(MailMessageParser.parse(undeclared).body.hasPrefix("Résumé reçu — très bien, à bi"))
+
+        // One stray byte in the middle of otherwise valid UTF-8.
+        var damaged = Array("Prix: 15 € — café".utf8)
+        damaged.insert(0xFF, at: 5)
+        #expect(MailMessageParser.string(from: damaged, charset: nil).contains("€ — café"))
+
+        // A single-byte charset with no declaration is still read as one.
+        let latin = Array("Größe und Qualität".data(using: .isoLatin1)!)
+        #expect(MailMessageParser.string(from: latin, charset: nil) == "Größe und Qualität")
+        #expect(MailMessageParser.string(from: latin, charset: "x-unknown-charset") == "Größe und Qualität")
+    }
+
+    @Test("A boundary that only starts like another one is not mistaken for it")
+    func matchesWholeBoundaries() {
+        let data = message([
+            "Content-Type: multipart/mixed; boundary=\"part\"",
+            "",
+            "--part",
+            "Content-Type: multipart/alternative; boundary=\"part-inner\"",
+            "",
+            "--part-inner",
+            "Content-Type: text/plain; charset=utf-8",
+            "",
+            "Inner plain text.",
+            "--part-inner",
+            "Content-Type: text/html; charset=utf-8",
+            "",
+            "<p>INNER HTML MARKER</p>",
+            "--part-inner--",
+            "--part  ",
+            "Content-Type: text/plain; charset=utf-8",
+            "",
+            "Outer footer.",
+            "--part--",
+        ])
+
+        #expect(MailMessageParser.parse(data).body == "Inner plain text.\n\nOuter footer.")
+    }
+
+    @Test("HTML whose head is never closed still yields its body, and common entities are decoded")
+    func toleratesUnclosedHeadAndDecodesEntities() {
+        let unclosed = "<html><head><title>Hidden title</title><style>p{color:red}</style><BODY class=\"x\"><p>Visible body text.</p></body></html>"
+        let body = HTMLTextExtractor.text(fromHTML: unclosed)
+        #expect(body == "Visible body text.")
+
+        // A head that is closed, and one with no body at all, behave as before.
+        #expect(HTMLTextExtractor.text(fromHTML: "<head><title>T</title></head><p>After head</p>") == "After head")
+        #expect(HTMLTextExtractor.text(fromHTML: "<head><title>Only a head") == "")
+
+        let entities = "<p>Caf&eacute; &Agrave; la carte &ndash; &Uuml;ber &ntilde; &szlig; &yuml; &times; &divide; &frac12; &laquo;x&raquo; &bdquo;y&ldquo; &dagger; &le; &oelig; &copy;&nbsp;2026&shy;&zwnj;</p>"
+        #expect(
+            HTMLTextExtractor.text(fromHTML: entities)
+                == "Café À la carte – Über ñ ß ÿ × ÷ ½ «x» „y“ † ≤ œ © 2026"
+        )
+        // Unknown names are left as written.
+        #expect(HTMLTextExtractor.text(fromHTML: "<p>A &notanentity; B</p>") == "A &notanentity; B")
+    }
+
     @Test("An HTML-only message is reduced to readable text")
     func stripsHTML() {
         let data = message([
@@ -273,7 +350,7 @@ struct LibrarySyncStateTests {
     func roundTrips() {
         var state = LibrarySyncState(formatVersion: 3)
         state.attributes["timeZone"] = "Asia/Kolkata"
-        state.setEntry(.init(fingerprint: 0xDEAD_BEEF_1234_5678, status: 2), forKey: "<message-1@fixture.example>")
+        state.setEntry(.init(fingerprint: 0xDEAD_BEEF_1234_5678, needsRetry: true), forKey: "<message-1@fixture.example>")
         state.setEntry(.init(fingerprint: 7), forKey: "messages:+15550100:2026-08-24")
 
         let stored = state.fileFingerprints
@@ -283,23 +360,38 @@ struct LibrarySyncStateTests {
         #expect(restored.count == 2)
         #expect(restored.attributes["timeZone"] == "Asia/Kolkata")
         let entry = restored.entry(forKey: "<message-1@fixture.example>")
-        #expect(entry?.status == 2)
+        #expect(entry?.needsRetry == true)
+        #expect(entry?.isPresenceOnly == false)
         #expect(entry?.matches(fingerprint: 0xDEAD_BEEF_1234_5678) == true)
         #expect(entry?.matches(fingerprint: 0xDEAD_BEEF_1234_5679) == false)
+        #expect(restored.entry(forKey: "messages:+15550100:2026-08-24")?.needsRetry == false)
         #expect(restored.entry(forKey: "unknown") == nil)
         // Deterministic, so an unchanged library leaves the saved record unchanged.
         #expect(restored.fileFingerprints == stored)
         #expect(stored.count == 1)
     }
 
-    @Test("State written by another format version is discarded")
-    func discardsOtherVersions() {
+    @Test("State written by another format version proves presence but never matches")
+    func keepsOtherVersionsForPresenceOnly() {
         var state = LibrarySyncState(formatVersion: 1)
+        state.attributes["timeZone"] = "Asia/Kolkata"
         state.setEntry(.init(fingerprint: 1), forKey: "item")
 
         let restored = LibrarySyncState(fileFingerprints: state.fileFingerprints, formatVersion: 2)
 
-        #expect(restored.count == 0)
+        #expect(restored.count == 1)
+        let entry = restored.entry(forKey: "item")
+        #expect(entry?.isPresenceOnly == true)
+        #expect(entry?.matches(fingerprint: 1) == false)
+        // Settings that keep identifiers stable survive the format change.
+        #expect(restored.attributes["timeZone"] == "Asia/Kolkata")
+
+        // Carried into the new state, it is still presence-only after another round trip.
+        var next = LibrarySyncState(formatVersion: 2)
+        next.setEntry(try! #require(entry), forKey: "item")
+        let again = LibrarySyncState(fileFingerprints: next.fileFingerprints, formatVersion: 2)
+        #expect(again.entry(forKey: "item")?.matches(fingerprint: 1) == false)
+
         #expect(LibrarySyncState(fileFingerprints: [:], formatVersion: 1).count == 0)
     }
 
@@ -346,5 +438,14 @@ struct LibrarySyncStateTests {
         #expect(ZonedDateParts.isoDate(forDayNumber: kolkata.dayNumber) == "2026-08-24")
         #expect(ZonedDateParts.longDate(forDayNumber: 0) == "Thursday, 1 January 1970")
         #expect(ZonedDateParts.isoDate(forDayNumber: 19_782) == "2024-02-29")
+    }
+
+    @Test("A corrupt date is clamped rather than trapping")
+    func clampsCorruptDates() throws {
+        let utc = try #require(TimeZone(identifier: "UTC"))
+        #expect(ZonedDateParts(date: Date(timeIntervalSince1970: 1e300), timeZone: utc).year == 9999)
+        #expect(ZonedDateParts(date: Date(timeIntervalSince1970: -1e300), timeZone: utc).year == 1)
+        #expect(ZonedDateParts(date: Date(timeIntervalSince1970: .infinity), timeZone: utc).isoDate == "1970-01-01")
+        #expect(ZonedDateParts(date: Date(timeIntervalSince1970: .nan), timeZone: utc).isoDate == "1970-01-01")
     }
 }

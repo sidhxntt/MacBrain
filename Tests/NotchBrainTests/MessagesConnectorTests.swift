@@ -115,8 +115,10 @@ struct MessagesConnectorTests {
 
         #expect(outcome.result.changedDocuments.count == 1)
         #expect(document.text.contains("[17:30] +15550100: The flight lands at 9:40 tomorrow"))
+        #expect(outcome.summary.messageRows == 1)
         #expect(outcome.summary.eligibleMessages == 1)
         #expect(outcome.summary.rebuiltMessages == 1)
+        #expect(outcome.summary.decodedAttributedBodies == 1)
         #expect(outcome.summary.skippedUndecodable == 0)
     }
 
@@ -152,7 +154,7 @@ struct MessagesConnectorTests {
         #expect(lunch.text == """
             Conversation: +15550100
             Participants: Me, +15550100
-            Date: Monday, 24 August 2026 (2026-08-24)
+            Date: Monday, 24 August 2026 (2026-08-24), times in Asia/Kolkata
 
             [17:30] +15550100: Are we still on for lunch?
             [17:31] Me: Yes, 1pm at the usual place
@@ -169,6 +171,7 @@ struct MessagesConnectorTests {
         #expect(lunch.metadata["date"] == "2026-08-24T12:00:00Z")
         #expect(lunch.metadata["endDate"] == "2026-08-24T12:02:00Z")
         #expect(lunch.metadata["day"] == "2026-08-24")
+        #expect(lunch.metadata["timeZone"] == "Asia/Kolkata")
         #expect(lunch.createdAt == Date(timeIntervalSince1970: TimeInterval(noon)))
         #expect(lunch.modifiedAt == Date(timeIntervalSince1970: TimeInterval(noon + 120)))
         #expect(try Date(#require(lunch.metadata["date"]), strategy: .iso8601) == lunch.createdAt)
@@ -234,8 +237,23 @@ struct MessagesConnectorTests {
         #expect(outcome.summary.skippedEmpty == 2)
         #expect(outcome.summary.skippedAttachmentOnly == 2)
         #expect(outcome.summary.skippedUndecodable == 1)
+        #expect(outcome.summary.messageRows == 9)
         #expect(outcome.summary.eligibleMessages == 4)
         #expect(outcome.summary.rebuiltMessages == 1)
+        #expect(outcome.summary.decodedAttributedBodies == 0)
+
+        // The log line reports each reason, and nothing from the messages themselves.
+        let line = MessagesConnector.logLine(for: outcome.summary)
+        for expected in [
+            "Messages scan: rows 9", "eligible 4", "skipped_reactions 2", "skipped_system_events 1",
+            "skipped_empty 2", "skipped_attachment_only 2", "skipped_undecodable 1", "documents 1",
+            "rebuilt_documents 1", "rebuilt_messages 1", "decoded_attributed_body 0", "elapsed_ms ",
+        ] {
+            #expect(line.contains(expected), "missing \(expected) in: \(line)")
+        }
+        for secret in ["real message", "Loved", "+15550100", "Trip planning", directory.lastPathComponent, "/"] {
+            #expect(!line.contains(secret), "\(secret) leaked into the log line")
+        }
     }
 
     @Test("A long day is split into numbered parts with stable identifiers")
@@ -330,6 +348,10 @@ struct MessagesConnectorTests {
         #expect(first.changedDocuments.map(\.externalID) == ["messages:+15550100:2026-08-25:0"])
         #expect(first.changedDocuments.first?.metadata["day"] == "2026-08-25")
         #expect(first.changedDocuments.first?.metadata["date"] == "2026-08-24T12:00:00Z")
+        // The document says which zone its day and clock times are in.
+        #expect(first.changedDocuments.first?.metadata["timeZone"] == "Pacific/Kiritimati")
+        #expect(first.changedDocuments.first?.text.contains("times in Pacific/Kiritimati") == true)
+        #expect(first.changedDocuments.first?.text.contains("[02:00] +15550100: Midday message") == true)
         record = record.applying(first)
 
         // Later syncs follow the recorded zone rather than the system zone.
@@ -365,6 +387,108 @@ struct MessagesConnectorTests {
         let exhausted = try self.connector(fixture, timeZone: kolkata) { $0.scanTimeBudget = .zero }
             .scanReportingSummary(record: newRecord())
         #expect(!exhausted.result.changedDocuments.isEmpty)
+    }
+
+    @Test("A very long message is cut, and a full document counts what it leaves out")
+    func capsMessageAndDocumentSize() throws {
+        defer { LocalLibraryFixture.remove(directory) }
+        let fixture = try makeFixture()
+        let huge = String(repeating: "long ", count: 2_000)  // 10,000 bytes
+        try fixture.addMessage(chats: [1], handle: 1, text: "Short opener", date: noon)
+        try fixture.addMessage(chats: [1], handle: 1, text: huge, date: noon + 1)
+        try fixture.addMessage(chats: [1], handle: 1, text: String(repeating: "more ", count: 900), date: noon + 2)
+        try fixture.addMessage(chats: [1], handle: 1, text: "After the limit one", date: noon + 3)
+        try fixture.addMessage(chats: [1], handle: 1, text: "After the limit two", date: noon + 4)
+        // The next part of the same day is unaffected: identifiers stay count-derived.
+        try fixture.addMessage(chats: [1], handle: 1, text: "Next part message", date: noon + 5)
+
+        let defaults = MessagesConnector.Options()
+        #expect(defaults.maximumMessageTextBytes == 4 * 1024)
+        #expect(defaults.maximumDocumentTextBytes == 8 * 1024)
+        #expect(defaults.maximumRebuiltConversationDaysPerScan == 5_000)
+        #expect(defaults.maximumRebuiltTextBytesPerScan == 64 * 1024 * 1024)
+
+        let outcome = try connector(fixture, timeZone: kolkata) { $0.messagesPerDocument = 5 }
+            .scanReportingSummary(record: newRecord())
+        let documents = outcome.result.changedDocuments.sorted { $0.externalID < $1.externalID }
+
+        #expect(documents.map(\.externalID) == ["messages:+15550100:2026-08-24:0", "messages:+15550100:2026-08-24:1"])
+        let first = documents[0]
+        #expect(first.text.contains("Short opener"))
+        #expect(first.text.contains("long long long"))
+        #expect(first.text.contains(" […]"))
+        #expect(first.text.contains("more more more"))
+        #expect(!first.text.contains("After the limit"))
+        #expect(first.text.hasSuffix("[2 more messages here not shown]"))
+        #expect(first.text.utf8.count < 10 * 1024)
+        #expect(first.metadata["messageCount"] == "3")
+        #expect(documents[1].text.contains("Next part message"))
+        #expect(outcome.summary.truncatedMessages == 2)
+        #expect(outcome.summary.omittedMessages == 2)
+        #expect(outcome.summary.rebuiltMessages == 4)
+    }
+
+    @Test("One scan is bounded by text size, and after a format change the index never shrinks")
+    func boundsAScanAndKeepsDocumentsAcrossAFormatChange() throws {
+        defer { LocalLibraryFixture.remove(directory) }
+        let fixture = try makeFixture()
+        for day in 0..<3 {
+            try fixture.addMessage(chats: [1], handle: 1, text: "Day \(day)", date: noon + Int64(day) * 86_400)
+        }
+        var record = newRecord()
+
+        // A one-byte budget: one batch of conversation days per scan.
+        let tiny = connector(fixture, timeZone: kolkata) {
+            $0.maximumRebuiltTextBytesPerScan = 1
+            $0.maximumRebuiltConversationDaysPerScan = 1
+        }
+        let first = try tiny.scanReportingSummary(record: record)
+        #expect(first.result.changedDocuments.map(\.externalID) == ["messages:+15550100:2026-08-26:0"])
+        #expect(first.summary.pendingConversationDays == 2)
+
+        let all = try connector(fixture).scanReportingSummary(record: record).result
+        #expect(all.presentExternalIDs.count == 3)
+        record = record.applying(all)
+
+        // The same state, as if written by an earlier document format.
+        let stored = try #require(record.configuration.fileFingerprints[LibrarySyncState.storageKey])
+        record.configuration.fileFingerprints[LibrarySyncState.storageKey] = FileFingerprint(
+            byteCount: Int64(MessagesConnector.stateFormatVersion - 1),
+            modifiedAt: nil,
+            documentExternalIDs: stored.documentExternalIDs
+        )
+        let budgeted = connector(fixture, timeZone: nil) { $0.maximumRebuiltConversationDaysPerScan = 1 }
+        var rebuilt: [String] = []
+        for _ in 0..<3 {
+            let outcome = try budgeted.scanReportingSummary(record: record)
+            #expect(outcome.result.changedDocuments.count == 1)
+            #expect(outcome.result.presentExternalIDs.count == 3)
+            rebuilt += outcome.result.changedDocuments.map(\.externalID)
+            record = record.applying(outcome.result)
+        }
+        // Newest first, in the zone the first sync recorded.
+        #expect(rebuilt == [
+            "messages:+15550100:2026-08-26:0", "messages:+15550100:2026-08-25:0", "messages:+15550100:2026-08-24:0",
+        ])
+        #expect(try budgeted.scanReportingSummary(record: record).result.changedDocuments.isEmpty)
+    }
+
+    @Test("A corrupt date value does not stop the sync")
+    func survivesCorruptDates() throws {
+        defer { LocalLibraryFixture.remove(directory) }
+        let fixture = try makeFixture()
+        try fixture.addMessage(chats: [1], handle: 1, text: "Normal message", date: noon)
+        let corrupt = try fixture.addMessage(chats: [1], handle: 1, text: "Corrupt minimum", date: noon)
+        let huge = try fixture.addMessage(chats: [1], handle: 1, text: "Corrupt maximum", date: noon)
+        try fixture.execute("UPDATE message SET date = -9223372036854775808 WHERE ROWID = \(corrupt);")
+        try fixture.execute("UPDATE message SET date = 9223372036854775807 WHERE ROWID = \(huge);")
+
+        let outcome = try connector(fixture).scanReportingSummary(record: newRecord())
+
+        #expect(outcome.summary.rebuiltMessages == 3)
+        #expect(outcome.result.changedDocuments.contains { $0.text.contains("Normal message") })
+        #expect(outcome.result.changedDocuments.contains { $0.text.contains("Corrupt minimum") })
+        #expect(outcome.result.changedDocuments.contains { $0.text.contains("Corrupt maximum") })
     }
 
     @Test("A message joined to two chats is indexed once, and threads with one person are one conversation")

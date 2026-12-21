@@ -107,7 +107,7 @@ struct AppleMailLocalStoreConnectorTests {
         #expect(Set(outcome.result.presentExternalIDs) == ["<launch-review@fixture.example>", "mail-row-1"])
     }
 
-    @Test("Trash, Junk and Drafts are left out and the mailbox name is recorded")
+    @Test("Junk and Drafts are left out; Trash is indexed and labelled; the mailbox name is recorded")
     func appliesMailboxPolicy() throws {
         defer { LocalLibraryFixture.remove(directory) }
         let fixture = try MailStoreFixture(directory: directory)
@@ -128,16 +128,57 @@ struct AppleMailLocalStoreConnectorTests {
 
         #expect(Set(byTitle.keys) == [
             "In INBOX", "In Sent Messages", "In Archive", "In Projects/Receipts", "In [Gmail]/All Mail",
+            "In [Gmail]/Trash", "In Deleted Messages", "In Trash/Old", "In deleted items",
         ])
         #expect(byTitle["In INBOX"]?.metadata["mailbox"] == "Inbox")
+        #expect(byTitle["In INBOX"]?.text.contains("Mailbox: Inbox\n") == true)
         #expect(byTitle["In Sent Messages"]?.metadata["mailboxKind"] == "sent")
         #expect(byTitle["In Archive"]?.metadata["mailboxKind"] == "archive")
         #expect(byTitle["In Projects/Receipts"]?.metadata["mailbox"] == "Receipts")
         #expect(byTitle["In Projects/Receipts"]?.metadata["mailboxKind"] == "user")
         #expect(byTitle["In [Gmail]/All Mail"]?.metadata["mailbox"] == "All Mail")
-        #expect(outcome.summary.skippedExcludedMailboxes == 7)
-        #expect(outcome.summary.eligibleMessages == 5)
+        #expect(byTitle["In [Gmail]/All Mail"]?.metadata["mailboxKind"] == "archive")
+
+        // Trash is indexed, and both the metadata and the text say where the mail is.
+        for title in ["In [Gmail]/Trash", "In Deleted Messages", "In Trash/Old", "In deleted items"] {
+            #expect(byTitle[title]?.metadata["mailboxKind"] == "trash", "\(title)")
+            #expect(byTitle[title]?.text.contains("(this email is in the Trash)") == true, "\(title)")
+        }
+        #expect(byTitle["In [Gmail]/Trash"]?.metadata["mailbox"] == "Trash")
+        #expect(byTitle["In [Gmail]/Trash"]?.text.contains("Mailbox: Trash (this email is in the Trash)") == true)
+        #expect(byTitle["In INBOX"]?.text.contains("in the Trash") == false)
+
+        #expect(outcome.summary.envelopeRows == 13)
+        #expect(outcome.summary.excludedDeletedFlag == 1)
+        #expect(outcome.summary.excludedByMailboxKind == [.junk: 2, .drafts: 1])
+        #expect(outcome.summary.skippedExcludedMailboxes == 3)
+        #expect(outcome.summary.rowsByMailboxKind[.trash] == 4)
+        #expect(outcome.summary.rowsByMailboxKind[.inbox] == 1)
+        #expect(outcome.summary.eligibleMessages == 9)
+        #expect(outcome.summary.indexedMessages == 9)
         #expect(Set(outcome.result.presentExternalIDs) == Set(documents.map(\.externalID)))
+    }
+
+    @Test("The mailbox policy is one value: excluding Trash is a one-line change")
+    func mailboxPolicyIsConfigurable() throws {
+        defer { LocalLibraryFixture.remove(directory) }
+        let fixture = try MailStoreFixture(directory: directory)
+        try fixture.addMailbox(id: 1, path: "INBOX")
+        try fixture.addMailbox(id: 2, path: "Trash")
+        try fixture.addMailbox(id: 3, path: "Drafts")
+        try fixture.addMessage(rowID: 1, mailbox: 1, subject: "Kept", summary: "a")
+        try fixture.addMessage(rowID: 2, mailbox: 2, subject: "Trashed", summary: "b")
+        try fixture.addMessage(rowID: 3, mailbox: 3, subject: "Draft", summary: "c")
+
+        #expect(MailboxPolicy.standard.excludedKinds == [.junk, .drafts])
+        let strict = try connector(fixture) { $0.mailboxPolicy = MailboxPolicy(excludedKinds: [.trash, .junk, .drafts]) }
+            .scanReportingSummary(record: newRecord())
+        #expect(strict.result.changedDocuments.map(\.title) == ["Kept"])
+        #expect(strict.summary.excludedByMailboxKind == [.trash: 1, .drafts: 1])
+
+        let everything = try connector(fixture) { $0.mailboxPolicy = MailboxPolicy(excludedKinds: []) }
+            .scanReportingSummary(record: newRecord())
+        #expect(Set(everything.result.changedDocuments.map(\.title)) == ["Kept", "Trashed", "Draft"])
     }
 
     @Test("Mailbox URLs are classified case-insensitively")
@@ -156,6 +197,21 @@ struct AppleMailLocalStoreConnectorTests {
             ("imap://account/drafts", .drafts),
             ("local://account/Deleted%20scenes", .user),
             ("", .user),
+            // The special-use folders of the common providers.
+            ("imap://account/%5BGmail%5D/Trash", .trash),
+            ("imap://account/Deleted%20Messages", .trash),
+            ("ews://account/Deleted%20Items", .trash),
+            ("imap://account/Bin", .trash),
+            ("imap://account/%5BGmail%5D/Spam", .junk),
+            ("ews://account/Junk%20E-mail", .junk),
+            ("imap://account/Bulk%20Mail", .junk),
+            ("imap://account/Junk", .junk),
+            ("imap://account/Drafts", .drafts),
+            ("imap://account/%5BGmail%5D/Drafts", .drafts),
+            ("imap://account/%5BGmail%5D/Sent%20Mail", .sent),
+            ("imap://account/Sent%20Messages", .sent),
+            ("imap://account/%5BGoogle%20Mail%5D/All%20Mail", .archive),
+            ("imap://account/%5BGmail%5D/Important", .user),
         ]
         for (url, kind) in cases {
             #expect(MailMailbox(url: url).kind == kind, "\(url)")
@@ -188,7 +244,9 @@ struct AppleMailLocalStoreConnectorTests {
         #expect(byTitle["Partial download"]?.text.contains("Text of the partially downloaded message.") == true)
         #expect(byTitle["Partial download"]?.text.contains("Preview of partial") == false)
         #expect(byTitle["Partial download"]?.metadata["content"] == "partial")
-        #expect(byTitle["Nothing stored"]?.text.contains("No message text is stored on this Mac") == true)
+        // Headers only: no placeholder sentence is put into the indexed text.
+        #expect(byTitle["Nothing stored"]?.text.hasSuffix("Mailbox: Inbox") == true)
+        #expect(byTitle["Nothing stored"]?.text.contains("No message text") == false)
         #expect(byTitle["Nothing stored"]?.metadata["content"] == "headers")
         #expect(byTitle["Nothing stored"]?.text.contains("From: Unknown sender") == true)
         #expect(outcome.summary.previewOnly == 1)
@@ -213,7 +271,7 @@ struct AppleMailLocalStoreConnectorTests {
         #expect(outcome.summary.skippedBeyondLimit == 1)
     }
 
-    @Test("A second sync rebuilds nothing; new, trashed and newly downloaded mail are reconciled")
+    @Test("A second sync rebuilds nothing; new, moved, junked and newly downloaded mail are reconciled")
     func syncsIncrementally() throws {
         defer { LocalLibraryFixture.remove(directory) }
         let fixture = try MailStoreFixture(directory: directory)
@@ -253,19 +311,36 @@ struct AppleMailLocalStoreConnectorTests {
         #expect(fourth.changedDocuments.first?.metadata["content"] == "full")
         record = record.applying(fourth)
 
-        // Moving a message to Trash removes it from the index without rebuilding anything.
+        // Moving a message to Trash keeps it, relabelled.
         try fixture.execute("UPDATE messages SET mailbox = 2 WHERE ROWID = 1;")
         let fifth = try connector.scanReportingSummary(record: record).result
-        #expect(fifth.changedDocuments.isEmpty)
-        #expect(Set(fifth.presentExternalIDs) == ["mail-row-2", "mail-row-3"])
+        #expect(fifth.changedDocuments.map(\.title) == ["First"])
+        #expect(fifth.changedDocuments.first?.metadata["mailboxKind"] == "trash")
+        #expect(fifth.changedDocuments.first?.text.contains("(this email is in the Trash)") == true)
+        #expect(Set(fifth.presentExternalIDs) == ["mail-row-1", "mail-row-2", "mail-row-3"])
         record = record.applying(fifth)
+
+        // Moving it on to Junk removes it from the index without rebuilding anything.
+        try fixture.addMailbox(id: 4, path: "Junk")
+        try fixture.execute("UPDATE messages SET mailbox = 4 WHERE ROWID = 1;")
+        let sixth = try connector.scanReportingSummary(record: record).result
+        #expect(sixth.changedDocuments.isEmpty)
+        #expect(Set(sixth.presentExternalIDs) == ["mail-row-2", "mail-row-3"])
+        record = record.applying(sixth)
+
+        // So does Mail flagging a message deleted.
+        try fixture.execute("UPDATE messages SET deleted = 1 WHERE ROWID = 2;")
+        let seventh = try connector.scanReportingSummary(record: record).result
+        #expect(seventh.changedDocuments.isEmpty)
+        #expect(seventh.presentExternalIDs == ["mail-row-3"])
+        record = record.applying(seventh)
 
         // A changed envelope (moved between indexed mailboxes) rebuilds the document.
         try fixture.addMailbox(id: 3, path: "Archive")
         try fixture.execute("UPDATE messages SET mailbox = 3 WHERE ROWID = 3;")
-        let sixth = try connector.scanReportingSummary(record: record).result
-        #expect(sixth.changedDocuments.map(\.title) == ["Third"])
-        #expect(sixth.changedDocuments.first?.metadata["mailbox"] == "Archive")
+        let eighth = try connector.scanReportingSummary(record: record).result
+        #expect(eighth.changedDocuments.map(\.title) == ["Third"])
+        #expect(eighth.changedDocuments.first?.metadata["mailbox"] == "Archive")
     }
 
     @Test("A scan that runs out of budget indexes the newest mail first and resumes later")
@@ -311,6 +386,67 @@ struct AppleMailLocalStoreConnectorTests {
         #expect(outcome.summary.pendingMessages == 2)
     }
 
+    @Test("One scan is bounded by message count and by text size, and the next sync continues")
+    func boundsWhatOneScanRebuilds() throws {
+        defer { LocalLibraryFixture.remove(directory) }
+        let defaults = AppleMailLocalStoreConnector.Options()
+        #expect(defaults.maximumRebuiltMessagesPerScan == 2_000)
+        #expect(defaults.maximumRebuiltTextBytesPerScan == 64 * 1024 * 1024)
+
+        let fixture = try MailStoreFixture(directory: directory)
+        try fixture.addMailbox(id: 1, path: "INBOX")
+        for index in 1...4 {
+            try fixture.addMessage(rowID: Int64(index), subject: "Message \(index)", summary: String(repeating: "x", count: 400), received: 1_700_000_000 + Int64(index))
+        }
+        // Each document is a little over 400 bytes, so two reach a 600-byte budget.
+        let connector = connector(fixture) { $0.maximumRebuiltTextBytesPerScan = 600 }
+        var record = newRecord()
+
+        let first = try connector.scanReportingSummary(record: record)
+        #expect(first.result.changedDocuments.map(\.title) == ["Message 4", "Message 3"])
+        #expect(first.summary.pendingMessages == 2)
+        record = record.applying(first.result)
+
+        let second = try connector.scanReportingSummary(record: record)
+        #expect(second.result.changedDocuments.map(\.title) == ["Message 2", "Message 1"])
+        #expect(second.result.presentExternalIDs.count == 4)
+    }
+
+    @Test("After a format change the index never shrinks while it is rebuilt")
+    func keepsDocumentsPresentAcrossAFormatChange() throws {
+        defer { LocalLibraryFixture.remove(directory) }
+        let fixture = try MailStoreFixture(directory: directory)
+        try fixture.addMailbox(id: 1, path: "INBOX")
+        for index in 1...3 {
+            try fixture.addMessage(rowID: Int64(index), subject: "Message \(index)", summary: "p", received: 1_700_000_000 + Int64(index))
+        }
+        var record = newRecord()
+        let initial = try connector(fixture).scanReportingSummary(record: record).result
+        #expect(initial.presentExternalIDs.count == 3)
+        record = record.applying(initial)
+
+        // The same state, as if written by an earlier document format.
+        let stored = try #require(record.configuration.fileFingerprints[LibrarySyncState.storageKey])
+        record.configuration.fileFingerprints[LibrarySyncState.storageKey] = FileFingerprint(
+            byteCount: Int64(AppleMailLocalStoreConnector.stateFormatVersion - 1),
+            modifiedAt: nil,
+            documentExternalIDs: stored.documentExternalIDs
+        )
+        let budgeted = connector(fixture) { $0.maximumRebuiltMessagesPerScan = 1 }
+
+        // Every document is rebuilt, one per scan, and all three stay present throughout.
+        var rebuiltTitles: [String] = []
+        for _ in 0..<3 {
+            let outcome = try budgeted.scanReportingSummary(record: record)
+            #expect(outcome.result.changedDocuments.count == 1)
+            #expect(Set(outcome.result.presentExternalIDs) == ["mail-row-1", "mail-row-2", "mail-row-3"])
+            rebuiltTitles += outcome.result.changedDocuments.map(\.title)
+            record = record.applying(outcome.result)
+        }
+        #expect(rebuiltTitles == ["Message 3", "Message 2", "Message 1"])
+        #expect(try budgeted.scanReportingSummary(record: record).result.changedDocuments.isEmpty)
+    }
+
     @Test("Copies of one message in several mailboxes become one document")
     func mergesCopiesOfOneMessage() throws {
         defer { LocalLibraryFixture.remove(directory) }
@@ -327,10 +463,13 @@ struct AppleMailLocalStoreConnectorTests {
             message: MailStoreFixture.plainMessage(body: "Body stored once, under All Mail.")
         )
 
-        let documents = try connector(fixture).scanReportingSummary(record: newRecord()).result.changedDocuments
+        let outcome = try connector(fixture).scanReportingSummary(record: newRecord())
+        let documents = outcome.result.changedDocuments
         let shared = try #require(documents.first { $0.externalID == "<shared@fixture.example>" })
 
         #expect(documents.count == 2)
+        #expect(outcome.summary.collapsedCopies == 1)
+        #expect(outcome.summary.eligibleMessages == 2)
         #expect(shared.metadata["mailbox"] == "Inbox")
         #expect(shared.text.contains("Body stored once, under All Mail."))
     }
@@ -385,36 +524,153 @@ struct AppleMailLocalStoreConnectorTests {
         #expect(document.metadata["sender"] == "sender@fixture.example")
     }
 
-    @Test("A message file macOS refuses to read reports the source as needing permission")
-    func deniedMessageFileIsAPermissionError() throws {
+    @Test("A message file macOS refuses to read is indexed from its preview and retried")
+    func aDeniedMessageFileFallsBackAndIsRetried() throws {
         defer { LocalLibraryFixture.remove(directory) }
         let fixture = try MailStoreFixture(directory: directory)
         try fixture.addMailbox(id: 1, path: "INBOX")
-        try fixture.addMessage(rowID: 1, subject: "Denied", summary: "Preview")
-        let file = try fixture.writeMessageFile(rowID: 1, message: MailStoreFixture.plainMessage(body: "Body."))
-        try LocalLibraryFixture.revokeAccess(to: file)
+        try fixture.addMessage(rowID: 1, subject: "Denied", summary: "Preview of the denied message", received: 1_700_000_100)
+        try fixture.addMessage(rowID: 2, subject: "Readable", summary: "Preview", received: 1_700_000_200)
+        let denied = try fixture.writeMessageFile(rowID: 1, message: MailStoreFixture.plainMessage(body: "Body that arrives once readable."))
+        try fixture.writeMessageFile(rowID: 2, message: MailStoreFixture.plainMessage(body: "Readable body."))
+        try LocalLibraryFixture.revokeAccess(to: denied)
+        let connector = connector(fixture)
+        var record = newRecord()
 
-        #expect(throws: ConnectorError.permissionDenied(
-            "NotchBrain needs Full Disk Access to read Apple Mail. Enable it in System Settings, then reauthorize."
-        )) {
-            try connector(fixture).scanReportingSummary(record: newRecord())
+        // The source keeps working: the denied message is indexed from its preview and counted.
+        let first = try connector.scanReportingSummary(record: record)
+        let byTitle = Dictionary(uniqueKeysWithValues: first.result.changedDocuments.map { ($0.title, $0) })
+        #expect(byTitle["Denied"]?.text.contains("Preview of the denied message") == true)
+        #expect(byTitle["Denied"]?.metadata["content"] == "preview")
+        #expect(byTitle["Readable"]?.metadata["content"] == "full")
+        #expect(first.summary.unreadableFiles == 1)
+        #expect(first.summary.permissionDeniedFiles == 1)
+        record = record.applying(first.result)
+
+        // Still denied: the read is tried again, but nothing is re-indexed.
+        let second = try connector.scanReportingSummary(record: record)
+        #expect(second.result.changedDocuments.isEmpty)
+        #expect(Set(second.result.presentExternalIDs) == ["mail-row-1", "mail-row-2"])
+        #expect(second.summary.permissionDeniedFiles == 1)
+        record = record.applying(second.result)
+
+        // Readable again: the body replaces the preview.
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: denied.path)
+        let third = try connector.scanReportingSummary(record: record)
+        #expect(third.result.changedDocuments.map(\.title) == ["Denied"])
+        #expect(third.result.changedDocuments.first?.text.contains("Body that arrives once readable.") == true)
+        #expect(third.summary.unreadableFiles == 0)
+        record = record.applying(third.result)
+        #expect(try connector.scanReportingSummary(record: record).result.changedDocuments.isEmpty)
+    }
+
+    @Test("A message file that cannot be read for another reason is retried, not stored as final")
+    func anUnreadableMessageFileIsRetried() throws {
+        defer { LocalLibraryFixture.remove(directory) }
+        let fixture = try MailStoreFixture(directory: directory)
+        try fixture.addMailbox(id: 1, path: "INBOX")
+        try fixture.addMessage(rowID: 1, subject: "Broken", summary: "Preview of the broken message")
+        // Something that is not a regular file sits where the message should be.
+        let path = try fixture.writeMessageFile(rowID: 1, message: Data())
+        try FileManager.default.removeItem(at: path)
+        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false)
+        let connector = connector(fixture)
+        var record = newRecord()
+
+        let first = try connector.scanReportingSummary(record: record)
+        #expect(first.result.changedDocuments.first?.metadata["content"] == "preview")
+        #expect(first.summary.unreadableFiles == 1)
+        #expect(first.summary.permissionDeniedFiles == 0)
+        record = record.applying(first.result)
+        #expect(try connector.scanReportingSummary(record: record).result.changedDocuments.isEmpty)
+
+        try FileManager.default.removeItem(at: path)
+        try fixture.writeMessageFile(rowID: 1, message: MailStoreFixture.plainMessage(body: "Repaired body."))
+        let repaired = try connector.scanReportingSummary(record: record)
+        #expect(repaired.result.changedDocuments.first?.text.contains("Repaired body.") == true)
+        #expect(repaired.result.changedDocuments.first?.metadata["content"] == "full")
+    }
+
+    @Test("A mailbox folder macOS refuses to list falls back to previews and is counted")
+    func aDeniedMailboxFolderFallsBack() throws {
+        defer { LocalLibraryFixture.remove(directory) }
+        let fixture = try MailStoreFixture(directory: directory)
+        try fixture.addMailbox(id: 1, path: "INBOX")
+        try fixture.addMessage(rowID: 1, subject: "Denied folder", summary: "Preview")
+        try fixture.writeMessageFile(rowID: 1, message: MailStoreFixture.plainMessage(body: "Body behind the folder."))
+        let folder = fixture.mailboxFolder(path: "INBOX")
+        try LocalLibraryFixture.revokeAccess(to: folder)
+        let connector = connector(fixture)
+        var record = newRecord()
+
+        let first = try connector.scanReportingSummary(record: record)
+        #expect(first.result.changedDocuments.first?.metadata["content"] == "preview")
+        #expect(first.summary.permissionDeniedLookups == 1)
+        #expect(first.summary.unresolvedMailboxes == 1)
+        record = record.applying(first.result)
+
+        // Once the folder can be listed the body is found and replaces the preview.
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        let second = try connector.scanReportingSummary(record: record)
+        #expect(second.result.changedDocuments.first?.text.contains("Body behind the folder.") == true)
+        #expect(second.summary.unresolvedMailboxes == 0)
+    }
+
+    @Test("The source needs permission only when every message file is refused", arguments: [
+        (deniedFiles: 20, readableFiles: 0, fails: true),
+        (deniedFiles: 19, readableFiles: 0, fails: false),
+        (deniedFiles: 20, readableFiles: 1, fails: false),
+    ])
+    func systematicDenialIsAPermissionError(deniedFiles: Int, readableFiles: Int, fails: Bool) throws {
+        defer { LocalLibraryFixture.remove(directory) }
+        let fixture = try MailStoreFixture(directory: directory)
+        try fixture.addMailbox(id: 1, path: "INBOX")
+        try fixture.execute("BEGIN;")
+        for index in 1...(deniedFiles + readableFiles) {
+            try fixture.addMessage(rowID: Int64(index), subject: "Message \(index)", summary: "Preview", received: 1_700_000_000 + Int64(index))
+        }
+        try fixture.execute("COMMIT;")
+        for index in 1...(deniedFiles + readableFiles) {
+            let file = try fixture.writeMessageFile(rowID: Int64(index), message: MailStoreFixture.plainMessage(body: "Body \(index)."))
+            if index <= deniedFiles { try LocalLibraryFixture.revokeAccess(to: file) }
+        }
+
+        if fails {
+            #expect(throws: ConnectorError.permissionDenied(
+                "NotchBrain needs Full Disk Access to read Apple Mail. Enable it in System Settings, then reauthorize."
+            )) {
+                try connector(fixture).scanReportingSummary(record: newRecord())
+            }
+        } else {
+            let outcome = try connector(fixture).scanReportingSummary(record: newRecord())
+            #expect(outcome.result.changedDocuments.count == deniedFiles + readableFiles)
+            #expect(outcome.summary.permissionDeniedFiles == deniedFiles)
+            #expect(outcome.summary.fullBodies == readableFiles)
         }
     }
 
-    @Test("A mailbox folder macOS refuses to list reports the source as needing permission")
-    func deniedMailboxFolderIsAPermissionError() throws {
+    @Test("Files refused later do not fail a source whose earlier mail is still readable")
+    func laterDenialsDoNotFailAWorkingSource() throws {
         defer { LocalLibraryFixture.remove(directory) }
         let fixture = try MailStoreFixture(directory: directory)
         try fixture.addMailbox(id: 1, path: "INBOX")
-        try fixture.addMessage(rowID: 1, subject: "Denied", summary: "Preview")
-        try fixture.writeMessageFile(rowID: 1, message: MailStoreFixture.plainMessage(body: "Body."))
-        try LocalLibraryFixture.revokeAccess(to: fixture.mailboxFolder(path: "INBOX"))
+        try fixture.addMessage(rowID: 1, subject: "Old readable", summary: "Preview", received: 1_700_000_000)
+        try fixture.writeMessageFile(rowID: 1, message: MailStoreFixture.plainMessage(body: "Old body."))
+        let connector = connector(fixture)
+        var record = newRecord()
+        record = record.applying(try connector.scanReportingSummary(record: record).result)
 
-        #expect(throws: ConnectorError.permissionDenied(
-            "NotchBrain needs Full Disk Access to read Apple Mail. Enable it in System Settings, then reauthorize."
-        )) {
-            try connector(fixture).scanReportingSummary(record: newRecord())
+        for index in 2...21 {
+            try fixture.addMessage(rowID: Int64(index), subject: "New \(index)", summary: "Preview", received: 1_700_000_000 + Int64(index))
+            let file = try fixture.writeMessageFile(rowID: Int64(index), message: MailStoreFixture.plainMessage(body: "Body."))
+            try LocalLibraryFixture.revokeAccess(to: file)
         }
+
+        // Twenty refused files and nothing read in this scan, but the store is plainly still readable.
+        let outcome = try connector.scanReportingSummary(record: record)
+        #expect(outcome.summary.permissionDeniedFiles == 20)
+        #expect(outcome.result.changedDocuments.count == 20)
+        #expect(outcome.result.presentExternalIDs.count == 21)
     }
 
     @Test("An unreadable Envelope Index is a permission error and a missing store is unavailable")
@@ -433,6 +689,40 @@ struct AppleMailLocalStoreConnectorTests {
         #expect(throws: ConnectorError.sourceUnavailable("Apple Mail’s local index is unavailable on this Mac.")) {
             try AppleMailLocalStoreConnector(databaseLocator: { nil }).scanReportingSummary(record: newRecord())
         }
+    }
+
+    @Test("The scan log line carries counts only")
+    func logLineHasCountsAndNoContent() throws {
+        defer { LocalLibraryFixture.remove(directory) }
+        let fixture = try MailStoreFixture(directory: directory)
+        try fixture.addMailbox(id: 1, path: "INBOX")
+        try fixture.addMailbox(id: 2, path: "Junk")
+        try fixture.addMailbox(id: 3, path: "Trash")
+        try fixture.addMailbox(id: 4, path: "SecretProjectFolder")
+        try fixture.addMessage(rowID: 1, mailbox: 1, subject: "ConfidentialSubject", sender: .init("private@fixture.example", "PrivateName"), summary: "ConfidentialPreview")
+        try fixture.addMessage(rowID: 2, mailbox: 2, subject: "Junk", summary: "x")
+        try fixture.addMessage(rowID: 3, mailbox: 3, subject: "Binned", summary: "x")
+        try fixture.addMessage(rowID: 4, mailbox: 4, subject: "Filed", summary: "x")
+        try fixture.writeMessageFile(rowID: 1, message: MailStoreFixture.plainMessage(body: "ConfidentialBody"))
+
+        let summary = try connector(fixture).scanReportingSummary(record: newRecord()).summary
+        let line = AppleMailLocalStoreConnector.logLine(for: summary)
+
+        for expected in [
+            "Mail scan: envelope_rows 4", "rows_inbox 1", "rows_trash 1", "rows_junk 1", "rows_user 1",
+            "excluded_junk 1", "excluded_trash 0", "excluded_drafts 0", "excluded_deleted_flag 0",
+            "eligible 3", "indexed 3", "rebuilt 3", "full 1", "partial 0", "preview 2", "headers_only 0",
+            "unreadable_files 0", "unresolved_mailboxes 2", "collapsed_copies 0", "elapsed_ms ",
+        ] {
+            #expect(line.contains(expected), "missing \(expected) in: \(line)")
+        }
+        for secret in [
+            "Confidential", "private@", "PrivateName", "SecretProjectFolder", MailStoreFixture.account,
+            directory.lastPathComponent, "/",
+        ] {
+            #expect(!line.contains(secret), "\(secret) leaked into the log line")
+        }
+        #expect(summary.elapsedMilliseconds >= 0)
     }
 
     @Test("A busy Envelope Index is reported as a wait that will be retried")
@@ -475,27 +765,40 @@ struct AppleMailLocalStoreConnectorTests {
         )
         var locator = MailMessageFileLocator(rootURL: fixture.rootURL)
 
-        let found = try #require(try locator.file(mailbox: nested, rowID: 204_307))
+        let located = locator.file(mailbox: nested, rowID: 204_307)
+        let found = try #require(located)
         #expect(found.url.standardizedFileURL == written.standardizedFileURL)
         #expect(found.url.path.hasSuffix("All Mail.mbox/\(MailStoreFixture.store)/Data/4/0/2/Messages/204307.emlx"))
         #expect(!found.isPartial)
-        #expect(try locator.file(mailbox: nested, rowID: 204_308) == nil)
-        #expect(try locator.file(mailbox: MailMailbox(url: MailStoreFixture.mailboxURL("Missing")), rowID: 1) == nil)
+        let otherRow = locator.file(mailbox: nested, rowID: 204_308)
+        #expect(otherRow == nil)
+        #expect(locator.unresolvedMailboxCount == 0)
+        let missingMailbox = locator.file(mailbox: MailMailbox(url: MailStoreFixture.mailboxURL("Missing")), rowID: 1)
+        #expect(missingMailbox == nil)
+        #expect(locator.unresolvedMailboxCount == 1)
         // A mailbox name can never walk out of the Mail store.
-        #expect(try locator.file(mailbox: MailMailbox(url: "imap://\(MailStoreFixture.account)/..%2F..%2Fsecret"), rowID: 1) == nil)
-        #expect(try locator.file(mailbox: MailMailbox(url: "imap://../INBOX"), rowID: 1) == nil)
+        let escaping = locator.file(
+            mailbox: MailMailbox(url: "imap://\(MailStoreFixture.account)/..%2F..%2Fsecret"),
+            rowID: 1
+        )
+        #expect(escaping == nil)
+        let escapingAccount = locator.file(mailbox: MailMailbox(url: "imap://../INBOX"), rowID: 1)
+        #expect(escapingAccount == nil)
+        #expect(locator.permissionDeniedLookups == 0)
     }
 
-    @Test("Trashed mail leaves the committed index through the coordinator")
+    @Test("Mail moved to Junk leaves the committed index through the coordinator, and Trash stays")
     func coordinatorReconcilesRemovedMail() async throws {
         defer { LocalLibraryFixture.remove(directory) }
         let fixture = try MailStoreFixture(directory: directory)
         try fixture.addMailbox(id: 1, path: "INBOX")
         try fixture.addMailbox(id: 2, path: "Trash")
+        try fixture.addMailbox(id: 3, path: "Junk")
         try fixture.addMessage(rowID: 1, subject: "Keep one", summary: "Preview one", received: 1_700_000_100)
         try fixture.addMessage(rowID: 2, subject: "Keep two", summary: "Preview two", received: 1_700_000_200)
-        try fixture.addMessage(rowID: 3, subject: "Will be trashed", summary: "Preview three", received: 1_700_000_300)
-        try fixture.addMessage(rowID: 4, mailbox: 2, subject: "Already trashed", summary: "Preview four")
+        try fixture.addMessage(rowID: 3, subject: "Will be junked", summary: "Preview three", received: 1_700_000_300)
+        try fixture.addMessage(rowID: 4, mailbox: 2, subject: "In the trash", summary: "Preview four")
+        try fixture.addMessage(rowID: 5, mailbox: 3, subject: "Already junk", summary: "Preview five")
 
         let database = try NotchBrainDatabase(url: directory.appendingPathComponent("index.sqlite"))
         let repository = LocalSourceRepository(
@@ -507,17 +810,17 @@ struct AppleMailLocalStoreConnectorTests {
 
         let first = try await coordinator.sync(id: record.id)
         #expect(first.status == .ready)
-        #expect(first.documentCount == 3)
-        #expect(await repository.verifiedIndexHealth(for: record.id)?.documentCount == 3)
+        #expect(first.documentCount == 4)
+        #expect(await repository.verifiedIndexHealth(for: record.id)?.documentCount == 4)
 
-        try fixture.execute("UPDATE messages SET mailbox = 2 WHERE ROWID = 3;")
+        try fixture.execute("UPDATE messages SET mailbox = 3 WHERE ROWID = 3;")
         let second = try await coordinator.sync(id: record.id)
 
-        #expect(second.documentCount == 2)
-        let titles = await repository.documents(for: record.id).map(\.title).sorted()
-        #expect(titles == ["Keep one", "Keep two"])
-        #expect(await repository.verifiedIndexHealth(for: record.id)?.documentCount == 2)
-        let dated = await repository.documents(for: record.id)
-        #expect(dated.allSatisfy { $0.modifiedAt != nil && $0.createdAt != nil })
+        #expect(second.documentCount == 3)
+        let committed = await repository.documents(for: record.id)
+        #expect(committed.map(\.title).sorted() == ["In the trash", "Keep one", "Keep two"])
+        #expect(committed.first { $0.title == "In the trash" }?.metadata["mailboxKind"] == "trash")
+        #expect(await repository.verifiedIndexHealth(for: record.id)?.documentCount == 3)
+        #expect(committed.allSatisfy { $0.modifiedAt != nil && $0.createdAt != nil })
     }
 }

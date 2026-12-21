@@ -124,14 +124,18 @@ enum MessagesAttributedBodyDecoder {
 
 /// Counts for one Messages sync. Holds no message content, so it is safe to log.
 struct MessagesScanSummary: Equatable, Sendable {
+    /// Every row of the `message` table.
+    var messageRows = 0
     /// Messages that carry text or an attributed body, across the whole history.
     var eligibleMessages = 0
-    /// Conversation documents currently indexed or rebuilt by this scan.
+    /// Conversation documents in the index once this scan is committed.
     var conversationDocuments = 0
     /// Conversation documents rebuilt by this scan.
     var rebuiltDocuments = 0
     /// Messages written into the rebuilt documents.
     var rebuiltMessages = 0
+    /// Of those, messages whose text came from the attributed body.
+    var decodedAttributedBodies = 0
     /// Tapbacks and stickers attached to another message.
     var skippedReactions = 0
     /// Group events such as a rename or a participant change.
@@ -142,8 +146,13 @@ struct MessagesScanSummary: Equatable, Sendable {
     var skippedAttachmentOnly = 0
     /// Rows whose attributed body could not be decoded.
     var skippedUndecodable = 0
-    /// Conversation days waiting for a later sync because this scan ran out of time.
+    /// Messages cut to the per-message size limit.
+    var truncatedMessages = 0
+    /// Messages left out of a document that had reached its size limit.
+    var omittedMessages = 0
+    /// Conversation days waiting for a later sync because this scan reached its budget.
     var pendingConversationDays = 0
+    var elapsedMilliseconds = 0
 }
 
 /// Reads the local Messages history (`chat.db`).
@@ -157,18 +166,28 @@ struct MessagesConnector: FileBackedSourceConnector {
     struct Options: Sendable {
         /// Messages per conversation document before a new part starts.
         var messagesPerDocument = 20
+        /// One very long message is cut to this many bytes of text.
+        var maximumMessageTextBytes = 4 * 1024
+        /// A document stops taking messages at about this many bytes of text;
+        /// the rest of its part is counted as omitted. Document identifiers
+        /// stay derived from the message count, so they do not move.
+        var maximumDocumentTextBytes = 8 * 1024
         /// A scan that runs longer stops rebuilding and resumes at the next sync.
         var scanTimeBudget: Duration = .seconds(70)
-        var maximumRebuiltConversationDaysPerScan = Int.max
-        /// Zone that defines a "day". Nil uses the zone recorded by the first
-        /// sync, so travelling does not regroup (and re-embed) the history.
+        /// Bounds on what one scan hands to the index, and so on its memory:
+        /// whichever is reached first ends the scan, and the next sync continues.
+        var maximumRebuiltConversationDaysPerScan = 5_000
+        var maximumRebuiltTextBytesPerScan = 64 * 1024 * 1024
+        /// Zone that defines a "day" and the clock times shown. Nil uses the
+        /// zone recorded by the first sync, so travelling does not regroup
+        /// (and re-embed) the history. Each document names the zone it uses.
         var timeZone: TimeZone?
 
         init() {}
     }
 
     /// Bump when the document format changes, to rebuild every document.
-    static let stateFormatVersion = 1
+    static let stateFormatVersion = 2
     static let timeZoneAttribute = "timeZone"
     private static let sourceName = "Messages history"
     private static let logger = Logger(subsystem: "com.macbrain.app", category: "connectors")
@@ -194,11 +213,22 @@ struct MessagesConnector: FileBackedSourceConnector {
 
     func scan(record: ConnectorRecord) async throws -> FileBackedSyncResult {
         let outcome = try scanReportingSummary(record: record)
-        let summary = outcome.summary
-        Self.logger.notice(
-            "Messages scan: eligible \(summary.eligibleMessages, privacy: .public), documents \(summary.conversationDocuments, privacy: .public), rebuilt_documents \(summary.rebuiltDocuments, privacy: .public), rebuilt_messages \(summary.rebuiltMessages, privacy: .public), skipped_reactions \(summary.skippedReactions, privacy: .public), skipped_system_events \(summary.skippedSystemEvents, privacy: .public), skipped_empty \(summary.skippedEmpty, privacy: .public), skipped_attachment_only \(summary.skippedAttachmentOnly, privacy: .public), skipped_undecodable \(summary.skippedUndecodable, privacy: .public), pending_days \(summary.pendingConversationDays, privacy: .public)"
-        )
+        Self.logger.notice("\(Self.logLine(for: outcome.summary), privacy: .public)")
         return outcome.result
+    }
+
+    /// The diagnostic line for one scan: counts only, no content, names or paths.
+    static func logLine(for summary: MessagesScanSummary) -> String {
+        [
+            "Messages scan: rows \(summary.messageRows)", "eligible \(summary.eligibleMessages)",
+            "skipped_reactions \(summary.skippedReactions)", "skipped_system_events \(summary.skippedSystemEvents)",
+            "skipped_empty \(summary.skippedEmpty)", "skipped_attachment_only \(summary.skippedAttachmentOnly)",
+            "skipped_undecodable \(summary.skippedUndecodable)", "documents \(summary.conversationDocuments)",
+            "rebuilt_documents \(summary.rebuiltDocuments)", "rebuilt_messages \(summary.rebuiltMessages)",
+            "decoded_attributed_body \(summary.decodedAttributedBodies)",
+            "truncated_messages \(summary.truncatedMessages)", "omitted_messages \(summary.omittedMessages)",
+            "pending_days \(summary.pendingConversationDays)", "elapsed_ms \(summary.elapsedMilliseconds)",
+        ].joined(separator: ", ")
     }
 
     /// `scan` plus the counts it logs.
@@ -221,25 +251,33 @@ struct MessagesConnector: FileBackedSourceConnector {
         let timeZone = options.timeZone
             ?? previousState.attributes[Self.timeZoneAttribute].flatMap(TimeZone.init(identifier:))
             ?? .current
+        let startedAt = ContinuousClock.now
         let reader = MessagesLibraryReader(
             connectorID: record.id,
             previousState: previousState,
             timeZone: timeZone,
             messagesPerDocument: max(1, options.messagesPerDocument),
+            maximumMessageTextBytes: max(1, options.maximumMessageTextBytes),
+            maximumDocumentTextBytes: max(1, options.maximumDocumentTextBytes),
             maximumRebuiltWindows: max(0, options.maximumRebuiltConversationDaysPerScan),
-            deadline: ContinuousClock.now.advanced(by: options.scanTimeBudget)
+            maximumRebuiltTextBytes: options.maximumRebuiltTextBytesPerScan,
+            deadline: startedAt.advanced(by: options.scanTimeBudget)
         )
         do {
             let outcome = try LocalSQLiteAccess.withDatabase(at: databaseURL, options: sqliteOptions) { connection in
                 try reader.read(connection)
             }
+            var summary = outcome.summary
+            let elapsed = ContinuousClock.now - startedAt
+            summary.elapsedMilliseconds = Int(elapsed.components.seconds) * 1_000
+                + Int(elapsed.components.attoseconds / 1_000_000_000_000_000)
             return (
                 FileBackedSyncResult(
                     changedDocuments: outcome.documents,
                     presentExternalIDs: outcome.presentExternalIDs,
                     fingerprints: outcome.state.fileFingerprints
                 ),
-                outcome.summary
+                summary
             )
         } catch let failure as LocalLibraryReadFailure {
             throw Self.connectorError(for: failure)
@@ -320,7 +358,10 @@ private struct MessagesLibraryReader {
     let previousState: LibrarySyncState
     let timeZone: TimeZone
     let messagesPerDocument: Int
+    let maximumMessageTextBytes: Int
+    let maximumDocumentTextBytes: Int
     let maximumRebuiltWindows: Int
+    let maximumRebuiltTextBytes: Int
     let deadline: ContinuousClock.Instant
 
     private static let appleEpochOffset: Int64 = 978_307_200
@@ -416,6 +457,7 @@ private struct MessagesLibraryReader {
                 return
             }
             previousRowID = rowID
+            summary.messageRows += 1
             switch row.text(3) {
             case "1":
                 summary.skippedReactions += 1
@@ -479,10 +521,13 @@ private struct MessagesLibraryReader {
         // Heavy pass: read and decode the content of the changed days only.
         var documents: [ConnectorDocument] = []
         var rebuiltWindows = 0
+        var rebuiltTextBytes = 0
         var cursor = 0
         while cursor < changed.count, rebuiltWindows < maximumRebuiltWindows {
             try Task.checkCancellation()
-            if rebuiltWindows > 0, ContinuousClock.now >= deadline { break }
+            if rebuiltWindows > 0, ContinuousClock.now >= deadline || rebuiltTextBytes >= maximumRebuiltTextBytes {
+                break
+            }
 
             // Fetch several small days with one query.
             var batchEnd = cursor
@@ -508,6 +553,7 @@ private struct MessagesLibraryReader {
                     content: content,
                     summary: &summary
                 )
+                for document in built { rebuiltTextBytes += document.text.utf8.count }
                 documents.append(contentsOf: built)
                 presentExternalIDs.append(contentsOf: built.map(\.externalID))
                 state.setEntry(LibrarySyncState.Entry(fingerprint: entry.fingerprint), forKey: entry.baseID)
@@ -516,7 +562,8 @@ private struct MessagesLibraryReader {
             cursor = batchEnd
         }
 
-        // Days this scan had no time for keep their previous documents, if any.
+        // Days this scan did not reach keep their previous documents, if any:
+        // the index never shrinks while it is being rebuilt.
         for entry in changed[cursor...] {
             summary.pendingConversationDays += 1
             if let stored = previousState.entry(forKey: entry.baseID) {
@@ -623,9 +670,22 @@ private struct MessagesLibraryReader {
             var senders: [String] = []
             var firstDate: Date?
             var lastDate: Date?
+            var textBytes = 0
+            var omitted = 0
             for light in slice {
                 guard let message = content[light.rowID] else { continue }
-                guard let text = messageText(message, summary: &summary) else { continue }
+                guard var text = messageText(message, summary: &summary) else { continue }
+                if textBytes >= maximumDocumentTextBytes {
+                    // The document is full. Later messages of this part are
+                    // counted rather than moved, so identifiers stay put.
+                    omitted += 1
+                    continue
+                }
+                let limited = MailMessageParser.truncate(text, maximumUTF8Bytes: maximumMessageTextBytes)
+                if limited.wasTruncated {
+                    text = limited.text + " […]"
+                    summary.truncatedMessages += 1
+                }
                 let date = Date(timeIntervalSince1970: TimeInterval(light.seconds + Self.appleEpochOffset))
                 let sender: String
                 if message.isFromMe {
@@ -638,17 +698,28 @@ private struct MessagesLibraryReader {
                     sender = "Unknown sender"
                 }
                 if !senders.contains(sender) { senders.append(sender) }
-                lines.append("[\(ZonedDateParts(date: date, timeZone: timeZone).clockTime)] \(sender): \(text)")
+                let line = "[\(ZonedDateParts(date: date, timeZone: timeZone).clockTime)] \(sender): \(text)"
+                textBytes += line.utf8.count + 1
+                lines.append(line)
                 firstDate = firstDate ?? date
                 lastDate = date
             }
-            guard !lines.isEmpty, let firstDate, let lastDate else { continue }
-            summary.rebuiltMessages += lines.count
+            guard !lines.isEmpty, let firstDate, let lastDate else {
+                summary.omittedMessages += omitted
+                continue
+            }
+            let messageCount = lines.count
+            summary.rebuiltMessages += messageCount
+            if omitted > 0 {
+                summary.omittedMessages += omitted
+                lines.append("[\(omitted) more \(omitted == 1 ? "message" : "messages") here not shown]")
+            }
 
             let header = [
                 "Conversation: \(title)",
                 "Participants: \(conversation.participantList)",
-                "Date: \(longDay) (\(isoDay))",
+                // The day and the clock times are in this zone, wherever the Mac is now.
+                "Date: \(longDay) (\(isoDay)), times in \(timeZone.identifier)",
                 "",
             ]
             var metadata: [String: String] = [
@@ -661,7 +732,8 @@ private struct MessagesLibraryReader {
                 "endDate": ZonedDateParts.utcInstant(lastDate),
                 // The conversation day in the zone that defines it; `date` is the instant.
                 "day": isoDay,
-                "messageCount": String(lines.count),
+                "timeZone": timeZone.identifier,
+                "messageCount": String(messageCount),
             ]
             if metadata["senderOrHandle"]?.isEmpty == true {
                 // Only the user wrote in this part; name the other side of the conversation.
@@ -687,9 +759,11 @@ private struct MessagesLibraryReader {
     private func messageText(_ message: HeavyMessage, summary: inout MessagesScanSummary) -> String? {
         var raw = message.text ?? ""
         var failedToDecode = false
+        var decodedFromBody = false
         if raw.isEmpty, let body = message.attributedBody {
             if let decoded = MessagesAttributedBodyDecoder.plainText(from: body) {
                 raw = decoded
+                decodedFromBody = true
             } else {
                 failedToDecode = true
             }
@@ -697,7 +771,10 @@ private struct MessagesLibraryReader {
         // U+FFFC stands in for an attachment; U+FFFD is a decoding artefact.
         let cleaned = String(raw.unicodeScalars.filter { $0.value != 0xFFFC && $0.value != 0xFFFD })
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard cleaned.isEmpty else { return cleaned }
+        guard cleaned.isEmpty else {
+            if decodedFromBody { summary.decodedAttributedBodies += 1 }
+            return cleaned
+        }
         if failedToDecode {
             summary.skippedUndecodable += 1
         } else if message.hasAttachments || !raw.isEmpty {
@@ -713,7 +790,8 @@ private struct MessagesLibraryReader {
     /// `message.date` counts nanoseconds from 2001-01-01 on current macOS and
     /// seconds on old versions.
     private static func secondsSinceAppleEpoch(_ rawDate: Int64) -> Int64 {
-        abs(rawDate) > 1_000_000_000_000 ? rawDate / 1_000_000_000 : rawDate
+        // `magnitude`, because `abs` traps on a corrupt `Int64.min`.
+        rawDate.magnitude > 1_000_000_000_000 ? rawDate / 1_000_000_000 : rawDate
     }
 
     private static func firstNonEmpty(_ values: String...) -> String? {

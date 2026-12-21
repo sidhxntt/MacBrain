@@ -200,7 +200,9 @@ enum MailMessageParser {
 
     static func string(from bytes: [UInt8], charset: String?) -> String {
         let data = Data(bytes)
-        if let name = charset?.trimmingCharacters(in: .whitespaces), !name.isEmpty {
+        let name = charset?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+        let declaresUTF8 = name == "utf-8" || name == "utf8"
+        if !name.isEmpty, !declaresUTF8 {
             let encoding = CFStringConvertIANACharSetNameToEncoding(name as CFString)
             if encoding != kCFStringEncodingInvalidId {
                 let nsEncoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(encoding))
@@ -208,10 +210,55 @@ enum MailMessageParser {
             }
         }
         if let utf8 = String(data: data, encoding: .utf8) { return utf8 }
+        // Not strictly valid UTF-8. A body cut off mid-character, or with a
+        // few damaged bytes, is still UTF-8: replace the bad bytes instead of
+        // misreading every accented character in it as Windows-1252.
+        if declaresUTF8 || looksLikeDamagedUTF8(bytes) {
+            return String(decoding: bytes, as: UTF8.self)
+        }
         // Windows-1252 maps every byte Mail is likely to have stored.
         return String(data: data, encoding: .windowsCP1252)
             ?? String(data: data, encoding: .isoLatin1)
             ?? String(decoding: data, as: UTF8.self)
+    }
+
+    /// True when well-formed UTF-8 sequences outnumber the bytes that are
+    /// not part of one. Text in a single-byte charset almost never forms a
+    /// well-formed multi-byte sequence, so it is not mistaken for UTF-8.
+    private static func looksLikeDamagedUTF8(_ bytes: [UInt8]) -> Bool {
+        var valid = 0
+        var invalid = 0
+        var index = 0
+        let end = min(bytes.count, 64 * 1024)
+        while index < end {
+            let byte = bytes[index]
+            if byte < 0x80 {
+                index += 1
+                continue
+            }
+            let length: Int
+            switch byte {
+            case 0xC2...0xDF: length = 2
+            case 0xE0...0xEF: length = 3
+            case 0xF0...0xF4: length = 4
+            default: length = 0
+            }
+            var isValid = length > 0 && index + length <= bytes.count
+            if isValid {
+                for offset in 1..<length where bytes[index + offset] & 0xC0 != 0x80 {
+                    isValid = false
+                    break
+                }
+            }
+            if isValid {
+                valid += 1
+                index += length
+            } else {
+                invalid += 1
+                index += 1
+            }
+        }
+        return valid > 0 && invalid <= valid
     }
 
     private static func hexValue(_ byte: UInt8) -> UInt8? {
@@ -433,7 +480,8 @@ enum MailMessageParser {
                     ?? range.upperBound
                 let nextLine = min(newline + 1, range.upperBound)
                 if newline - lineStart >= delimiter.count, bytes[lineStart] == 0x2D,
-                   ByteSearch.matches(delimiter, in: bytes, at: lineStart)
+                   ByteSearch.matches(delimiter, in: bytes, at: lineStart),
+                   isDelimiterEnd(at: lineStart + delimiter.count, lineEnd: newline)
                 {
                     if let start = partStart {
                         // The line break before a delimiter belongs to the delimiter.
@@ -456,6 +504,16 @@ enum MailMessageParser {
                 parts.append(start..<range.upperBound)
             }
             return parts
+        }
+
+        /// A delimiter line is the boundary followed by nothing, by white
+        /// space, or by the closing `--`. Anything else is another boundary
+        /// that merely starts with this one (`outer` and `outer-2`).
+        private func isDelimiterEnd(at index: Int, lineEnd: Int) -> Bool {
+            guard index < lineEnd else { return true }
+            let byte = bytes[index]
+            if byte == 0x0D || byte == 0x20 || byte == 0x09 { return true }
+            return byte == 0x2D && index + 1 < lineEnd && bytes[index + 1] == 0x2D
         }
     }
 
@@ -590,16 +648,43 @@ enum HTMLTextExtractor {
         }
     }
 
-    private static let namedEntities: [String: String] = [
-        "amp": "&", "lt": "<", "gt": ">", "quot": "\"", "apos": "'", "nbsp": " ",
-        "copy": "\u{00A9}", "reg": "\u{00AE}", "trade": "\u{2122}", "hellip": "\u{2026}",
-        "mdash": "\u{2014}", "ndash": "\u{2013}", "lsquo": "\u{2018}", "rsquo": "\u{2019}",
-        "ldquo": "\u{201C}", "rdquo": "\u{201D}", "bull": "\u{2022}", "middot": "\u{00B7}",
-        "euro": "\u{20AC}", "pound": "\u{00A3}", "yen": "\u{00A5}", "cent": "\u{00A2}",
-        "deg": "\u{00B0}", "laquo": "\u{00AB}", "raquo": "\u{00BB}", "times": "\u{00D7}",
-        "rarr": "\u{2192}", "larr": "\u{2190}", "zwnj": "", "zwj": "", "shy": "",
-        "ensp": " ", "emsp": " ", "thinsp": " ",
-    ]
+    /// The HTML Latin-1 entities, which are named in code point order from U+00A0 to U+00FF.
+    private static let latin1EntityNames = """
+        nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy reg macr \
+        deg plusmn sup2 sup3 acute micro para middot cedil sup1 ordm raquo frac14 frac12 frac34 iquest \
+        Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml Igrave Iacute Icirc Iuml \
+        ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig \
+        agrave aacute acirc atilde auml aring aelig ccedil egrave eacute ecirc euml igrave iacute icirc iuml \
+        eth ntilde ograve oacute ocirc otilde ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml
+        """
+
+    private static let namedEntities: [String: String] = {
+        var entities: [String: String] = [
+            "amp": "&", "lt": "<", "gt": ">", "quot": "\"", "apos": "'",
+            // Typographic and symbol entities that mail commonly uses.
+            "trade": "\u{2122}", "hellip": "\u{2026}", "mdash": "\u{2014}", "ndash": "\u{2013}",
+            "lsquo": "\u{2018}", "rsquo": "\u{2019}", "sbquo": "\u{201A}",
+            "ldquo": "\u{201C}", "rdquo": "\u{201D}", "bdquo": "\u{201E}",
+            "lsaquo": "\u{2039}", "rsaquo": "\u{203A}", "bull": "\u{2022}", "euro": "\u{20AC}",
+            "dagger": "\u{2020}", "Dagger": "\u{2021}", "permil": "\u{2030}",
+            "prime": "\u{2032}", "Prime": "\u{2033}", "frasl": "\u{2044}", "minus": "\u{2212}",
+            "le": "\u{2264}", "ge": "\u{2265}", "ne": "\u{2260}", "asymp": "\u{2248}", "infin": "\u{221E}",
+            "larr": "\u{2190}", "uarr": "\u{2191}", "rarr": "\u{2192}", "darr": "\u{2193}", "harr": "\u{2194}",
+            "OElig": "\u{0152}", "oelig": "\u{0153}", "Scaron": "\u{0160}", "scaron": "\u{0161}",
+            "Yuml": "\u{0178}", "fnof": "\u{0192}", "circ": "\u{02C6}", "tilde": "\u{02DC}",
+            "hearts": "\u{2665}", "check": "\u{2713}", "star": "\u{2606}",
+            // Spaces and invisible characters; the writer collapses or drops them.
+            "ensp": "\u{2002}", "emsp": "\u{2003}", "thinsp": "\u{2009}",
+            "zwnj": "\u{200C}", "zwj": "", "lrm": "", "rlm": "",
+        ]
+        let names = latin1EntityNames.split(separator: " ")
+        for (offset, name) in names.enumerated() {
+            if let scalar = Unicode.Scalar(UInt32(0xA0 + offset)) {
+                entities[String(name)] = String(Character(scalar))
+            }
+        }
+        return entities
+    }()
 
     /// Bytes at which ordinary text stops: markup, entities, whitespace, and
     /// the lead bytes of the invisible and space characters handled below.
@@ -741,16 +826,31 @@ enum HTMLTextExtractor {
         return tagEnd
     }
 
+    private static let headName = Array("head".utf8)
+    private static let bodyName = Array("body".utf8)
+
     /// Returns the index after `</name>`, or the end when it is never closed.
+    /// A `<head>` that is never closed ends where `<body` starts, so that an
+    /// unclosed head does not swallow the whole message.
     private static func skipElement(
         named name: [UInt8],
         in buffer: UnsafeBufferPointer<UInt8>,
         count: Int,
         from start: Int
     ) -> Int {
+        let stopsAtBody = name == headName
         var search = start
         while let open = ByteSearch.index(of: 0x3C, in: buffer, from: search, to: count) {
             search = open + 1
+            if stopsAtBody, open + 1 + bodyName.count < count {
+                var isBody = true
+                for offset in bodyName.indices where buffer[open + 1 + offset] | 0x20 != bodyName[offset] {
+                    isBody = false
+                    break
+                }
+                let after = buffer[open + 1 + bodyName.count]
+                if isBody, !isASCIILetter(after), !isASCIIDigit(after) { return open }
+            }
             guard open + 1 + name.count < count, buffer[open + 1] == 0x2F else { continue }
             var matched = true
             for offset in name.indices where buffer[open + 2 + offset] | 0x20 != name[offset] {

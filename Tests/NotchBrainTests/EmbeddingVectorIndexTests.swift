@@ -29,10 +29,11 @@ struct EmbeddingVectorIndexTests {
         #expect(hits.map(\.chunkID) == expected.map(\.chunkID))
         #expect(hits.map(\.sourceID) == expected.map(\.sourceID))
         for (hit, reference) in zip(hits, expected) {
-            #expect(abs(hit.cosineSimilarity - reference.cosineSimilarity) < 1e-5)
+            // Components are held as 16-bit floats in memory.
+            #expect(abs(hit.cosineSimilarity - reference.cosineSimilarity) < 1e-3)
         }
         #expect(hits.map(\.cosineSimilarity) == hits.map(\.cosineSimilarity).sorted(by: >))
-        #expect(hits.allSatisfy { (-1.0001...1.0001).contains($0.cosineSimilarity) })
+        #expect(hits.allSatisfy { (-1.001...1.001).contains($0.cosineSimilarity) })
     }
 
     @Test
@@ -85,7 +86,7 @@ struct EmbeddingVectorIndexTests {
         )
 
         #expect(hits.first?.chunkID == SyntheticVectorStore.chunkID(seed: 3, row: 59))
-        #expect((hits.first?.cosineSimilarity ?? 0) > 0.9999)
+        #expect((hits.first?.cosineSimilarity ?? 0) > 0.999)
         #expect(await index.statistics().segmentLoads == 3)
         #expect(await index.statistics().cachedVectorCount == 110)
         #expect(await store.requestedSourceIDs.last == second)
@@ -160,35 +161,102 @@ struct EmbeddingVectorIndexTests {
     }
 
     @Test
-    func memoryBudgetBoundsTheCacheAndStreamsWhatDoesNotFit() async throws {
+    func memoryCapKeepsTheSmallestSourcesAndLeavesTheRestOut() async throws {
         let dimension = 24
+        let bytesPerVector = EmbeddingVectorIndex.bytesPerVector(dimension: dimension)
+        #expect(bytesPerVector == dimension * 2 + 16)
+        #expect(EmbeddingVectorIndex.bytesPerVector(dimension: 256) == 528)
         let store = SyntheticVectorStore(dimension: dimension, identifier: Self.identifier)
-        let sources = [UUID(), UUID(), UUID()].sorted { $0.uuidString < $1.uuidString }
-        for (offset, sourceID) in sources.enumerated() {
-            await store.setSource(sourceID, rowCount: 300, seed: offset + 1)
-        }
-        let bytesPerSource = 300 * EmbeddingVectorIndex.bytesPerVector(dimension: dimension)
-        #expect(EmbeddingVectorIndex.bytesPerVector(dimension: dimension) == dimension * 4 + 16)
+        let small = UUID()
+        let medium = UUID()
+        let large = UUID()
+        let huge = UUID()
+        await store.setSource(small, rowCount: 100, seed: 1)
+        await store.setSource(medium, rowCount: 200, seed: 2)
+        await store.setSource(large, rowCount: 300, seed: 3)
         var configuration = EmbeddingVectorIndex.Configuration()
-        configuration.memoryBudgetBytes = bytesPerSource * 2 + 100
-        configuration.pageSize = 100
+        configuration.memoryBudgetBytes = 350 * bytesPerVector
+        configuration.pageSize = 64
         let index = EmbeddingVectorIndex(configuration: configuration)
         let query = store.generator.vector(stream: 42, index: 1)
-        let expected = await store.bruteForce(query: query, sourceIDs: Set(sources), limit: 12)
-
-        for _ in 0..<2 {
-            let hits = try await index.nearest(
-                to: query, indexIdentifier: Self.identifier, sourceIDs: nil, limit: 12, from: store
-            )
-            #expect(hits.map(\.chunkID) == expected.map(\.chunkID))
+        func search(_ sourceIDs: Set<UUID>?) async throws -> [UUID] {
+            try await index.nearest(
+                to: query, indexIdentifier: Self.identifier, sourceIDs: sourceIDs, limit: 12, from: store
+            ).map(\.chunkID)
         }
 
-        let statistics = await index.statistics()
-        #expect(statistics.cachedBytes == bytesPerSource * 2)
+        // All three do not fit: the two smallest are searched, the largest is not.
+        let withoutLarge = await store.bruteForce(query: query, sourceIDs: [small, medium], limit: 12).map(\.chunkID)
+        #expect(try await search(nil) == withoutLarge)
+        #expect(try await search([small, medium, large]) == withoutLarge)
+        var statistics = await index.statistics()
+        #expect(statistics.skippedSourceSearches == 2)
+        #expect(statistics.cachedVectorCount == 300)
+        #expect(statistics.vectorsRead == 300) // the large source was never read
+        // Its size was asked for once, not on every search.
+        #expect(await store.countRequests == 3)
+
+        // Named on its own it fits, and the others give way.
+        #expect(try await search([large]) == store.bruteForce(query: query, sourceIDs: [large], limit: 12).map(\.chunkID))
+        statistics = await index.statistics()
+        #expect(statistics.skippedSourceSearches == 2)
+        #expect(statistics.cachedVectorCount == 300)
         #expect(statistics.cachedBytes <= configuration.memoryBudgetBytes)
-        #expect(statistics.segmentLoads == 2)
-        // The third source was read page by page on both searches.
-        #expect(statistics.streamedSourceScans == 2)
+
+        // A source larger than the whole cap is never loaded, and nothing breaks.
+        await store.setSource(huge, rowCount: 400, seed: 4)
+        #expect(try await search([huge]).isEmpty)
+        #expect(try await search([huge, small]) == store.bruteForce(query: query, sourceIDs: [small], limit: 12).map(\.chunkID))
+        statistics = await index.statistics()
+        #expect(statistics.skippedSourceSearches == 4)
+        #expect(statistics.cachedBytes <= configuration.memoryBudgetBytes)
+        #expect(await store.rowsServed == 300 + 300 + 100)
+    }
+
+    /// A load that takes longer than a question can wait does not hold the
+    /// question up, is not thrown away, and is not started twice.
+    @Test(.timeLimit(.minutes(1)))
+    func aSlowLoadIsNotWaitedForButFinishesForTheNextSearch() async throws {
+        let store = SyntheticVectorStore(dimension: 16, identifier: Self.identifier)
+        let sourceID = UUID()
+        await store.setSource(sourceID, rowCount: 300, seed: 1)
+        await store.setPageDelay(.milliseconds(150)) // three pages: about half a second
+        var configuration = EmbeddingVectorIndex.Configuration()
+        configuration.pageSize = 100
+        configuration.loadPatience = .milliseconds(40)
+        let index = EmbeddingVectorIndex(configuration: configuration)
+        let query = store.generator.vector(stream: 1, index: 250)
+
+        let start = ContinuousClock.now
+        let first = try await index.nearest(
+            to: query, indexIdentifier: Self.identifier, sourceIDs: nil, limit: 3, from: store
+        )
+        let waited = (ContinuousClock.now - start).vectorTestMilliseconds
+
+        #expect(first.isEmpty)
+        #expect(waited < 400) // returned before the load could have finished
+        #expect(await index.statistics().searchesNotWaitedFor == 1)
+
+        await index.waitUntilIdle()
+        #expect(await index.statistics().cachedVectorCount == 300)
+        await store.setPageDelay(.zero)
+        let second = try await index.nearest(
+            to: query, indexIdentifier: Self.identifier, sourceIDs: nil, limit: 3, from: store
+        )
+        #expect(second.first?.chunkID == SyntheticVectorStore.chunkID(seed: 1, row: 250))
+        #expect(await store.rowsServed == 300) // read once
+        #expect(await index.statistics().searchesNotWaitedFor == 1)
+    }
+
+    @Test
+    func memoryLimitCanBeSetInUserDefaults() throws {
+        let suiteName = "notchbrain-vector-index-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        #expect(EmbeddingVectorIndex.Configuration(defaults: defaults).memoryBudgetBytes == 512 * 1_024 * 1_024)
+        defaults.set(96, forKey: "MacBrain.VectorIndex.memoryLimitMB")
+        #expect(EmbeddingVectorIndex.Configuration(defaults: defaults).memoryBudgetBytes == 96 * 1_024 * 1_024)
     }
 
     @Test
@@ -213,7 +281,7 @@ struct EmbeddingVectorIndexTests {
         try await search(sources[1])
         try await search(sources[2]) // evicts sources[0], the least recently used
         #expect(await index.statistics().segmentLoads == 3)
-        #expect(await index.statistics().streamedSourceScans == 0)
+        #expect(await index.statistics().skippedSourceSearches == 0)
         #expect(await index.statistics().cachedVectorCount == 200)
 
         try await search(sources[1]) // still cached
@@ -246,16 +314,22 @@ struct EmbeddingVectorIndexTests {
     /// The bound is deliberately loose (a debug build on a busy machine); the
     /// measured numbers are printed for the report. Building the matrix is
     /// timed separately and not part of the bound.
-    @Test(.timeLimit(.minutes(5)))
+    /// `NOTCHBRAIN_VECTOR_BENCH_ROWS` and `NOTCHBRAIN_VECTOR_BENCH_DIMENSION`
+    /// run it at another size (for example 500000 x 256).
+    @Test(.timeLimit(.minutes(10)))
     func topKOverFiftyThousandVectorsStaysFarInsideTheRetrievalTimeout() async throws {
-        let rowCount = 50_000
-        let dimension = 768
+        let environment = ProcessInfo.processInfo.environment
+        let rowCount = environment["NOTCHBRAIN_VECTOR_BENCH_ROWS"].flatMap(Int.init) ?? 50_000
+        let dimension = environment["NOTCHBRAIN_VECTOR_BENCH_DIMENSION"].flatMap(Int.init) ?? 768
         let limit = 16
-        let store = SyntheticVectorStore(dimension: dimension, identifier: Self.identifier)
+        let store = SyntheticVectorStore(dimension: dimension, identifier: Self.identifier, distinctRows: rowCount)
         let sourceID = UUID()
         await store.setSource(sourceID, rowCount: rowCount, seed: 1)
-        let index = EmbeddingVectorIndex()
-        let plantedRow = 31_337
+        var configuration = EmbeddingVectorIndex.Configuration()
+        let bytes = rowCount * EmbeddingVectorIndex.bytesPerVector(dimension: dimension)
+        configuration.memoryBudgetBytes = max(configuration.memoryBudgetBytes, bytes)
+        let index = EmbeddingVectorIndex(configuration: configuration)
+        let plantedRow = rowCount * 5 / 8
         let query = store.generator.vector(stream: 1, index: plantedRow)
 
         let buildStart = ContinuousClock.now
@@ -283,13 +357,14 @@ struct EmbeddingVectorIndexTests {
             buildMilliseconds, Double(statistics.cachedBytes) / 1_048_576
         ))
 
-        #expect(median < 1_000)
+        // 1,000 ms for 50,000 x 768, scaled with the amount of data.
+        #expect(median < max(1_000, 1_000 * Double(rowCount * dimension) / Double(50_000 * 768)))
         #expect(warmHits == coldHits)
         #expect(warmHits.count == limit)
         #expect(warmHits.first?.chunkID == SyntheticVectorStore.chunkID(seed: 1, row: plantedRow))
-        #expect((warmHits.first?.cosineSimilarity ?? 0) > 0.9999)
+        #expect((warmHits.first?.cosineSimilarity ?? 0) > 0.999)
         #expect(statistics.cachedVectorCount == rowCount)
-        #expect(statistics.cachedBytes == rowCount * (dimension * 4 + 16))
+        #expect(statistics.cachedBytes == bytes)
         #expect(statistics.segmentLoads == 1)
     }
 }
@@ -303,10 +378,12 @@ struct SyntheticEmbeddingVectors: Sendable {
     let dimension: Int
     private let pool: [Float]
 
-    init(dimension: Int) {
+    /// Rows of one stream are distinct for about `poolSize - dimension` of
+    /// them; pass a larger pool for more rows than the default allows.
+    init(dimension: Int, poolSize: Int = 1 << 18) {
         self.dimension = dimension
         var state: UInt64 = 0x9E37_79B9_7F4A_7C15
-        pool = (0..<(1 << 18)).map { _ in
+        pool = (0..<poolSize).map { _ in
             state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
             return Float(Int32(truncatingIfNeeded: state >> 33)) / Float(Int32.max)
         }
@@ -346,9 +423,11 @@ actor SyntheticVectorStore: EmbeddingVectorSource {
     private(set) var pageRequests = 0
     private(set) var requestedSourceIDs: [UUID] = []
     private(set) var rowsServed = 0
+    private(set) var countRequests = 0
+    private var pageDelay: Duration = .zero
 
-    init(dimension: Int, identifier: String) {
-        generator = SyntheticEmbeddingVectors(dimension: dimension)
+    init(dimension: Int, identifier: String, distinctRows: Int = 0) {
+        generator = SyntheticEmbeddingVectors(dimension: dimension, poolSize: max(1 << 18, 2 * distinctRows + dimension + 1))
         self.identifier = identifier
     }
 
@@ -361,6 +440,10 @@ actor SyntheticVectorStore: EmbeddingVectorSource {
             seed: seed,
             revision: EmbeddingRevision(revision: previous.revision + 1, removals: previous.removals + 1)
         )
+    }
+
+    func setPageDelay(_ delay: Duration) {
+        pageDelay = delay
     }
 
     /// Adds vectors after the existing ones, as the embedding backfill does:
@@ -384,6 +467,7 @@ actor SyntheticVectorStore: EmbeddingVectorSource {
     }
 
     func embeddingVectorCount(sourceID: UUID, indexIdentifier: String) -> Int {
+        countRequests += 1
         guard indexIdentifier == identifier else { return 0 }
         return streams[sourceID]?.rowCount ?? 0
     }
@@ -395,9 +479,12 @@ actor SyntheticVectorStore: EmbeddingVectorSource {
         dimension: Int,
         after cursor: Int64?,
         limit: Int
-    ) -> EmbeddingVectorPage {
+    ) async -> EmbeddingVectorPage {
         pageRequests += 1
         requestedSourceIDs.append(sourceID)
+        if pageDelay > .zero {
+            try? await Task.sleep(for: pageDelay)
+        }
         guard indexIdentifier == identifier, dimension == generator.dimension,
               let stream = streams[sourceID] else { return EmbeddingVectorPage(cursor: cursor) }
         let start = cursor.map(Int.init) ?? 0

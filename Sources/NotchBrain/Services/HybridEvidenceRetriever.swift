@@ -33,12 +33,13 @@ actor HybridEvidenceRetriever {
             // The question is embedded as typed (the punctuation-free form is
             // for keyword search) with the model's query prefix, and compared
             // only with vectors stored under the current index identifier.
+            let embeddingConfiguration = EmbeddingModelConfiguration.resolve(embeddingModel)
             let embeddings = try await provider.embeddings(
                 model: embeddingModel,
-                input: [EmbeddingModelConfiguration.resolve(embeddingModel).queryInput(query.collapsedWhitespace)]
+                input: [embeddingConfiguration.queryInput(query.collapsedWhitespace)]
             )
             semantic = try await database.nearestChunkMatches(
-                to: embeddings.first?.values ?? [],
+                to: embeddingConfiguration.storedVector(from: embeddings.first?.values ?? []),
                 indexIdentifier: EmbeddingIndex.currentIdentifier(embeddingModel: embeddingModel),
                 limit: candidateLimit,
                 sourceIDs: sourceIDs

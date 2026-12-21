@@ -244,7 +244,7 @@ actor IndexingJobCoordinator {
                     zip(batch, vectors).map { item, vector in
                         StoredEmbedding(
                             chunkID: item.chunkID,
-                            vector: vector.values,
+                            vector: inputConfiguration.storedVector(from: vector.values),
                             indexIdentifier: indexIdentifier,
                             updatedAt: now()
                         )

@@ -6,8 +6,9 @@ import Foundation
 /// Every vector is written with `currentIdentifier(embeddingModel:)`, and the
 /// backfill, the coverage counts and vector search treat a vector stored under
 /// any other identifier as missing. The identifier names everything that
-/// decides what a stored vector means: the model, the task-prefix scheme, the
-/// header embedded with each chunk, and the storage format. Changing any of
+/// decides what a stored vector means: the model, the task-prefix scheme, how
+/// many of the model's dimensions are kept, the header embedded with each
+/// chunk, and the storage format. Changing any of
 /// them therefore re-embeds the whole index automatically, and a query vector
 /// is never compared with vectors produced under another scheme.
 enum EmbeddingIndex {
@@ -21,6 +22,7 @@ enum EmbeddingIndex {
         return [
             configuration.model,
             "prefix:\(configuration.prefixes.scheme)",
+            "dim:\(configuration.dimensions.scheme)",
             "header:\(EmbeddingInput.headerScheme)",
             "format:\(EmbeddingVectorCodec.formatVersion)"
         ].joined(separator: "|")
@@ -49,13 +51,35 @@ struct EmbeddingTaskPrefixes: Equatable, Sendable {
     )
 }
 
-/// How text is prepared for one embedding model.
+/// How much of an embedding model's output is stored and searched.
+struct EmbeddingStoredDimensions: Equatable, Sendable {
+    /// Names this choice inside the index identifier.
+    let scheme: String
+    /// The model's full output size, when only its leading part is kept.
+    let nativeCount: Int?
+    let storedCount: Int?
+
+    /// Every component the model returns.
+    static let native = EmbeddingStoredDimensions(scheme: "native", nativeCount: nil, storedCount: nil)
+
+    /// nomic-embed-text v1.5 was trained with Matryoshka Representation
+    /// Learning: the leading components of its 768-dimensional output are a
+    /// usable embedding on their own. Its model card gives the recipe (layer
+    /// norm, keep the first N, normalise) and reports MTEB 62.28 at 768
+    /// dimensions and 61.04 at 256. A third of the size means a third of the
+    /// disk, memory and search time, which is what makes a source with
+    /// hundreds of thousands of chunks searchable at all.
+    static let nomicMatryoshka256 = EmbeddingStoredDimensions(scheme: "mrl-256-of-768", nativeCount: 768, storedCount: 256)
+}
+
+/// How text is prepared for one embedding model, and what is kept of its output.
 struct EmbeddingModelConfiguration: Equatable, Sendable {
     /// The model name as the identifier records it: trimmed, lowercased and
     /// without a `:latest` tag, so `nomic-embed-text` and
     /// `nomic-embed-text:latest` share one index.
     let model: String
     let prefixes: EmbeddingTaskPrefixes
+    let dimensions: EmbeddingStoredDimensions
 
     /// Prefixes by model family (the name before `:`). A model that is not
     /// listed gets none; add an entry here to configure one.
@@ -63,10 +87,23 @@ struct EmbeddingModelConfiguration: Equatable, Sendable {
         "nomic-embed-text": .nomicSearch
     ]
 
+    /// Stored dimensions by exact model name (after `canonicalName`). Only
+    /// names known to be nomic-embed-text v1.5 are listed: in the Ollama
+    /// registry `latest` and `v1.5` are the same model file, while v1 of the
+    /// model was not trained for truncation. Anything else keeps every
+    /// component.
+    static let storedDimensionsByModel: [String: EmbeddingStoredDimensions] = [
+        "nomic-embed-text": .nomicMatryoshka256,
+        "nomic-embed-text:v1.5": .nomicMatryoshka256,
+        "nomic-embed-text:137m-v1.5-fp16": .nomicMatryoshka256
+    ]
+
     static func resolve(_ embeddingModel: String) -> EmbeddingModelConfiguration {
-        EmbeddingModelConfiguration(
-            model: canonicalName(of: embeddingModel),
-            prefixes: prefixesByFamily[family(of: embeddingModel)] ?? .none
+        let model = canonicalName(of: embeddingModel)
+        return EmbeddingModelConfiguration(
+            model: model,
+            prefixes: prefixesByFamily[family(of: embeddingModel)] ?? .none,
+            dimensions: storedDimensionsByModel[model] ?? .native
         )
     }
 
@@ -98,6 +135,26 @@ struct EmbeddingModelConfiguration: Equatable, Sendable {
     /// The text embedded for a question.
     func queryInput(_ query: String) -> String {
         prefixes.query + query
+    }
+
+    /// The part of a model output that is stored for a chunk and compared for
+    /// a question. Both go through here, so they always have the same shape.
+    ///
+    /// For a truncated model this is the model card's recipe: layer norm over
+    /// the full output, then the leading components. Layer norm is "subtract
+    /// the mean, divide by the standard deviation"; the division scales every
+    /// component alike and disappears when the result is scaled to unit
+    /// length (on storage, and on every query), so only the mean is removed
+    /// here. An output of an unexpected size is passed through whole.
+    func storedVector(from output: [Float]) -> [Float] {
+        guard let nativeCount = dimensions.nativeCount, let storedCount = dimensions.storedCount,
+              output.count == nativeCount, storedCount < nativeCount else { return output }
+        var mean: Float = 0
+        vDSP_meanv(output, 1, &mean, vDSP_Length(nativeCount))
+        var shift = -mean
+        var leading = [Float](repeating: 0, count: storedCount)
+        vDSP_vsadd(output, 1, &shift, &leading, 1, vDSP_Length(storedCount))
+        return leading
     }
 }
 

@@ -30,7 +30,7 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
 
     private let logger = Logger(subsystem: "com.macbrain.app", category: "connector-index")
     private let connection: SQLiteConnection
-    private let vectorIndex = EmbeddingVectorIndex()
+    private let vectorIndex = EmbeddingVectorIndex(configuration: .init(defaults: .standard))
     private(set) var schemaVersion = 0
 
     init() throws {
@@ -751,6 +751,11 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
     /// Cache counters of the in-memory vector index (counts and bytes only).
     func vectorIndexStatistics() async -> EmbeddingVectorIndex.Statistics {
         await vectorIndex.statistics()
+    }
+
+    /// Returns once the in-memory vector index is not loading anything.
+    func waitForVectorIndex() async {
+        await vectorIndex.waitUntilIdle()
     }
 
     /// Per-source change counters that triggers keep on the `embeddings`

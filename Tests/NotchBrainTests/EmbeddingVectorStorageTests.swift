@@ -8,11 +8,11 @@ struct EmbeddingInputTests {
     func identifierNamesModelPrefixSchemeHeaderSchemeAndStorageFormat() {
         #expect(
             EmbeddingIndex.currentIdentifier(embeddingModel: "nomic-embed-text")
-                == "nomic-embed-text|prefix:nomic-search-v1|header:title-date-kind-v1|format:f32le-unit-v1"
+                == "nomic-embed-text|prefix:nomic-search-v1|dim:mrl-256-of-768|header:title-date-kind-v1|format:f32le-unit-v1"
         )
         #expect(
             EmbeddingIndex.currentIdentifier(embeddingModel: "test-embed")
-                == "test-embed|prefix:none|header:title-date-kind-v1|format:f32le-unit-v1"
+                == "test-embed|prefix:none|dim:native|header:title-date-kind-v1|format:f32le-unit-v1"
         )
         // The old identifier was the bare model name, so every old vector is stale.
         #expect(EmbeddingIndex.currentIdentifier(embeddingModel: "nomic-embed-text") != "nomic-embed-text")
@@ -45,6 +45,60 @@ struct EmbeddingInputTests {
             #expect(configuration.queryInput("where is the lease") == "where is the lease")
             #expect(configuration.documentInput(header: "Lease | file", text: "Signed in May.") == "Lease | file\nSigned in May.")
         }
+    }
+
+    /// nomic-embed-text v1.5 is stored at 256 of its 768 dimensions, by the
+    /// model card's recipe: layer norm, keep the leading part, normalise.
+    @Test
+    func matryoshkaModelsKeepTheLeadingDimensionsAfterLayerNorm() {
+        let output = SyntheticEmbeddingVectors(dimension: 768).vector(stream: 3, index: 11).map { $0 * 7 + 0.02 }
+        // The recipe written out: F.layer_norm (eps 1e-5), [:256], F.normalize.
+        let mean = output.reduce(0, +) / 768
+        let variance = output.reduce(Float(0)) { $0 + ($1 - mean) * ($1 - mean) } / 768
+        let layerNormed = output.map { ($0 - mean) / (variance + 1e-5).squareRoot() }
+        let reference = EmbeddingVectorCodec.normalized(Array(layerNormed.prefix(256)))
+
+        for model in ["nomic-embed-text", "nomic-embed-text:latest", "nomic-embed-text:v1.5"] {
+            let configuration = EmbeddingModelConfiguration.resolve(model)
+            #expect(configuration.dimensions == .nomicMatryoshka256)
+            let stored = EmbeddingVectorCodec.normalized(configuration.storedVector(from: output))
+            #expect(stored.count == 256)
+            #expect(zip(stored, reference).allSatisfy { abs($0 - $1) < 1e-5 })
+            // An output of another size is not a v1.5 output: left whole.
+            #expect(configuration.storedVector(from: [3, 4]) == [3, 4])
+        }
+        // Not known to be Matryoshka-trained: every component is kept.
+        for model in ["nomic-embed-text:v1", "mxbai-embed-large", "test-embed"] {
+            let configuration = EmbeddingModelConfiguration.resolve(model)
+            #expect(configuration.dimensions == .native)
+            #expect(configuration.storedVector(from: output) == output)
+        }
+        #expect(EmbeddingIndex.currentIdentifier(embeddingModel: "nomic-embed-text:v1").contains("|dim:native|"))
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func chunksAndQuestionsOfAMatryoshkaModelAreBothStoredAndComparedAt256Dimensions() async throws {
+        let fixture = try VectorFixture()
+        let sourceID = UUID()
+        let chunk = try await fixture.addChunk(sourceID: sourceID, text: "Signed in May.")
+        let provider = RecordingEmbeddingProvider(vector: SyntheticEmbeddingVectors(dimension: 768).vector(stream: 1, index: 1))
+
+        await IndexingJobCoordinator(database: fixture.database)
+            .processPending(using: provider, embeddingModel: "nomic-embed-text:latest")
+
+        #expect(try fixture.sqlite("SELECT length(vector) FROM embeddings;") == "1024")
+        let identifier = EmbeddingIndex.currentIdentifier(embeddingModel: "nomic-embed-text")
+        let query = EmbeddingModelConfiguration.resolve("nomic-embed-text").storedVector(from: provider.vector)
+        let matches = try await fixture.database.nearestChunkMatches(to: query, indexIdentifier: identifier, limit: 5)
+        #expect(matches.map(\.chunk) == [chunk])
+        #expect(abs((matches.first?.cosineSimilarity ?? 0) - 1) < 1e-3)
+        // The untruncated output has another dimension and cannot be compared.
+        #expect(try await fixture.database.nearestChunkMatches(to: provider.vector, indexIdentifier: identifier, limit: 5).isEmpty)
+        // The retriever truncates the question the same way.
+        let result = try await HybridEvidenceRetriever(
+            database: fixture.database, provider: provider, embeddingModel: "nomic-embed-text"
+        ).search("unrelated words entirely", sourceIDs: [sourceID])
+        #expect(result.evidence.map(\.chunkID) == [chunk.id])
     }
 
     @Test
@@ -167,7 +221,8 @@ struct EmbeddingVectorStorageTests {
         #expect(matches.map(\.chunk) == [same, near, across, opposite])
         let expected: [Float] = [1, 0.6, 0, -1]
         for (match, cosine) in zip(matches, expected) {
-            #expect(abs(match.cosineSimilarity - cosine) < 1e-6)
+            // Scored from 16-bit components held in memory.
+            #expect(abs(match.cosineSimilarity - cosine) < 1e-3)
         }
         #expect(try await fixture.database.nearestChunks(to: [0.5, 0], indexIdentifier: Self.identifier, limit: 2) == [same, near])
         #expect(try await fixture.database.nearest(to: [0.5, 0], indexIdentifier: Self.identifier, limit: 1) == [same.id])
@@ -245,7 +300,7 @@ struct EmbeddingVectorStorageTests {
         #expect(await statistics().vectorsRead == 4)
 
         // Re-embedding a chunk in place (upsert) reloads its source, alone.
-        try await fixture.database.upsert(StoredEmbedding(chunkID: a2.id, vector: [1, 0.01], indexIdentifier: Self.identifier))
+        try await fixture.database.upsert(StoredEmbedding(chunkID: a2.id, vector: [1, 0.05], indexIdentifier: Self.identifier))
         #expect(try await search() == [a1.id, a2.id, a3.id, b1.id])
         #expect(await statistics().segmentLoads == 3)
         #expect(await statistics().vectorsRead == 7)
@@ -333,14 +388,16 @@ struct EmbeddingVectorStorageTests {
     /// The whole path a question takes after its embedding arrives: revision
     /// check, loading vectors from SQLite on first use, scoring, and reading
     /// the winning chunks. Prints the measured times. `NOTCHBRAIN_VECTOR_SCALE`
-    /// raises the number of 768-dimensional vectors (default 2,000).
+    /// raises the number of vectors (default 2,000) and
+    /// `NOTCHBRAIN_VECTOR_DIMENSION` sets their size (default 256, what
+    /// nomic-embed-text is stored at).
     @Test(.timeLimit(.minutes(30)))
     func sqliteBackedSearchLoadsEachSourceOnceThenAnswersFromMemory() async throws {
         let scale = ProcessInfo.processInfo.environment["NOTCHBRAIN_VECTOR_SCALE"].flatMap(Int.init) ?? 2_000
-        let dimension = 768
+        let dimension = ProcessInfo.processInfo.environment["NOTCHBRAIN_VECTOR_DIMENSION"].flatMap(Int.init) ?? 256
         let sourceCount = 4
         let chunksPerDocument = 500
-        let generator = SyntheticEmbeddingVectors(dimension: dimension)
+        let generator = SyntheticEmbeddingVectors(dimension: dimension, poolSize: max(1 << 18, 2 * scale + dimension + 1))
         let fixture = try VectorFixture()
         defer { fixture.removeFiles() } // up to hundreds of megabytes at a raised scale
         let sourceIDs = (0..<sourceCount).map { _ in UUID() }
@@ -366,10 +423,18 @@ struct EmbeddingVectorStorageTests {
         let query = generator.vector(stream: 1, index: scale / 2)
 
         let coldStart = ContinuousClock.now
-        let cold = try await fixture.database.nearestChunkMatches(
+        var cold = try await fixture.database.nearestChunkMatches(
             to: query, indexIdentifier: Self.identifier, limit: 16, sourceIDs: Set(sourceIDs)
         )
+        let firstAnswerMilliseconds = (ContinuousClock.now - coldStart).vectorTestMilliseconds
+        await fixture.database.waitForVectorIndex()
         let coldMilliseconds = (ContinuousClock.now - coldStart).vectorTestMilliseconds
+        if cold.isEmpty {
+            // At a raised scale the first search stops waiting for the load.
+            cold = try await fixture.database.nearestChunkMatches(
+                to: query, indexIdentifier: Self.identifier, limit: 16, sourceIDs: Set(sourceIDs)
+            )
+        }
         var samples: [Double] = []
         for _ in 0..<9 {
             let start = ContinuousClock.now
@@ -381,22 +446,41 @@ struct EmbeddingVectorStorageTests {
         }
         samples.sort()
         let statistics = await fixture.database.vectorIndexStatistics()
+        // The same load again through a second connection: this time every
+        // page of the file is in the system's file cache.
+        let reopened = try NotchBrainDatabase(url: fixture.databaseURL)
+        let reloadStart = ContinuousClock.now
+        _ = try await reopened.nearestChunkMatches(
+            to: query, indexIdentifier: Self.identifier, limit: 16, sourceIDs: Set(sourceIDs)
+        )
+        await reopened.waitForVectorIndex()
+        let reloadMilliseconds = (ContinuousClock.now - reloadStart).vectorTestMilliseconds
+        #expect(try await reopened.nearestChunkMatches(
+            to: query, indexIdentifier: Self.identifier, limit: 16, sourceIDs: Set(sourceIDs)
+        ) == cold)
+        let fileBytes = (try? FileManager.default.attributesOfItem(atPath: fixture.databaseURL.path)[.size] as? Int) ?? 0
         print(String(
-            format: "[vector-sqlite] %d x %d in %d sources: first search (loads from SQLite) %.1f ms; "
-                + "warm search median %.2f ms, worst %.2f ms; cached %.1f MB; seeding %.0f ms",
+            format: "[vector-sqlite] %d x %d in %d sources: first search answered after %.1f ms, "
+                + "load from SQLite done after %.1f ms, again on a new connection %.1f ms; "
+                + "warm search median %.2f ms, worst %.2f ms; "
+                + "cached %.1f MB; database file %.0f MB; seeding %.0f ms",
             scale, dimension, min(sourceCount, (scale + chunksPerDocument - 1) / chunksPerDocument),
-            coldMilliseconds, samples[samples.count / 2], samples[samples.count - 1],
-            Double(statistics.cachedBytes) / 1_048_576, seedMilliseconds
+            firstAnswerMilliseconds, coldMilliseconds, reloadMilliseconds, samples[samples.count / 2], samples[samples.count - 1],
+            Double(statistics.cachedBytes) / 1_048_576, Double(fileBytes) / 1_048_576, seedMilliseconds
         ))
 
         #expect(cold.count == min(16, scale))
         #expect(cold.first?.chunk == target)
-        #expect((cold.first?.cosineSimilarity ?? 0) > 0.9999)
+        #expect((cold.first?.cosineSimilarity ?? 0) > 0.999)
         #expect(statistics.cachedVectorCount == scale)
         #expect(statistics.segmentLoads == min(sourceCount, (scale + chunksPerDocument - 1) / chunksPerDocument))
-        #expect(statistics.streamedSourceScans == 0)
-        // The responder gives the whole hybrid step 3 s, query embedding included.
-        #expect(coldMilliseconds < 3_000)
+        #expect(statistics.skippedSourceSearches == 0)
+        // The responder gives the whole hybrid step 3 s, query embedding
+        // included. Past 100,000 vectors the first load is only reported.
+        #expect(firstAnswerMilliseconds < 3_000)
+        if scale <= 100_000 {
+            #expect(coldMilliseconds < 3_000)
+        }
         #expect(samples[samples.count / 2] < 1_000)
     }
 }

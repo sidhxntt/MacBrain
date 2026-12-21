@@ -31,6 +31,11 @@ struct OllamaProvider: InferenceProvider {
         try await client.embeddings(model: model, input: input).map(InferenceEmbedding.init(values:))
     }
 
+    func embeddingsOnce(model: String, input: [String]) async throws -> [InferenceEmbedding] {
+        try await client.embeddings(model: model, input: input, retriesTransientFailures: false)
+            .map(InferenceEmbedding.init(values:))
+    }
+
     func pull(model: String) -> AsyncThrowingStream<OllamaPullProgress, Error> {
         client.pull(model: model)
     }

@@ -144,6 +144,104 @@ final class OllamaClientTests: XCTestCase {
         XCTAssertEqual(attempts, 2)
     }
 
+    func testEmbeddingsForIndexingSendExactlyOneRequestWhenTheRunnerFails() async {
+        let client = OllamaClient(
+            baseURL: URL(string: "http://127.0.0.1:11434")!,
+            session: mockSession(),
+            retryDelay: .milliseconds(1)
+        )
+        var attempts = 0
+        MockOllamaURLProtocol.handler = { _ in
+            attempts += 1
+            return Self.response(status: 500, body: #"{"error":"do embedding request: EOF"}"#)
+        }
+
+        do {
+            _ = try await client.embeddings(model: "nomic-embed-text", input: ["NotchBrain"], retriesTransientFailures: false)
+            XCTFail("Expected Ollama server failure")
+        } catch let error as OllamaClientError {
+            XCTAssertEqual(error, .server(status: 500, message: "do embedding request: EOF"))
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertEqual(attempts, 1)
+
+        // The interactive path keeps its two quick retries.
+        attempts = 0
+        _ = try? await client.embeddings(model: "nomic-embed-text", input: ["NotchBrain"])
+        XCTAssertEqual(attempts, 3)
+    }
+
+    func testProviderIndexingEmbeddingsDoNotRetryAnUnreachableOllama() async {
+        let provider = OllamaProvider(client: OllamaClient(
+            baseURL: URL(string: "http://127.0.0.1:11434")!,
+            session: mockSession(),
+            retryDelay: .milliseconds(1)
+        ))
+        var attempts = 0
+        MockOllamaURLProtocol.handler = { _ in
+            attempts += 1
+            throw URLError(.cannotConnectToHost)
+        }
+
+        do {
+            _ = try await provider.embeddingsOnce(model: "nomic-embed-text", input: ["NotchBrain"])
+            XCTFail("Expected a connection failure")
+        } catch let error as OllamaClientError {
+            guard case .connection = error else { return XCTFail("Unexpected error: \(error)") }
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertEqual(attempts, 1)
+    }
+
+    func testEmbeddingRequestBoundsEveryInputAndKeepsItsBeginning() async throws {
+        let client = OllamaClient(baseURL: URL(string: "http://127.0.0.1:11434")!, session: mockSession())
+        let short = "A short passage"
+        let long = "HEADER " + String(repeating: "é", count: 20_000)
+        var sentInputs: [String] = []
+        MockOllamaURLProtocol.handler = { request in
+            let body = try XCTUnwrap(Self.bodyData(of: request))
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            sentInputs = try XCTUnwrap(object["input"] as? [String])
+            return Self.response(body: #"{"embeddings":[[0.5],[0.5]]}"#)
+        }
+
+        _ = try await client.embeddings(model: "nomic-embed-text", input: [short, long])
+
+        XCTAssertEqual(sentInputs.count, 2)
+        XCTAssertEqual(sentInputs[0], short)
+        XCTAssertEqual(sentInputs[1].unicodeScalars.count, OllamaEmbeddingInput.maximumCharacterCount)
+        XCTAssertTrue(sentInputs[1].hasPrefix("HEADER é"))
+        XCTAssertLessThanOrEqual(OllamaEmbeddingInput.maximumCharacterCount, 6_000)
+    }
+
+    func testEmbeddingInputBoundLeavesTextAtTheLimitUntouched() {
+        let limit = OllamaEmbeddingInput.maximumCharacterCount
+        let atLimit = String(repeating: "a", count: limit)
+        let multibyteUnderLimit = String(repeating: "界", count: limit - 1)
+
+        XCTAssertEqual(OllamaEmbeddingInput.bounded(atLimit), atLimit)
+        XCTAssertEqual(OllamaEmbeddingInput.bounded(multibyteUnderLimit), multibyteUnderLimit)
+        XCTAssertEqual(OllamaEmbeddingInput.bounded(atLimit + "b"), atLimit)
+        XCTAssertEqual(OllamaEmbeddingInput.bounded(""), "")
+    }
+
+    private static func bodyData(of request: URLRequest) -> Data? {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            guard count > 0 else { break }
+            data.append(buffer, count: count)
+        }
+        return data
+    }
+
     private func mockSession() -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [MockOllamaURLProtocol.self]

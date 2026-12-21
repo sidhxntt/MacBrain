@@ -7,11 +7,15 @@
 # text. Sources are identified by connector kind and the first 8 characters of
 # their ID.
 #
-# The database is opened read-only and every statement is a SELECT. SQLite
-# cannot open a WAL database read-only when its -wal/-shm files are absent
-# (the app is not running); the script then takes a `.backup` copy into a
-# temporary directory (or, failing that, a plain file copy), reads the copy,
-# and deletes it on exit.
+# The database is only ever opened read-only, it is never copied, and every
+# statement is a SELECT. Nothing is created beside it:
+#   - No write-ahead log beside the database (the app is not running): it is
+#     opened immutable (`mode=ro&immutable=1`), which reads the one file and
+#     needs no -wal or -shm.
+#   - A write-ahead log and its shared-memory file are both present (the app
+#     is running): it is opened `mode=ro` and uses the files that are there.
+#   - A write-ahead log without its shared-memory file (the app did not quit
+#     cleanly): the script stops, because reading it would mean creating one.
 #
 # Usage:
 #   scripts/index-diagnostics.sh [--db PATH] [--identifier INDEX_IDENTIFIER]
@@ -36,7 +40,7 @@ while [ $# -gt 0 ]; do
             [ $# -ge 2 ] || { echo "error: --identifier needs a value" >&2; exit 2; }
             IDENTIFIER="$2"; shift 2 ;;
         -h|--help)
-            sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+            sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *)
             echo "error: unknown argument: $1" >&2; exit 2 ;;
     esac
@@ -58,35 +62,32 @@ case "$IDENTIFIER" in
     *"'"*) echo "error: the identifier must not contain a single quote" >&2; exit 2 ;;
 esac
 
-TEMP_DIR=""
-cleanup() {
-    if [ -n "$TEMP_DIR" ]; then rm -rf "$TEMP_DIR"; fi
-}
-trap cleanup EXIT
+# SQLite reads the database through a file: URI so the open mode can be
+# stated exactly. The path is made absolute and the characters a URI treats
+# specially are percent-encoded.
+DB_DIR="$(cd "$(dirname "$DB")" && pwd -P)"
+DB="$DB_DIR/$(basename "$DB")"
+URI_PATH="${DB//\%/%25}"
+URI_PATH="${URI_PATH//\?/%3F}"
+URI_PATH="${URI_PATH//\#/%23}"
+URI_PATH="${URI_PATH// /%20}"
 
-# Arguments that open the database for every query below.
-OPEN_ARGS=(-readonly "$DB")
-OPEN_MODE="read-only"
+if [ -e "$DB-wal" ] && [ -e "$DB-shm" ]; then
+    OPEN_ARGS=(-readonly "file:${URI_PATH}?mode=ro")
+    OPEN_MODE="read-only (using the write-ahead log that is present)"
+elif [ -s "$DB-wal" ]; then
+    echo "error: a write-ahead log is present without its shared-memory file: $DB" >&2
+    echo "Reading it would create files beside the database, which this script never does." >&2
+    echo "Launch NotchBrain, or launch it and quit it, then run this again." >&2
+    exit 1
+else
+    OPEN_ARGS=(-readonly "file:${URI_PATH}?mode=ro&immutable=1")
+    OPEN_MODE="read-only, immutable (no write-ahead log present)"
+fi
+
 if ! "$SQLITE" "${OPEN_ARGS[@]}" "SELECT COUNT(*) FROM sqlite_master;" >/dev/null 2>&1; then
-    # A WAL database with no -wal/-shm files beside it (the app is not running)
-    # cannot be opened read-only. Read a private copy instead.
-    TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/notchbrain-index-diagnostics.XXXXXX")"
-    COPY="$TEMP_DIR/copy.sqlite"
-    if "$SQLITE" "$DB" ".backup '$COPY'" >/dev/null 2>&1; then
-        OPEN_MODE="temporary backup copy (deleted on exit)"
-    else
-        # The database's folder is not writable, so SQLite cannot back it up
-        # either. Copy the files; the original is only read.
-        rm -f "$COPY"
-        cp "$DB" "$COPY"
-        if [ -f "$DB-wal" ]; then cp "$DB-wal" "$COPY-wal"; fi
-        OPEN_MODE="temporary file copy (deleted on exit)"
-    fi
-    OPEN_ARGS=("$COPY")
-    if ! "$SQLITE" "${OPEN_ARGS[@]}" "SELECT COUNT(*) FROM sqlite_master;" >/dev/null 2>&1; then
-        echo "error: could not open the database: $DB" >&2
-        exit 1
-    fi
+    echo "error: could not open the database read-only: $DB" >&2
+    exit 1
 fi
 
 query() {
@@ -177,6 +178,23 @@ GROUP BY category
 ORDER BY jobs DESC;
 "
 echo
+
+if [ "$(scalar "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'embedding_failures';")" = "1" ]; then
+    echo "== Chunks set aside (the model could not embed them on their own) =="
+    query "
+    SELECT
+        substr(c.source_id, 1, 8) AS source,
+        f.category AS category,
+        COUNT(*) AS chunks,
+        SUM(CASE WHEN f.index_identifier = '$IDENTIFIER' THEN 1 ELSE 0 END) AS current_identifier,
+        MAX(f.attempts) AS max_attempts
+    FROM embedding_failures f
+    JOIN chunks c ON c.id = f.chunk_id
+    GROUP BY c.source_id, f.category
+    ORDER BY chunks DESC, source;
+    "
+    echo
+fi
 
 echo "== Embedding coverage per source =="
 query "

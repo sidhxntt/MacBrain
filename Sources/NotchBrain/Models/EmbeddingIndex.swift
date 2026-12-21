@@ -16,9 +16,30 @@ enum EmbeddingIndex {
 struct EmbeddingCoverage: Codable, Equatable, Sendable {
     var embeddedChunkCount: Int
     var liveChunkCount: Int
+    /// Missing chunks the model could not embed on their own. They are set
+    /// aside and retried later, so they are not waiting on the current pass.
+    var skippedChunkCount: Int
+
+    init(embeddedChunkCount: Int, liveChunkCount: Int, skippedChunkCount: Int = 0) {
+        self.embeddedChunkCount = embeddedChunkCount
+        self.liveChunkCount = liveChunkCount
+        self.skippedChunkCount = skippedChunkCount
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        embeddedChunkCount = try container.decode(Int.self, forKey: .embeddedChunkCount)
+        liveChunkCount = try container.decode(Int.self, forKey: .liveChunkCount)
+        skippedChunkCount = try container.decodeIfPresent(Int.self, forKey: .skippedChunkCount) ?? 0
+    }
 
     var missingChunkCount: Int {
         max(0, liveChunkCount - embeddedChunkCount)
+    }
+
+    /// Missing chunks that an embedding pass will still pick up.
+    var pendingChunkCount: Int {
+        max(0, missingChunkCount - skippedChunkCount)
     }
 
     var isComplete: Bool {

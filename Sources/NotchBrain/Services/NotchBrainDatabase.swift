@@ -26,7 +26,7 @@ struct DatabaseSourceRevisionState: Sendable {
 }
 
 actor NotchBrainDatabase: VectorStore {
-    static let currentSchemaVersion = 14
+    static let currentSchemaVersion = 23
 
     private let logger = Logger(subsystem: "com.macbrain.app", category: "connector-index")
     private let connection: SQLiteConnection
@@ -957,10 +957,13 @@ actor NotchBrainDatabase: VectorStore {
         ).map(IndexingJob.init(row:))
     }
 
+    /// Open jobs, least recently touched first. A job that failed is re-opened
+    /// with a fresh `updated_at` (and has attempts behind it), so a source that
+    /// keeps failing runs after every source that has not been tried yet.
     func pendingIndexingJobs() throws -> [IndexingJob] {
         try ensureMigrated()
         return try connection.rows(
-            "SELECT id, source_id, state, detail, created_at, updated_at, kind, chunk_ids, attempts FROM indexing_jobs WHERE state IN ('pending', 'processing') ORDER BY created_at",
+            "SELECT id, source_id, state, detail, created_at, updated_at, kind, chunk_ids, attempts FROM indexing_jobs WHERE state IN ('pending', 'processing') ORDER BY updated_at, attempts, created_at",
             []
         ).map(IndexingJob.init(row:))
     }
@@ -994,12 +997,15 @@ actor NotchBrainDatabase: VectorStore {
             """,
             [.text(indexIdentifier)]
         )
+        let skipped = try setAsideChunkCounts(indexIdentifier: indexIdentifier, stillSetAsideAt: nil)
         return Dictionary(uniqueKeysWithValues: try rows.map { row in
-            (
-                try row.uuid("source_id"),
+            let sourceID = try row.uuid("source_id")
+            return (
+                sourceID,
                 EmbeddingCoverage(
                     embeddedChunkCount: try row.integer("embedded_count"),
-                    liveChunkCount: try row.integer("live_count")
+                    liveChunkCount: try row.integer("live_count"),
+                    skippedChunkCount: skipped[sourceID] ?? 0
                 )
             )
         })
@@ -1011,6 +1017,11 @@ actor NotchBrainDatabase: VectorStore {
     /// open embedding job gets one: its failed embedding jobs are re-opened,
     /// or a new job is created. Returns the missing-chunk count of each source
     /// that was queued. Costs one grouped anti-join when nothing is missing.
+    ///
+    /// Chunks the model could not embed (`recordEmbeddingFailure`) do not count
+    /// as missing until their retry time, so a source whose only gap is such a
+    /// chunk is not queued on every pass. A re-opened job gets a fresh
+    /// `updated_at`, which puts it behind the jobs that have not been tried.
     func queueEmbeddingBackfill(
         indexIdentifier: String,
         excludingSourceIDs: Set<UUID> = [],
@@ -1029,13 +1040,20 @@ actor NotchBrainDatabase: VectorStore {
             [.text(indexIdentifier)]
         )
         guard !backlog.isEmpty else { return [:] }
+        // Markers written for another identifier describe vectors nobody asks
+        // for any more; a new identifier starts every chunk with a clean slate.
+        try connection.execute(
+            "DELETE FROM embedding_failures WHERE index_identifier != ?",
+            [.text(indexIdentifier)]
+        )
+        let setAside = try setAsideChunkCounts(indexIdentifier: indexIdentifier, stillSetAsideAt: now)
 
         var queued: [UUID: Int] = [:]
         try connection.transaction {
             for row in backlog {
                 let sourceID = try row.uuid("source_id")
-                let missingCount = try row.integer("missing_count")
-                guard !excludingSourceIDs.contains(sourceID) else { continue }
+                let missingCount = try row.integer("missing_count") - (setAside[sourceID] ?? 0)
+                guard missingCount > 0, !excludingSourceIDs.contains(sourceID) else { continue }
                 let sourceBinding: [SQLiteValue] = [.text(sourceID.uuidString)]
                 let openJobCount = try connection.integer(
                     "SELECT COUNT(*) FROM indexing_jobs WHERE source_id = ? AND kind = 'embedding' AND state IN ('pending', 'processing')",
@@ -1070,13 +1088,14 @@ actor NotchBrainDatabase: VectorStore {
 
     /// The next live chunks of a source that have no vector for
     /// `indexIdentifier`, in chunk-ID order after `afterChunkID`. Embedding
-    /// work pages through this so only one batch of text is in memory, and a
-    /// batch that keeps failing can be stepped over.
+    /// work pages through this so only one batch of text is in memory. Chunks
+    /// set aside by `recordEmbeddingFailure` are left out until their retry time.
     func chunksMissingEmbedding(
         sourceID: UUID,
         indexIdentifier: String,
         afterChunkID: UUID? = nil,
-        limit: Int
+        limit: Int,
+        now: Date = .now
     ) throws -> [EmbeddingWorkItem] {
         try ensureMigrated()
         guard limit > 0 else { return [] }
@@ -1087,12 +1106,17 @@ actor NotchBrainDatabase: VectorStore {
             LEFT JOIN embeddings e ON e.chunk_id = c.id AND e.index_identifier = ?
             WHERE c.source_id = ? AND c.id > ? AND \(Self.liveChunkPredicate)
               AND e.chunk_id IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM embedding_failures f
+                  WHERE f.chunk_id = c.id AND f.index_identifier = ? AND f.next_eligible_at > ?
+              )
             ORDER BY c.id
             LIMIT ?
             """,
             [
                 .text(indexIdentifier), .text(sourceID.uuidString),
-                .text(afterChunkID?.uuidString ?? ""), .integer(limit)
+                .text(afterChunkID?.uuidString ?? ""),
+                .text(indexIdentifier), .double(now.timeIntervalSince1970), .integer(limit)
             ]
         ).map { row in
             EmbeddingWorkItem(chunkID: try row.uuid("id"), text: try row.text("text"))
@@ -1120,10 +1144,89 @@ actor NotchBrainDatabase: VectorStore {
                 ) > 0
                 guard chunkIsLive else { continue }
                 try insert(embedding)
+                try connection.execute(
+                    "DELETE FROM embedding_failures WHERE chunk_id = ?",
+                    [.text(embedding.chunkID.uuidString)]
+                )
                 storedCount += 1
             }
         }
         return storedCount
+    }
+
+    /// Sets one chunk aside after the model failed to embed it on its own
+    /// while it was embedding other input. The chunk stays out of the embedding
+    /// work until `next_eligible_at`, which doubles from `initialRetryDelay` on
+    /// every further failure up to `maximumRetryDelay`. The marker goes away
+    /// when the chunk is embedded, when its row is replaced (a changed document
+    /// gets new chunk rows; chunk text is never edited in place) and when the
+    /// index identifier changes. Stores a category and counts, never text.
+    /// Returns the number of times this chunk has now failed, or 0 if the chunk
+    /// no longer exists.
+    @discardableResult
+    func recordEmbeddingFailure(
+        chunkID: UUID,
+        indexIdentifier: String,
+        category: String,
+        initialRetryDelay: TimeInterval,
+        maximumRetryDelay: TimeInterval,
+        now: Date = .now
+    ) throws -> Int {
+        try ensureMigrated()
+        var attempts = 0
+        try connection.transaction {
+            let chunkBinding: [SQLiteValue] = [.text(chunkID.uuidString)]
+            guard try connection.integer("SELECT COUNT(*) FROM chunks WHERE id = ?", chunkBinding) > 0 else { return }
+            let earlierAttempts = try connection.row(
+                "SELECT attempts FROM embedding_failures WHERE chunk_id = ? AND index_identifier = ?",
+                [.text(chunkID.uuidString), .text(indexIdentifier)]
+            )?.integer("attempts") ?? 0
+            attempts = earlierAttempts + 1
+            let delay = min(maximumRetryDelay, initialRetryDelay * pow(2, Double(min(attempts - 1, 30))))
+            try connection.execute(
+                """
+                INSERT INTO embedding_failures(chunk_id, index_identifier, attempts, next_eligible_at, category, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(chunk_id) DO UPDATE SET index_identifier = excluded.index_identifier,
+                    attempts = excluded.attempts, next_eligible_at = excluded.next_eligible_at,
+                    category = excluded.category, updated_at = excluded.updated_at
+                """,
+                [
+                    .text(chunkID.uuidString), .text(indexIdentifier), .integer(attempts),
+                    .double(now.addingTimeInterval(max(0, delay)).timeIntervalSince1970),
+                    .text(category), .double(now.timeIntervalSince1970)
+                ]
+            )
+        }
+        return attempts
+    }
+
+    /// Live chunks per source that have no current vector and carry a failure
+    /// marker for `indexIdentifier`. With `stillSetAsideAt`, only the markers
+    /// whose retry time is after that date. Driven from the marker table, so
+    /// it costs nothing when no chunk has ever failed.
+    private func setAsideChunkCounts(indexIdentifier: String, stillSetAsideAt date: Date?) throws -> [UUID: Int] {
+        var bindings: [SQLiteValue] = [.text(indexIdentifier)]
+        var eligibility = ""
+        if let date {
+            eligibility = "AND f.next_eligible_at > ?"
+            bindings.append(.double(date.timeIntervalSince1970))
+        }
+        let rows = try connection.rows(
+            """
+            SELECT c.source_id AS source_id, COUNT(*) AS skipped_count
+            FROM embedding_failures f
+            JOIN chunks c ON c.id = f.chunk_id
+            LEFT JOIN embeddings e ON e.chunk_id = c.id AND e.index_identifier = f.index_identifier
+            WHERE f.index_identifier = ? \(eligibility)
+              AND e.chunk_id IS NULL AND \(Self.liveChunkPredicate)
+            GROUP BY c.source_id
+            """,
+            bindings
+        )
+        return Dictionary(uniqueKeysWithValues: try rows.map { row in
+            (try row.uuid("source_id"), try row.integer("skipped_count"))
+        })
     }
 
     func chunks(ids: [UUID]) throws -> [StoredChunk] {
@@ -1508,6 +1611,11 @@ private let migrations: [DatabaseMigration] = [
         "CREATE INDEX IF NOT EXISTS embeddings_identifier_chunk_index ON embeddings(index_identifier, chunk_id)",
         "CREATE INDEX IF NOT EXISTS chunks_live_source_index ON chunks(source_id, id, document_id) WHERE is_deleted = 0",
         "CREATE INDEX IF NOT EXISTS documents_deleted_index ON documents(id) WHERE is_deleted != 0"
+    ]),
+    // Chunks the embedding model could not embed on their own. One row per
+    // chunk, removed with the chunk. Holds a category and counts, never text.
+    DatabaseMigration(version: 23, statements: [
+        "CREATE TABLE IF NOT EXISTS embedding_failures (chunk_id TEXT PRIMARY KEY NOT NULL REFERENCES chunks(id) ON DELETE CASCADE, index_identifier TEXT NOT NULL, attempts INTEGER NOT NULL, next_eligible_at REAL NOT NULL, category TEXT NOT NULL, updated_at REAL NOT NULL)"
     ])
 ]
 

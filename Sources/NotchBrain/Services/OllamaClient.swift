@@ -61,11 +61,20 @@ struct OllamaClient: Sendable {
         }
     }
 
-    func embeddings(model: String, input: [String]) async throws -> [[Float]] {
+    /// `retriesTransientFailures: false` sends the request exactly once. The
+    /// indexing jobs use it: they own the retry policy (attempt cap and
+    /// backoff), and a second request 250 ms after a crashed runner only hits
+    /// the runner again while it restarts.
+    func embeddings(
+        model: String,
+        input: [String],
+        retriesTransientFailures: Bool = true
+    ) async throws -> [[Float]] {
         let data = try await request(
             path: "/api/embed",
             method: "POST",
-            body: OllamaEmbeddingRequest(model: model, input: input)
+            body: OllamaEmbeddingRequest(model: model, input: input.map(OllamaEmbeddingInput.bounded)),
+            retryLimit: retriesTransientFailures ? retryLimit : 0
         )
         return try decode(OllamaEmbeddingResponse.self, from: data).embeddings
     }
@@ -189,15 +198,25 @@ struct OllamaClient: Sendable {
     }
 
     private func request(path: String, method: String) async throws -> Data {
-        try await performRequest(path: path, method: method, body: nil)
+        try await performRequest(path: path, method: method, body: nil, retryLimit: retryLimit)
     }
 
-    private func request<Body: Encodable & Sendable>(path: String, method: String, body: Body) async throws -> Data {
+    private func request<Body: Encodable & Sendable>(
+        path: String,
+        method: String,
+        body: Body,
+        retryLimit: Int? = nil
+    ) async throws -> Data {
         let encodedBody = try JSONEncoder().encode(body)
-        return try await performRequest(path: path, method: method, body: encodedBody)
+        return try await performRequest(
+            path: path,
+            method: method,
+            body: encodedBody,
+            retryLimit: retryLimit ?? self.retryLimit
+        )
     }
 
-    private func performRequest(path: String, method: String, body: Data?) async throws -> Data {
+    private func performRequest(path: String, method: String, body: Data?, retryLimit: Int) async throws -> Data {
         let request = makeRequest(path: path, method: method, body: body)
 
         for attempt in 0...retryLimit {
@@ -302,6 +321,26 @@ private struct OllamaModelDetails: Decodable {
 private struct OllamaEmbeddingRequest: Encodable {
     let model: String
     let input: [String]
+}
+
+/// Bounds every text sent to `/api/embed`, at the point the request is built,
+/// so one over-long input can never be the reason a request fails.
+enum OllamaEmbeddingInput {
+    /// nomic-embed-text runs with a 2,048-token context in Ollama. 6,000
+    /// characters stays inside it for ordinary prose; denser text is cut again
+    /// by Ollama, and a chunk the model still cannot embed is set aside by the
+    /// indexing job without costing the chunks around it.
+    static let maximumCharacterCount = 6_000
+
+    /// `text` cut to at most `maximumCharacterCount` Unicode scalars, keeping
+    /// its beginning (the part that carries any prefix or header).
+    static func bounded(_ text: String) -> String {
+        // UTF-8 length is at least the scalar count, so short text is not walked.
+        guard text.utf8.count > maximumCharacterCount else { return text }
+        var scalars = String.UnicodeScalarView()
+        scalars.append(contentsOf: text.unicodeScalars.prefix(maximumCharacterCount))
+        return String(scalars)
+    }
 }
 
 private struct OllamaEmbeddingResponse: Decodable {

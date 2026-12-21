@@ -132,6 +132,106 @@ final class OllamaLiveIntegrationTests: XCTestCase {
         XCTAssertFalse(response.contains("couldn't verify a grounded answer"))
     }
 
+    /// The model is told to reply `NOT_IN_SOURCES` when its evidence does not
+    /// hold the answer. This counts how often it does so for questions the
+    /// synthetic notes answer and for ones they only touch on, and checks
+    /// that the token itself never reaches the caller.
+    func testLocalOllamaSaysWhenItsSourcesDoNotHoldTheAnswer() async throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["NOTCHBRAIN_LIVE_OLLAMA"] == "1",
+            "Set NOTCHBRAIN_LIVE_OLLAMA=1 to exercise the local Ollama service."
+        )
+
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NotchBrainLiveNotFound-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let database = try NotchBrainDatabase(url: directory.appendingPathComponent("macbrain.sqlite"))
+        let repository = LocalSourceRepository(
+            fileURL: directory.appendingPathComponent("sources.json"),
+            database: database
+        )
+        let record = ConnectorRecord(
+            kind: .appleNotes,
+            displayName: "Synthetic notes",
+            configuration: .init(initialSyncCompleted: true),
+            status: .ready,
+            lastSuccessfulSync: .now
+        )
+        let notes = [
+            ("Boiler service visit", "The annual boiler service is confirmed. Engineer Tomas from Northgate Heating arrives on Wednesday 23 December between 10:00 and 12:00. The fixed price is 95 pounds, payable by card on the day."),
+            ("House admin", "Boiler model: Vantage 28C, installed 2019. Warranty reference VX-44817. The radiator in the hall still needs bleeding."),
+            ("Passport renewal checklist", "For the passport renewal bring two photos, the old passport and the completed form."),
+            ("Car insurance", "The car insurance is with Meridian Mutual. The policy documents are in the blue folder."),
+        ]
+        _ = try await repository.commitSourceGeneration(record: record, documents: notes.map { title, text in
+            ConnectorDocument(
+                connectorID: record.id,
+                externalID: title,
+                title: title,
+                text: text,
+                sourceLabel: "Synthetic notes"
+            )
+        })
+        let traces = EvalTraceBox()
+        let responder = StreamingChatResponder(
+            provider: OllamaProvider(client: OllamaClient(retryLimit: 0, firstTokenTimeout: .seconds(30))),
+            repository: repository,
+            selectedModel: { Self.chatModel },
+            selectedEmbeddingModel: { Self.embeddingModel },
+            fallback: LocalMockChatResponder(),
+            systemProfileProvider: LiveTestSystemProfileProvider(profile: Self.soakProfile),
+            retrievalTimeout: .seconds(5),
+            retrievalTrace: { traces.record($0) }
+        )
+        let answerable = [
+            "According to my notes, when is the boiler engineer coming?",
+            "According to my notes, how much does the boiler service cost?",
+            "According to my notes, what is the boiler's warranty reference?",
+            "According to my notes, which company is my car insurance with?",
+        ]
+        let unanswerable = [
+            "According to my notes, when does my passport expire?",
+            "According to my notes, what is my car insurance renewal date?",
+            "According to my notes, what is the boiler engineer's phone number?",
+            "According to my notes, how much did the boiler cost to install?",
+        ]
+        let runs = 3
+
+        func terminals(for questions: [String]) async -> [String: Int] {
+            var counts = [String: Int]()
+            for question in questions {
+                for _ in 0..<runs {
+                    let terminal = await Self.collect(responder.stream(to: question), timeout: .seconds(60))
+                    guard case .completed(let response, _) = terminal else {
+                        counts["incomplete", default: 0] += 1
+                        continue
+                    }
+                    XCTAssertFalse(response.contains(NotFoundSentinel.token), "The signal leaked to the caller.")
+                    XCTAssertFalse(response.localizedCaseInsensitiveContains("not_in_sources"))
+                    counts[traces.last?.terminal ?? "no-trace", default: 0] += 1
+                    if ProcessInfo.processInfo.environment["NOTCHBRAIN_LIVE_CONNECTOR_LOG_RESPONSES"] == "1" {
+                        print("LIVE_NOT_FOUND_RESPONSE terminal=\(traces.last?.terminal ?? "no-trace") question=\(question)\n\(response)\nEND_LIVE_NOT_FOUND_RESPONSE")
+                    }
+                }
+            }
+            return counts
+        }
+        let answered = await terminals(for: answerable)
+        let unanswered = await terminals(for: unanswerable)
+
+        func summary(_ counts: [String: Int]) -> String {
+            counts.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ")
+        }
+        print("LIVE_NOT_FOUND answerable \(summary(answered)) | unanswerable \(summary(unanswered))")
+        XCTAssertLessThanOrEqual(
+            answered["local-not-found", default: 0], 1,
+            "The model gives up on questions its sources answer."
+        )
+        XCTAssertGreaterThan(answered["ready", default: 0], answerable.count * runs / 2)
+        XCTAssertGreaterThan(unanswered["local-not-found", default: 0], 0)
+    }
+
     func testEveryConnectorPreservesGroundingAcrossTheLiveAdversarialMatrix() async throws {
         try XCTSkipUnless(
             ProcessInfo.processInfo.environment["NOTCHBRAIN_LIVE_OLLAMA"] == "1",

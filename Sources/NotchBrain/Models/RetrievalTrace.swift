@@ -68,6 +68,8 @@ struct RetrievalTrace: Equatable, Sendable {
     let evidence: [RetrievalTraceEvidence]
     /// Terminal category, matching the `terminal=` log value except that a
     /// model answer replaced by the raw-evidence fallback is `citation-fallback`.
+    /// `local-not-found` is the model reporting that its evidence does not
+    /// hold the answer; `answer` is then the fixed reply, not model text.
     let terminal: String
     /// The full text returned to the caller.
     let answer: String

@@ -292,6 +292,7 @@ struct StreamingChatResponder: ChatResponder {
                     to: continuation,
                     request: request,
                     evidence: retrieval.evidence,
+                    scope: evidenceScope,
                     startedAt: requestStartedAt,
                     trace: trace
                 )
@@ -316,6 +317,7 @@ struct StreamingChatResponder: ChatResponder {
         to continuation: AsyncThrowingStream<String, Error>.Continuation,
         request: ChatRequest,
         evidence: [RetrievalEvidence] = [],
+        scope: Set<SourceConnectorKind>? = nil,
         startedAt: ContinuousClock.Instant,
         trace: RetrievalTraceRecorder
     ) async {
@@ -326,13 +328,22 @@ struct StreamingChatResponder: ChatResponder {
                 answer.append(token)
                 if evidence.isEmpty { continuation.yield(token) }
             }
-            var traceTerminal = "ready"
+            var terminal = "ready"
             var returnedAnswer = answer
             if !evidence.isEmpty {
+                // The model's own text reaches the caller only as a cited
+                // answer. Its "not found" signal becomes a fixed reply, and
+                // anything else uncited becomes the raw evidence.
+                let isCited = CitationValidator.hasValidCitation(in: answer, evidence: evidence)
                 let isComplete = !Self.requiresEveryLabeledFact(request.question)
                     || Self.includesEveryLabeledFact(answer, evidence: evidence)
-                if CitationValidator.hasValidCitation(in: answer, evidence: evidence), isComplete {
-                    continuation.yield(answer)
+                if NotFoundSentinel.isReply(answer, isCited: isCited) {
+                    returnedAnswer = NotFoundSentinel.reply(evidence: evidence, scope: scope)
+                    continuation.yield(returnedAnswer)
+                    terminal = "local-not-found"
+                } else if isCited, isComplete {
+                    returnedAnswer = NotFoundSentinel.redacting(answer)
+                    continuation.yield(returnedAnswer)
                     let sources = CitationValidator.renderedSources(for: answer, evidence: evidence)
                     if !sources.isEmpty {
                         continuation.yield("\n\n" + sources)
@@ -341,13 +352,13 @@ struct StreamingChatResponder: ChatResponder {
                 } else {
                     returnedAnswer = Self.directEvidenceFallback(evidence)
                     continuation.yield(returnedAnswer)
-                    traceTerminal = "citation-fallback"
+                    terminal = "citation-fallback"
                 }
             }
             Self.recordGrounding(of: returnedAnswer, evidence: evidence, in: request)
-            trace.emit(terminal: traceTerminal, answer: returnedAnswer, evidence: evidence)
+            trace.emit(terminal: terminal, answer: returnedAnswer, evidence: evidence)
             continuation.finish()
-            Self.logTerminal("ready", startedAt: startedAt)
+            Self.logTerminal(terminal == "local-not-found" ? terminal : "ready", startedAt: startedAt)
         } catch is CancellationError {
             trace.emit(terminal: "cancelled", answer: answer, evidence: evidence)
             continuation.finish(throwing: OllamaClientError.cancelled)
@@ -424,14 +435,14 @@ struct StreamingChatResponder: ChatResponder {
     /// Instructions for a question answered from the source blocks that
     /// `EvidencePromptFormatter` renders after them.
     static let groundedInstruction =
-        "You are NotchBrain, a fast, capable assistant running entirely on this Mac. Answer only from the source blocks below. Each block's first line gives the record's title, source type, and its dates and people when known; CONTENT holds the record's text. Take facts from CONTENT, and use the first line to answer when, who, and which-record questions; the Reference line only locates the record and is not itself an answer. Answer every field the user requests and preserve identifiers, dates, email addresses, paths, capitalization, and punctuation verbatim. If the user asks for every exact fact, include every labeled CONTENT field except the lookup key; a field labeled Marker is a fact and must be included. If the source blocks do not contain the answer, say that you could not find it in the connected sources instead of guessing; if they are incomplete or conflict, say so explicitly. Work out relative dates such as today, tomorrow, or last week from the current local date given below. Use concise Markdown and do not reproduce the block labels. Cite every factual sentence or bullet with its source block's exact bracketed citation ID, such as [S1], and never invent an ID."
+        "You are NotchBrain, a fast, capable assistant running entirely on this Mac. Answer only from the source blocks below. Each block's first line gives the record's title, source type, and its dates and people when known; CONTENT holds the record's text. Take facts from CONTENT, and use the first line to answer when, who, and which-record questions; the Reference line only locates the record and is not itself an answer. Answer every field the user requests and preserve identifiers, dates, email addresses, paths, capitalization, and punctuation verbatim. If the user asks for every exact fact, include every labeled CONTENT field except the lookup key; a field labeled Marker is a fact and must be included. If the source blocks do not contain the answer, reply with exactly \(NotFoundSentinel.token) and nothing else; never guess and never answer from general knowledge. If they contain part of the answer, give that part with its citation and say what is missing; if they conflict, say so explicitly. Work out relative dates such as today, tomorrow, or last week from the current local date given below. Use concise Markdown and do not reproduce the block labels. Cite every factual sentence or bullet with its source block's exact bracketed citation ID, such as [S1], and never invent an ID."
 
     /// Closes a grounded system message. The citation rule is the one the
     /// model most often drops, in bulleted answers above all, so it is the
     /// last thing the model reads before the conversation. It gives no sample
     /// answer: the model copies one out verbatim.
     static let citationReminder =
-        "Reminder: end every sentence and every bullet of your answer with the bracketed citation ID of the source block it comes from. A grounded answer without a bracketed citation ID will be discarded."
+        "Reminder: end every sentence and every bullet of your answer with the bracketed citation ID of the source block it comes from. A grounded answer without a bracketed citation ID will be discarded; the only reply without one is the single line \(NotFoundSentinel.token)."
 
     /// The system message: instructions, then the date and Mac profile; a
     /// grounded one carries the evidence blocks between them and ends with

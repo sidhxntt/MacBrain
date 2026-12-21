@@ -54,7 +54,10 @@ enum EvalText {
     /// The answer prose without the rendered `### Sources` list, so facts
     /// are not satisfied by a cited document's title alone.
     static func prose(of answer: String) -> String {
-        answer.components(separatedBy: "### Sources").first ?? answer
+        [ChatCitationCard.sourcesHeading, ChatCitationCard.closestMatchesHeading]
+            .reduce(answer) { prose, heading in
+                prose.components(separatedBy: heading).first ?? prose
+            }
     }
 
     private static func folded(_ text: String) -> String {
@@ -159,7 +162,7 @@ enum EvalScoring {
     /// `local-no-evidence`, `restricted`, or a terminal added later and not
     /// listed here) can never score as correct.
     static let completedTerminals: Set<String> = [
-        "ready", "citation-fallback", "lexical-fallback", "file-ready",
+        "ready", "citation-fallback", "lexical-fallback", "local-not-found", "file-ready",
         "connector-query", "connector-capability", "live-ready",
     ]
     /// Terminals whose answer is raw evidence excerpts, not a model answer.

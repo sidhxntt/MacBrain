@@ -137,7 +137,7 @@ when a metric does not apply):
 |---|---|
 | `id`, `category`, `connector` | From the questions file. |
 | `route` | How the question was planned: `evidence-search`, `connector-query`, `connector-capability`, `system`, `casual`, `restricted`, or `none` without a trace. |
-| `terminal` | How it ended, e.g. `ready`, `citation-fallback`, `file-ready`, `connector-query`, `local-no-evidence`, `timeout`. |
+| `terminal` | How it ended, e.g. `ready`, `citation-fallback`, `local-not-found`, `file-ready`, `connector-query`, `local-no-evidence`, `timeout`. `local-not-found` means the model was given evidence and reported that it does not hold the answer; the answer is then a fixed sentence plus the closest matches, not model text. |
 | `candidateCount`, `evidenceCount` | Traced retrieval candidates (at most 16) and pieces of local content used. |
 | `latencyMs` | Time to the complete answer. |
 | `expectedRank` | 1-based rank of the expected item among the candidates; `null` when it is absent or ranking does not apply. |

@@ -375,7 +375,8 @@ struct MessagesConnectorTests {
             "messages:+15550100:2026-08-27:0", "messages:+15550100:2026-08-26:0", "messages:+15550100:2026-08-25:0",
         ])
         #expect(first.summary.pendingConversationDays == 1)
-        #expect(first.result.presentExternalIDs.count == 3)
+        // The day not reached yet is listed too, so nothing indexed earlier leaves meanwhile.
+        #expect(first.result.presentExternalIDs.count == 4)
         record = record.applying(first.result)
 
         let second = try connector.scanReportingSummary(record: record)
@@ -649,6 +650,61 @@ struct MessagesConnectorTests {
         #expect(throws: ConnectorError.sourceUnavailable("Messages history could not be read.")) {
             try MessagesConnector(databaseURL: url).scanReportingSummary(record: newRecord())
         }
+    }
+
+    @Test("Messages indexed before this connector kept state stay searchable until their day is rebuilt")
+    func keepsLegacyDocumentsUntilTheirDayIsRebuilt() async throws {
+        defer { LocalLibraryFixture.remove(directory) }
+        let fixture = try makeFixture()
+        var rowsByDay: [Int: [Int64]] = [:]
+        for day in 0..<4 {
+            let date = noon + Int64(day) * 86_400
+            rowsByDay[day, default: []].append(try fixture.addMessage(chats: [1], handle: 1, text: "Day \(day)", date: date))
+            rowsByDay[day, default: []].append(
+                try fixture.addMessage(chats: [1], fromMe: true, text: "Reply \(day)", date: date + 60)
+            )
+        }
+
+        let database = try NotchBrainDatabase(url: directory.appendingPathComponent("index.sqlite"))
+        let repository = LocalSourceRepository(
+            fileURL: directory.appendingPathComponent("sources.json"),
+            database: database
+        )
+        let connector = connector(fixture, timeZone: kolkata) { $0.maximumRebuiltConversationDaysPerScan = 2 }
+        let coordinator = LocalSourceCoordinator(repository: repository, connectors: [connector])
+        let record = try await coordinator.create(kind: .messages, displayName: "Messages", configuration: .init())
+
+        // The index as the earlier connector left it: one document per message,
+        // named by its GUID, and no sync state. One message is gone from Messages.
+        let legacyIDs = rowsByDay.values.flatMap { $0 }.map { "message-guid-\($0)" } + ["message-guid-999"]
+        let legacy = legacyIDs.map { externalID in
+            ConnectorDocument(connectorID: record.id, externalID: externalID, title: "Legacy \(externalID)", text: "Old", sourceLabel: "Messages")
+        }
+        let seeded = try #require(await repository.record(id: record.id))
+        _ = try await repository.commitSourceGeneration(record: seeded, documents: legacy)
+
+        func titles() async -> [String] {
+            await repository.documents(for: record.id).map(\.title).sorted()
+        }
+        let olderDays = (rowsByDay[0]! + rowsByDay[1]!).map { "Legacy message-guid-\($0)" }
+
+        // The two newest days are rebuilt; the messages of the two older days keep their old documents.
+        let first = try await coordinator.sync(id: record.id)
+        #expect(first.status == .ready)
+        #expect(await titles() == (olderDays + [
+            "Messages with +15550100 on 26 August 2026", "Messages with +15550100 on 27 August 2026",
+        ]).sorted())
+
+        // Once every day is rebuilt, no old document is left.
+        let second = try await coordinator.sync(id: record.id)
+        #expect(second.documentCount == 4)
+        #expect(await titles() == (0..<4).map { "Messages with +15550100 on \(24 + $0) August 2026" })
+        let stored = try #require(await repository.record(id: record.id))
+        let state = LibrarySyncState(
+            fileFingerprints: stored.configuration.fileFingerprints,
+            formatVersion: MessagesConnector.stateFormatVersion
+        )
+        #expect(state.attributes[MessagesConnector.legacyBackfillAttribute] == nil)
     }
 
     @Test("Conversation documents reach the committed index with dates, and later syncs keep them")

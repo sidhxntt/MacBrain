@@ -357,12 +357,13 @@ struct AppleMailLocalStoreConnectorTests {
         let first = try connector.scanReportingSummary(record: record)
         #expect(first.result.changedDocuments.map(\.title) == ["Message 5", "Message 4"])
         #expect(first.summary.pendingMessages == 3)
-        #expect(first.result.presentExternalIDs.count == 2)
+        // Mail not reached yet is listed too, so nothing indexed earlier leaves meanwhile.
+        #expect(first.result.presentExternalIDs.count == 5)
         record = record.applying(first.result)
 
         let second = try connector.scanReportingSummary(record: record)
         #expect(second.result.changedDocuments.map(\.title) == ["Message 3", "Message 2"])
-        #expect(second.result.presentExternalIDs.count == 4)
+        #expect(second.result.presentExternalIDs.count == 5)
         record = record.applying(second.result)
 
         let third = try connector.scanReportingSummary(record: record)
@@ -785,6 +786,159 @@ struct AppleMailLocalStoreConnectorTests {
         let escapingAccount = locator.file(mailbox: MailMailbox(url: "imap://../INBOX"), rowID: 1)
         #expect(escapingAccount == nil)
         #expect(locator.permissionDeniedLookups == 0)
+    }
+
+    /// Indexes rows `1...count` (`Denied <n>`, newest last) with every message file refused.
+    private func indexDeniedMessages(
+        _ fixture: MailStoreFixture,
+        count: Int
+    ) throws -> (record: ConnectorRecord, files: [Int64: URL]) {
+        var files: [Int64: URL] = [:]
+        for index in 1...count {
+            let rowID = Int64(index)
+            try fixture.addMessage(rowID: rowID, subject: "Denied \(index)", summary: "Preview \(index)", received: 1_700_000_000 + rowID * 10)
+            let file = try fixture.writeMessageFile(rowID: rowID, message: MailStoreFixture.plainMessage(body: "Body \(index)."))
+            try LocalLibraryFixture.revokeAccess(to: file)
+            files[rowID] = file
+        }
+        let first = try connector(fixture).scanReportingSummary(record: newRecord())
+        #expect(first.result.changedDocuments.count == count)
+        #expect(first.result.changedDocuments.allSatisfy { $0.metadata["content"] == "preview" })
+        return (newRecord().applying(first.result), files)
+    }
+
+    @Test("Retries that fail again do not use up the allowance for mail that is not indexed yet")
+    func failedRetriesDoNotTakeTheMessageAllowance() throws {
+        defer { LocalLibraryFixture.remove(directory) }
+        let fixture = try MailStoreFixture(directory: directory)
+        try fixture.addMailbox(id: 1, path: "INBOX")
+        var (record, _) = try indexDeniedMessages(fixture, count: 5)
+        // Older than every unreadable message, and not indexed yet.
+        try fixture.addMessage(rowID: 6, subject: "Older readable", summary: "p", received: 1_600_000_000)
+        try fixture.writeMessageFile(rowID: 6, message: MailStoreFixture.plainMessage(body: "Readable body."))
+
+        let connector = connector(fixture) {
+            $0.maximumRebuiltMessagesPerScan = 2
+            $0.maximumRetryAttemptsPerScan = 3
+        }
+        let outcome = try connector.scanReportingSummary(record: record)
+
+        // Five retries, more than the two-message allowance: the new message is still indexed.
+        #expect(outcome.result.changedDocuments.map(\.title) == ["Older readable"])
+        #expect(outcome.summary.pendingMessages == 0)
+        #expect(outcome.summary.retryAttempts == 3)
+        #expect(outcome.summary.pendingRetries == 2)
+        #expect(outcome.summary.permissionDeniedFiles == 3)
+        #expect(Set(outcome.result.presentExternalIDs) == Set((1...6).map { "mail-row-\($0)" }))
+        record = record.applying(outcome.result)
+        #expect(try connector.scanReportingSummary(record: record).result.changedDocuments.isEmpty)
+    }
+
+    @Test("Unreadable files are retried in rotation, so each one gets its turn")
+    func retriesRotateAcrossScans() throws {
+        defer { LocalLibraryFixture.remove(directory) }
+        let fixture = try MailStoreFixture(directory: directory)
+        try fixture.addMailbox(id: 1, path: "INBOX")
+        var (record, files) = try indexDeniedMessages(fixture, count: 5)
+        let connector = connector(fixture) { $0.maximumRetryAttemptsPerScan = 2 }
+        func makeReadable(_ rowID: Int64) throws {
+            let file = try #require(files[rowID])
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        }
+
+        // Rows 5 and 4 are tried; still refused.
+        let first = try connector.scanReportingSummary(record: record)
+        #expect(first.result.changedDocuments.isEmpty)
+        #expect(first.summary.retryAttempts == 2)
+        #expect(first.summary.pendingRetries == 3)
+        record = record.applying(first.result)
+
+        // Rows 3 and 2 are next. Row 1 is readable too but waits for its turn.
+        try makeReadable(3)
+        try makeReadable(1)
+        let second = try connector.scanReportingSummary(record: record)
+        #expect(second.result.changedDocuments.map(\.title) == ["Denied 3"])
+        #expect(second.result.changedDocuments.first?.text.contains("Body 3.") == true)
+        record = record.applying(second.result)
+
+        // The rotation continues after row 2, at row 1, although row 3 left the list.
+        let third = try connector.scanReportingSummary(record: record)
+        #expect(third.result.changedDocuments.map(\.title) == ["Denied 1"])
+        #expect(third.summary.retryAttempts == 2)
+        #expect(third.summary.pendingRetries == 2)
+        record = record.applying(third.result)
+
+        // Row 5 was tried with row 1, so rows 4 and 2 come next.
+        try makeReadable(4)
+        let fourth = try connector.scanReportingSummary(record: record)
+        #expect(fourth.result.changedDocuments.map(\.title) == ["Denied 4"])
+        #expect(Set(fourth.result.presentExternalIDs) == Set((1...5).map { "mail-row-\($0)" }))
+    }
+
+    @Test("Mail indexed before this connector kept state stays searchable until a scan rebuilds it")
+    func keepsLegacyDocumentsUntilTheyAreRebuilt() async throws {
+        defer { LocalLibraryFixture.remove(directory) }
+        let fixture = try MailStoreFixture(directory: directory)
+        try fixture.addMailbox(id: 1, path: "INBOX")
+        try fixture.addMailbox(id: 3, path: "Junk")
+        for index in 1...5 {
+            try fixture.addMessage(
+                rowID: Int64(index), subject: "Message \(index)", summary: "Preview \(index)",
+                received: 1_700_000_000 + Int64(index), messageIDHeader: "<m\(index)@fixture.example>"
+            )
+        }
+        try fixture.addMessage(rowID: 6, mailbox: 3, subject: "Junk", summary: "p", messageIDHeader: "<junk@fixture.example>")
+        // The old index found the header through `message_id`, which matches
+        // nothing for row 2, so it named that document `mail-row-2`.
+        try fixture.execute("UPDATE message_global_data SET message_id = 0 WHERE ROWID = 5002;")
+
+        let database = try NotchBrainDatabase(url: directory.appendingPathComponent("index.sqlite"))
+        let repository = LocalSourceRepository(
+            fileURL: directory.appendingPathComponent("sources.json"),
+            database: database
+        )
+        let connector = connector(fixture) { $0.maximumRebuiltMessagesPerScan = 2 }
+        let coordinator = LocalSourceCoordinator(repository: repository, connectors: [connector])
+        let record = try await coordinator.create(kind: .appleMail, displayName: "Apple Mail", configuration: .init())
+
+        // The index as the earlier connector left it: one document per row, no sync state.
+        let legacyIDs = ["<m1@fixture.example>", "mail-row-2", "<m3@fixture.example>", "<m4@fixture.example>",
+                         "<m5@fixture.example>", "<junk@fixture.example>", "<long-gone@fixture.example>"]
+        let legacy = legacyIDs.map { externalID in
+            ConnectorDocument(
+                connectorID: record.id, externalID: externalID, title: "Legacy \(externalID)",
+                text: "From: Unknown sender", sourceLabel: "Apple Mail"
+            )
+        }
+        let seeded = try #require(await repository.record(id: record.id))
+        _ = try await repository.commitSourceGeneration(record: seeded, documents: legacy)
+        #expect(await repository.record(id: record.id)?.documentCount == 7)
+
+        func titles() async -> [String] {
+            await repository.documents(for: record.id).map(\.title).sorted()
+        }
+
+        // Two messages rebuilt; the three not reached keep their old documents.
+        // Mail no longer indexed (Junk, gone from Mail) leaves.
+        let first = try await coordinator.sync(id: record.id)
+        #expect(first.status == .ready)
+        #expect(await titles() == [
+            "Legacy <m1@fixture.example>", "Legacy <m3@fixture.example>", "Legacy mail-row-2", "Message 4", "Message 5",
+        ])
+
+        // Row 2 is rebuilt under its header; its old document goes with no duplicate.
+        _ = try await coordinator.sync(id: record.id)
+        #expect(await titles() == ["Legacy <m1@fixture.example>", "Message 2", "Message 3", "Message 4", "Message 5"])
+
+        let third = try await coordinator.sync(id: record.id)
+        #expect(await titles() == ["Message 1", "Message 2", "Message 3", "Message 4", "Message 5"])
+        #expect(third.documentCount == 5)
+        let stored = try #require(await repository.record(id: record.id))
+        let state = LibrarySyncState(
+            fileFingerprints: stored.configuration.fileFingerprints,
+            formatVersion: AppleMailLocalStoreConnector.stateFormatVersion
+        )
+        #expect(state.attributes[AppleMailLocalStoreConnector.legacyBackfillAttribute] == nil)
     }
 
     @Test("Mail moved to Junk leaves the committed index through the coordinator, and Trash stays")

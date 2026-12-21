@@ -128,6 +128,10 @@ struct AppleMailScanSummary: Equatable, Sendable {
     var unresolvedMailboxes = 0
     /// Messages still waiting for a later sync because this scan reached its budget.
     var pendingMessages = 0
+    /// Unreadable message files read again by this scan.
+    var retryAttempts = 0
+    /// Unreadable message files whose next attempt is left to a later scan.
+    var pendingRetries = 0
     var elapsedMilliseconds = 0
 
     /// Messages left out by the mailbox policy, all kinds together.
@@ -155,6 +159,10 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
         /// whichever is reached first ends the scan, and the next sync continues.
         var maximumRebuiltMessagesPerScan = 2_000
         var maximumRebuiltTextBytesPerScan = 64 * 1024 * 1024
+        /// Message files that could not be read earlier are tried again, this
+        /// many per scan, in rotation. They have their own allowance so that
+        /// retries never take the place of mail that is not indexed yet.
+        var maximumRetryAttemptsPerScan = 500
         /// Zone for date text; nil uses the system zone.
         var timeZone: TimeZone?
 
@@ -165,6 +173,11 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
     /// message files were refused in one scan and none could be read. A few
     /// refused files (wrong ownership after a restore) are just unreadable.
     static let systematicDenialThreshold = 20
+    /// ROWID of the last unreadable file retried, where the next scan's rotation continues.
+    private static let retryCursorAttribute = "retryCursor"
+    /// Set while documents of the index written before this connector kept
+    /// state may still be waiting for a scan to rebuild them.
+    static let legacyBackfillAttribute = "legacyBackfill"
 
     /// Bump when the document format changes, to rebuild every document.
     static let stateFormatVersion = 2
@@ -215,6 +228,7 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
             "headers_only \(summary.headersOnly)", "unreadable_files \(summary.unreadableFiles)",
             "denied_files \(summary.permissionDeniedFiles)", "denied_lookups \(summary.permissionDeniedLookups)",
             "unresolved_mailboxes \(summary.unresolvedMailboxes)", "pending \(summary.pendingMessages)",
+            "retry_attempts \(summary.retryAttempts)", "pending_retries \(summary.pendingRetries)",
             "elapsed_ms \(summary.elapsedMilliseconds)",
         ].joined(separator: ", ")
     }
@@ -240,6 +254,13 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
         let messageLimit = options.messageLimit
         let policy = options.mailboxPolicy
 
+        let retryCap = max(0, options.maximumRetryAttemptsPerScan)
+        let storedRetryCursor = previousState.attributes[Self.retryCursorAttribute].flatMap { Int64($0) }
+        // Documents exist that the stored state does not describe: the index
+        // written before this connector kept state, or a state that was lost.
+        let backfillsLegacy = (previousState.count == 0 && record.documentCount > 0)
+            || previousState.attributes[Self.legacyBackfillAttribute] == "1"
+
         // One open of the Envelope Index and one read transaction, so the
         // rows and the counts describe the same moment: read the envelope,
         // decide which messages need rebuilding, fetch recipients for those.
@@ -252,6 +273,7 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
                 let envelope = try MailEnvelopeReader.snapshot(connection, messageLimit: messageLimit, policy: policy)
                 var files = MailMessageFileLocator(rootURL: storeRootURL)
                 var plan = ScanPlan(envelope: envelope)
+                var retries: [PendingMessage] = []
                 // The fingerprint covers the envelope values and which message
                 // file exists, so a body that arrives later (or a partial
                 // download that completes) rebuilds the document, and nothing else does.
@@ -262,9 +284,7 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
                     if let stored, stored.matches(fingerprint: fingerprint) {
                         if stored.needsRetry {
                             // Indexed from a fallback because its file could not be read: try again.
-                            plan.pending.append(
-                                PendingMessage(item: item, file: file, fingerprint: fingerprint, retrying: stored)
-                            )
+                            retries.append(PendingMessage(item: item, file: file, fingerprint: fingerprint, retrying: stored))
                         } else {
                             plan.unchanged.append((item.externalID, stored))
                             if let file, plan.readablePathSamples.count < 5 {
@@ -272,18 +292,43 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
                             }
                         }
                     } else {
-                        plan.pending.append(
-                            PendingMessage(item: item, file: file, fingerprint: fingerprint, retrying: nil)
-                        )
+                        plan.fresh.append(PendingMessage(item: item, file: file, fingerprint: fingerprint, retrying: nil))
                     }
                 }
                 plan.permissionDeniedLookups = files.permissionDeniedLookups
                 plan.unresolvedMailboxes = files.unresolvedMailboxCount
-                let rebuildLimit = min(plan.pending.count, rebuildCap)
-                if envelope.hasRecipients, rebuildLimit > 0 {
+
+                // Retries are taken in rotation, so that with more unreadable
+                // files than one scan retries, every one of them gets its turn.
+                // The rotation follows ROWID, newest first, and continues after
+                // the last one tried, so files that become readable (and leave
+                // the list) or newly unreadable ones do not make it skip any.
+                retries.sort { $0.item.primary.rowID > $1.item.primary.rowID }
+                if !retries.isEmpty {
+                    let start = storedRetryCursor.flatMap { cursor in
+                        retries.firstIndex { $0.item.primary.rowID < cursor }
+                    } ?? 0
+                    let rotated = Array(retries[start...] + retries[..<start])
+                    plan.retryWindow = Array(rotated.prefix(retryCap))
+                    plan.deferredRetries = Array(rotated.dropFirst(retryCap))
+                }
+
+                // Identifiers the earlier index gave the messages this
+                // connector has no state for, so their documents can be kept.
+                if backfillsLegacy {
+                    let untracked = plan.fresh
+                        .filter { previousState.entry(forKey: $0.item.externalID) == nil }
+                        .flatMap { $0.item.rows.map(\.rowID) }
+                    plan.legacyExternalIDs = try MailEnvelopeReader.legacyExternalIDs(connection, rowIDs: untracked)
+                }
+
+                let freshLimit = min(plan.fresh.count, rebuildCap)
+                let rowIDs = plan.fresh.prefix(freshLimit).map(\.item.primary.rowID)
+                    + plan.retryWindow.map(\.item.primary.rowID)
+                if envelope.hasRecipients, !rowIDs.isEmpty {
                     plan.recipients = try MailEnvelopeReader.recipients(
                         connection,
-                        rowIDs: plan.pending.prefix(rebuildLimit).map(\.item.primary.rowID),
+                        rowIDs: rowIDs,
                         schema: envelope.recipientSchema
                     )
                 }
@@ -293,9 +338,8 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
             throw Self.connectorError(for: failure)
         }
         let envelope = plan.envelope
-        let pending = plan.pending
         let recipients = plan.recipients
-        let rebuildLimit = min(pending.count, rebuildCap)
+        let freshLimit = min(plan.fresh.count, rebuildCap)
 
         var summary = AppleMailScanSummary()
         summary.envelopeRows = envelope.totalRows
@@ -310,27 +354,24 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
         summary.unresolvedMailboxes = plan.unresolvedMailboxes
 
         var newState = LibrarySyncState(formatVersion: Self.stateFormatVersion)
-        var presentExternalIDs: [String] = []
-        presentExternalIDs.reserveCapacity(envelope.items.count)
         for (externalID, entry) in plan.unchanged {
             newState.setEntry(entry, forKey: externalID)
-            presentExternalIDs.append(externalID)
         }
 
-        // Rebuild newest first, within the time, count and size budgets.
         var documents: [ConnectorDocument] = []
-        documents.reserveCapacity(min(rebuildLimit, 4_096))
-        var processed = 0
+        documents.reserveCapacity(min(freshLimit + plan.retryWindow.count, 4_096))
         var rebuiltTextBytes = 0
         var successfulReads = 0
-        for candidate in pending.prefix(rebuildLimit) {
-            try Task.checkCancellation()
-            if processed > 0,
-               ContinuousClock.now >= deadline || rebuiltTextBytes >= options.maximumRebuiltTextBytesPerScan
-            {
-                break
-            }
-            processed += 1
+        var attempts = 0
+        /// True when the scan should stop taking on more work.
+        func budgetIsSpent() -> Bool {
+            attempts > 0
+                && (ContinuousClock.now >= deadline || rebuiltTextBytes >= options.maximumRebuiltTextBytesPerScan)
+        }
+        /// Reads the candidate's file and, unless it is a retry that failed
+        /// again, rebuilds its document.
+        func process(_ candidate: PendingMessage) {
+            attempts += 1
             let item = candidate.item
             let loaded = loadBody(for: candidate.file)
             switch loaded.outcome {
@@ -347,8 +388,7 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
             if let stored = candidate.retrying, loaded.outcome.isFailure {
                 // Still unreadable: the document indexed from the fallback stands as it is.
                 newState.setEntry(stored, forKey: item.externalID)
-                presentExternalIDs.append(item.externalID)
-                continue
+                return
             }
 
             let status = Self.status(for: loaded, summary: item.primary.summary)
@@ -374,7 +414,42 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
                 LibrarySyncState.Entry(fingerprint: candidate.fingerprint, needsRetry: loaded.outcome.isFailure),
                 forKey: item.externalID
             )
-            presentExternalIDs.append(item.externalID)
+        }
+
+        // New and changed mail first, newest first, within the time, count and size budgets.
+        var processedFresh = 0
+        for candidate in plan.fresh.prefix(freshLimit) {
+            try Task.checkCancellation()
+            if budgetIsSpent() { break }
+            process(candidate)
+            processedFresh += 1
+        }
+        // Mail this scan did not reach keeps its previous state, if any.
+        for candidate in plan.fresh.dropFirst(processedFresh) {
+            summary.pendingMessages += 1
+            if let stored = previousState.entry(forKey: candidate.item.externalID) {
+                newState.setEntry(stored, forKey: candidate.item.externalID)
+            }
+        }
+
+        // Then the retries, which have their own allowance: a file that
+        // fails again costs no part of the allowance for new mail.
+        var attemptedRetries = 0
+        for candidate in plan.retryWindow {
+            try Task.checkCancellation()
+            if budgetIsSpent() { break }
+            process(candidate)
+            attemptedRetries += 1
+        }
+        for candidate in plan.retryWindow.dropFirst(attemptedRetries) + plan.deferredRetries {
+            if let stored = candidate.retrying { newState.setEntry(stored, forKey: candidate.item.externalID) }
+        }
+        summary.retryAttempts = attemptedRetries
+        summary.pendingRetries = plan.retryWindow.count + plan.deferredRetries.count - attemptedRetries
+        if attemptedRetries > 0 {
+            newState.attributes[Self.retryCursorAttribute] = String(plan.retryWindow[attemptedRetries - 1].item.primary.rowID)
+        } else if summary.pendingRetries > 0, let storedRetryCursor {
+            newState.attributes[Self.retryCursorAttribute] = String(storedRetryCursor)
         }
 
         // A handful of refused files is an oddity; every file refused means
@@ -385,17 +460,39 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
             throw LocalLibraryReadFailure.permissionDenied.connectorError(source: Self.sourceName)
         }
 
-        // Messages this scan did not reach keep their previous document, if
-        // any: the index never shrinks while it is being rebuilt.
-        for candidate in pending.dropFirst(processed) {
-            summary.pendingMessages += 1
-            if let stored = previousState.entry(forKey: candidate.item.externalID) {
-                newState.setEntry(stored, forKey: candidate.item.externalID)
-                presentExternalIDs.append(candidate.item.externalID)
+        // Every message the envelope lists is reported as present, whether or
+        // not this connector has rebuilt it yet, so mail that an earlier index
+        // or a lost state left behind stays searchable until a scan reaches it
+        // instead of vanishing meanwhile. A listed identifier with no document
+        // is ignored by the commit.
+        var presentExternalIDs = envelope.items.map(\.externalID)
+        // The earlier index used the same scheme (Message-ID header, else
+        // `mail-row-<ROWID>`), but found the header through another join and
+        // kept one document per row. For messages not rebuilt yet, the
+        // identifiers it would have given each row are listed too; once a
+        // message is rebuilt they are not, and its old document goes.
+        if backfillsLegacy {
+            var listed = Set(presentExternalIDs)
+            var untrackedRemain = false
+            for candidate in plan.fresh.dropFirst(processedFresh)
+                where previousState.entry(forKey: candidate.item.externalID) == nil
+            {
+                untrackedRemain = true
+                for row in candidate.item.rows {
+                    for legacyID in plan.legacyExternalIDs[row.rowID] ?? ["mail-row-\(row.rowID)"]
+                        where listed.insert(legacyID).inserted
+                    {
+                        presentExternalIDs.append(legacyID)
+                    }
+                }
+            }
+            if untrackedRemain {
+                newState.attributes[Self.legacyBackfillAttribute] = "1"
             }
         }
+
         summary.rebuiltMessages = documents.count
-        summary.indexedMessages = presentExternalIDs.count
+        summary.indexedMessages = newState.count
         let elapsed = ContinuousClock.now - startedAt
         summary.elapsedMilliseconds = Int(elapsed.components.seconds) * 1_000
             + Int(elapsed.components.attoseconds / 1_000_000_000_000_000)
@@ -415,7 +512,13 @@ struct AppleMailLocalStoreConnector: FileBackedSourceConnector {
     private struct ScanPlan {
         let envelope: MailEnvelopeSnapshot
         var unchanged: [(externalID: String, entry: LibrarySyncState.Entry)] = []
-        var pending: [PendingMessage] = []
+        /// New and changed mail, newest first.
+        var fresh: [PendingMessage] = []
+        /// Unreadable files to read again in this scan, and those left for a later one.
+        var retryWindow: [PendingMessage] = []
+        var deferredRetries: [PendingMessage] = []
+        /// ROWID -> identifiers the index written before this connector kept state gave that row.
+        var legacyExternalIDs: [Int64: [String]] = [:]
         var recipients: [Int64: [MailRecipient]] = [:]
         /// A few message files that were read by an earlier sync, to tell a
         /// store that has become unreadable from a few unreadable files.
@@ -929,6 +1032,42 @@ enum MailEnvelopeReader {
                         name: row.text(3).trimmingCharacters(in: .whitespacesAndNewlines)
                     )
                 )
+            }
+        }
+        return result
+    }
+
+    /// The identifiers the index written before this connector kept state
+    /// gave these rows: the trimmed Message-ID header found through
+    /// `message_global_data.message_id`, else `mail-row-<ROWID>`.
+    static func legacyExternalIDs(
+        _ connection: LocalSQLiteConnection,
+        rowIDs: [Int64]
+    ) throws -> [Int64: [String]] {
+        var result: [Int64: [String]] = [:]
+        guard !rowIDs.isEmpty else { return result }
+        let messages = try columns(of: "messages", connection)
+        let globalData = try columns(of: "message_global_data", connection)
+        let joinsHeader = messages.contains("message_id")
+            && globalData.contains("message_id") && globalData.contains("message_id_header")
+        guard joinsHeader else {
+            for rowID in rowIDs { result[rowID] = ["mail-row-\(rowID)"] }
+            return result
+        }
+        var start = 0
+        while start < rowIDs.count {
+            let chunk = rowIDs[start..<min(start + 500, rowIDs.count)]
+            start += 500
+            let query = """
+                SELECT m.ROWID, COALESCE(g.message_id_header, '')
+                FROM messages m
+                LEFT JOIN message_global_data g ON g.message_id = m.message_id
+                WHERE m.ROWID IN (\(chunk.map(String.init).joined(separator: ",")))
+                """
+            try connection.forEachRow(query) { row in
+                guard let rowID = Int64(row.text(0)) else { return }
+                let header = row.text(1).trimmingCharacters(in: .whitespacesAndNewlines)
+                result[rowID, default: []].append(header.isEmpty ? "mail-row-\(rowID)" : header)
             }
         }
         return result

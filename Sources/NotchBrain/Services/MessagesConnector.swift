@@ -186,6 +186,9 @@ struct MessagesConnector: FileBackedSourceConnector {
     /// Bump when the document format changes, to rebuild every document.
     static let stateFormatVersion = 2
     static let timeZoneAttribute = "timeZone"
+    /// Set while documents written before this connector kept state (one per
+    /// message, identified by the message GUID) are still being replaced.
+    static let legacyBackfillAttribute = "legacyBackfill"
     private static let sourceName = "Messages history"
     private static let logger = Logger(subsystem: "com.macbrain.app", category: "connectors")
 
@@ -257,6 +260,10 @@ struct MessagesConnector: FileBackedSourceConnector {
             maximumMessageTextBytes: max(1, options.maximumMessageTextBytes),
             maximumRebuiltWindows: max(0, options.maximumRebuiltConversationDaysPerScan),
             maximumRebuiltTextBytes: options.maximumRebuiltTextBytesPerScan,
+            // Documents exist that the stored state does not describe: an
+            // index from before this connector kept state, or a lost state.
+            keepsUntrackedDocuments: (previousState.count == 0 && record.documentCount > 0)
+                || previousState.attributes[Self.legacyBackfillAttribute] == "1",
             deadline: startedAt.advanced(by: options.scanTimeBudget)
         )
         do {
@@ -357,6 +364,7 @@ private struct MessagesLibraryReader {
     let maximumMessageTextBytes: Int
     let maximumRebuiltWindows: Int
     let maximumRebuiltTextBytes: Int
+    let keepsUntrackedDocuments: Bool
     let deadline: ContinuousClock.Instant
 
     private static let appleEpochOffset: Int64 = 978_307_200
@@ -495,6 +503,7 @@ private struct MessagesLibraryReader {
         var state = LibrarySyncState(formatVersion: MessagesConnector.stateFormatVersion)
         state.attributes[MessagesConnector.timeZoneAttribute] = timeZone.identifier
         var presentExternalIDs: [String] = []
+        var indexedDocuments = 0
         var changed: [(window: Window, baseID: String, fingerprint: UInt64)] = []
         for var window in windows.values {
             window.messages.sort { ($0.seconds, $0.rawDate, $0.rowID) < ($1.seconds, $1.rawDate, $1.rowID) }
@@ -503,7 +512,9 @@ private struct MessagesLibraryReader {
             let fingerprint = fingerprint(of: window, conversation: conversation)
             if let stored = previousState.entry(forKey: baseID), stored.matches(fingerprint: fingerprint) {
                 state.setEntry(stored, forKey: baseID)
-                presentExternalIDs.append(contentsOf: partExternalIDs(baseID: baseID, messageCount: window.messages.count))
+                let parts = partExternalIDs(baseID: baseID, messageCount: window.messages.count)
+                indexedDocuments += parts.count
+                presentExternalIDs.append(contentsOf: parts)
             } else {
                 changed.append((window, baseID, fingerprint))
             }
@@ -549,6 +560,7 @@ private struct MessagesLibraryReader {
                     summary: &summary
                 )
                 for document in built { rebuiltTextBytes += document.text.utf8.count }
+                indexedDocuments += built.count
                 documents.append(contentsOf: built)
                 presentExternalIDs.append(contentsOf: built.map(\.externalID))
                 state.setEntry(LibrarySyncState.Entry(fingerprint: entry.fingerprint), forKey: entry.baseID)
@@ -557,20 +569,33 @@ private struct MessagesLibraryReader {
             cursor = batchEnd
         }
 
-        // Days this scan did not reach keep their previous documents, if any:
-        // the index never shrinks while it is being rebuilt.
+        // Days this scan did not reach keep whatever documents they have, so
+        // the index never shrinks while it is being rebuilt. Their identifiers
+        // are always listed as present; one with no document is ignored by the commit.
+        var untrackedRowIDs: [Int64] = []
         for entry in changed[cursor...] {
             summary.pendingConversationDays += 1
+            let parts = partExternalIDs(baseID: entry.baseID, messageCount: entry.window.messages.count)
+            presentExternalIDs.append(contentsOf: parts)
             if let stored = previousState.entry(forKey: entry.baseID) {
                 state.setEntry(stored, forKey: entry.baseID)
-                presentExternalIDs.append(
-                    contentsOf: partExternalIDs(baseID: entry.baseID, messageCount: entry.window.messages.count)
-                )
+                indexedDocuments += parts.count
+            } else if keepsUntrackedDocuments {
+                untrackedRowIDs.append(contentsOf: entry.window.messages.map(\.rowID))
             }
+        }
+        // The index written before this connector kept state has one document
+        // per message, identified by the message GUID. Those of the days not
+        // rebuilt yet are listed as present too, until their day is reached.
+        if !untrackedRowIDs.isEmpty {
+            presentExternalIDs.append(
+                contentsOf: try legacyExternalIDs(connection, rowIDs: untrackedRowIDs, messageColumns: messageColumns)
+            )
+            state.attributes[MessagesConnector.legacyBackfillAttribute] = "1"
         }
 
         summary.rebuiltDocuments = documents.count
-        summary.conversationDocuments = presentExternalIDs.count
+        summary.conversationDocuments = indexedDocuments
         return Outcome(documents: documents, presentExternalIDs: presentExternalIDs, state: state, summary: summary)
     }
 
@@ -599,6 +624,29 @@ private struct MessagesLibraryReader {
         hasher.combine(conversation.title)
         hasher.combine(conversation.participantList)
         return hasher.value
+    }
+
+    /// Identifiers of the one-document-per-message index: the GUID, or the ROWID when there is none.
+    private func legacyExternalIDs(
+        _ connection: LocalSQLiteConnection,
+        rowIDs: [Int64],
+        messageColumns: Set<String>
+    ) throws -> [String] {
+        guard messageColumns.contains("guid") else { return rowIDs.map(String.init) }
+        var result: [String] = []
+        result.reserveCapacity(rowIDs.count)
+        var start = 0
+        while start < rowIDs.count {
+            let chunk = rowIDs[start..<min(start + 500, rowIDs.count)]
+            start += 500
+            try connection.forEachRow(
+                "SELECT m.ROWID, COALESCE(m.guid, '') FROM message m WHERE m.ROWID IN (\(chunk.map(String.init).joined(separator: ",")))"
+            ) { row in
+                let guid = row.text(1)
+                result.append(guid.isEmpty ? row.text(0) : guid)
+            }
+        }
+        return result
     }
 
     private func heavyMessages(

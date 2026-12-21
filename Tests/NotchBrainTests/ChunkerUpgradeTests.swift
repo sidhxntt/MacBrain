@@ -281,6 +281,183 @@ struct ChunkerUpgradeEmbeddingTests {
     }
 }
 
+extension ChunkerUpgradeEmbeddingTests {
+    /// A folder whose files did not change normally takes the "nothing
+    /// changed" shortcut, which skips the verified commit. After a chunker
+    /// update it must not: the next refresh re-chunks through the verified
+    /// commit, the backfill embeds the new chunks, and the old generation
+    /// answers questions until then.
+    @Test(.timeLimit(.minutes(1)))
+    func anUnchangedFolderIsRechunkedAndReembeddedAfterAChunkerUpdate() async throws {
+        let model = "test-embed"
+        let fixture = try ChunkerUpgradeFixture()
+        let folder = fixture.directory.appendingPathComponent("Vault", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data(fixture.longDocument.text.utf8).write(to: folder.appendingPathComponent("planning.md"))
+        let database = try NotchBrainDatabase(url: fixture.databaseURL)
+        let repository = LocalSourceRepository(
+            fileURL: fixture.directory.appendingPathComponent("local-sources.json"),
+            database: database
+        )
+        try await repository.bootstrap()
+        let jobs = IndexingJobCoordinator(database: database, configuration: .init(), sleep: { _ in })
+        let coordinator = LocalSourceCoordinator(
+            repository: repository,
+            indexingJobs: jobs,
+            connectors: [FolderConnector()]
+        )
+        let record = try await coordinator.create(
+            kind: .folder,
+            displayName: "Vault",
+            configuration: .init(localPath: folder.path)
+        )
+        let identifier = EmbeddingIndex.currentIdentifier(embeddingModel: model)
+
+        _ = try await coordinator.sync(id: record.id)
+        let currentChunkIDs = try fixture.chunkIDs(sourceID: record.id)
+        #expect(currentChunkIDs.count > 1)
+        // The source takes the shortcut while nothing changes.
+        let indexedHealth = try #require(await repository.verifiedIndexHealth(for: record.id))
+        _ = try await coordinator.sync(id: record.id)
+        #expect(await repository.verifiedIndexHealth(for: record.id)?.lastVerifiedAt == indexedHealth.lastVerifiedAt)
+
+        // The index as an older chunker left it: other chunks, all embedded,
+        // in documents marked with the older version.
+        var legacyChunkIDs: [String] = []
+        for chunkID in currentChunkIDs {
+            let legacyID = UUID().uuidString
+            legacyChunkIDs.append(legacyID)
+            try fixture.execute("DELETE FROM embeddings WHERE chunk_id = '\(chunkID)'")
+            try fixture.execute("UPDATE chunks SET id = '\(legacyID)' WHERE id = '\(chunkID)'")
+            try fixture.execute("UPDATE chunks_fts SET chunk_id = '\(legacyID)' WHERE chunk_id = '\(chunkID)'")
+        }
+        try fixture.execute("UPDATE documents SET chunker_version = 1 WHERE source_id = '\(record.id.uuidString)'")
+        await jobs.processPending(using: UpgradeEmbeddingProvider(), embeddingModel: model)
+        #expect(try await database.embeddingCoverage(indexIdentifier: identifier)[record.id]?.isComplete == true)
+        let legacyHealth = try #require(await repository.verifiedIndexHealth(for: record.id))
+
+        // Invalidating the index format keeps the old generation answering,
+        // and refuses the shortcut.
+        try await repository.invalidateIndexFormat(for: record.id)
+        #expect(await repository.verifiedIndexHealth(for: record.id) == legacyHealth)
+        #expect(try await database.searchChunks(matching: "TAIL-MARKER-88").map(\.id.uuidString).allSatisfy(legacyChunkIDs.contains))
+        #expect(try await database.searchChunks(matching: "TAIL-MARKER-88").count == 1)
+        var unchanged = try #require(await repository.record(id: record.id))
+        unchanged.lastSuccessfulSync = .now
+        #expect(try await repository.confirmUnchangedSourceGeneration(record: unchanged) == nil)
+
+        // The next refresh re-chunks through the verified commit ...
+        let refreshed = try await coordinator.sync(id: record.id)
+        #expect(refreshed.status == .ready)
+        let rechunkedHealth = try #require(await repository.verifiedIndexHealth(for: record.id))
+        #expect(try #require(rechunkedHealth.lastVerifiedAt) > (try #require(legacyHealth.lastVerifiedAt)))
+        #expect(await repository.sourceIDsWithOutdatedChunks().isEmpty)
+        let rechunkedIDs = try fixture.chunkIDs(sourceID: record.id)
+        #expect(Set(rechunkedIDs) == Set(currentChunkIDs))
+        #expect(Set(rechunkedIDs).isDisjoint(with: legacyChunkIDs))
+        #expect(try await database.searchChunks(matching: "TAIL-MARKER-88").count == 1)
+        #expect(try await database.embeddingCoverage(indexIdentifier: identifier)[record.id]?.embeddedChunkCount == 0)
+
+        // ... and the embedding pass gives every new chunk a vector.
+        let provider = UpgradeEmbeddingProvider()
+        await jobs.processPending(using: provider, embeddingModel: model)
+        #expect(await provider.embeddedTextCount == rechunkedIDs.count)
+        #expect(try await database.embeddingCoverage(indexIdentifier: identifier)[record.id]?.isComplete == true)
+
+        // With the index current again, an unchanged refresh takes the shortcut.
+        _ = try await coordinator.sync(id: record.id)
+        #expect(await repository.verifiedIndexHealth(for: record.id)?.lastVerifiedAt == rechunkedHealth.lastVerifiedAt)
+    }
+}
+
+
+extension ChunkerUpgradeEmbeddingTests {
+    /// Launch recovery can run a first index of a large folder for many
+    /// minutes. The launch indexing pass must not wait for it: sources that
+    /// are already indexed get their vectors meanwhile.
+    @MainActor
+    @Test(.timeLimit(.minutes(1)))
+    func launchEmbedsOtherSourcesWhileRecoveryRunsALongFirstIndex() async throws {
+        let model = "test-embed"
+        let fixture = try ChunkerUpgradeFixture()
+        let database = try NotchBrainDatabase(url: fixture.databaseURL)
+        let repository = LocalSourceRepository(
+            fileURL: fixture.directory.appendingPathComponent("local-sources.json"),
+            database: database
+        )
+        try await repository.bootstrap()
+        let longIndex = BlockingCalendarConnector()
+        let coordinator = LocalSourceCoordinator(
+            repository: repository,
+            indexingJobs: IndexingJobCoordinator(database: database),
+            connectors: [CountingNotesConnector(), longIndex]
+        )
+        let indexed = try await coordinator.create(kind: .appleNotes, displayName: "Apple Notes", configuration: .init())
+        _ = try await coordinator.sync(id: indexed.id)
+        // Interrupted during its first index, so launch recovery restarts it.
+        var interrupted = ConnectorRecord(kind: .calendar, displayName: "Apple Calendar", configuration: .init())
+        interrupted.status = .syncing
+        try await repository.save(interrupted)
+
+        let store = SourceLibraryStore(repository: repository, coordinator: coordinator, database: database)
+        store.configureAutomaticIndexing(using: UpgradeEmbeddingProvider(), selectedEmbeddingModel: { model })
+        let identifier = EmbeddingIndex.currentIdentifier(embeddingModel: model)
+        store.startAutomaticRefresh()
+        await longIndex.waitUntilStarted()
+
+        var isEmbedded = false
+        for _ in 0..<500 where !isEmbedded {
+            isEmbedded = try await database.embeddingCoverage(indexIdentifier: identifier)[indexed.id]?.isComplete == true
+            if !isEmbedded { try await Task.sleep(for: .milliseconds(20)) }
+        }
+        #expect(isEmbedded)
+        #expect(await longIndex.isFinished == false)
+
+        await longIndex.finish()
+        for _ in 0..<500 where await repository.record(id: interrupted.id)?.status != .ready {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(await repository.record(id: interrupted.id)?.status == .ready)
+        await store.stopAutomaticRefreshAndWait()
+    }
+}
+
+/// A first index that runs until the test lets it finish.
+private actor BlockingCalendarConnector: SourceConnector {
+    nonisolated let kind = SourceConnectorKind.calendar
+    private var release: CheckedContinuation<Void, Never>?
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+    private var hasStarted = false
+    private(set) var isFinished = false
+
+    func sync(record: ConnectorRecord) async throws -> [ConnectorDocument] {
+        hasStarted = true
+        for waiter in startWaiters { waiter.resume() }
+        startWaiters.removeAll()
+        if !isFinished {
+            await withCheckedContinuation { release = $0 }
+        }
+        return [ConnectorDocument(
+            connectorID: record.id,
+            externalID: "event-1",
+            title: "Planning review",
+            text: "LONG-INDEX-MARKER",
+            sourceLabel: "Apple Calendar"
+        )]
+    }
+
+    func waitUntilStarted() async {
+        if hasStarted { return }
+        await withCheckedContinuation { startWaiters.append($0) }
+    }
+
+    func finish() {
+        isFinished = true
+        release?.resume()
+        release = nil
+    }
+}
+
 /// Embeds everything, except input that contains `refusedMarker`.
 private struct UpgradeEmbeddingProvider: InferenceProvider {
     var refusedMarker: String?
@@ -449,6 +626,10 @@ private struct ChunkerUpgradeFixture {
 
     func chunkIDs(documentID: UUID) throws -> [String] {
         try strings("SELECT id FROM chunks WHERE document_id = '\(documentID.uuidString)' ORDER BY start_offset")
+    }
+
+    func chunkIDs(sourceID: UUID) throws -> [String] {
+        try strings("SELECT id FROM chunks WHERE source_id = '\(sourceID.uuidString)' ORDER BY start_offset")
     }
 
     func scalar(_ sql: String) throws -> Int {

@@ -76,6 +76,31 @@ struct FolderRefreshTests {
     }
 
     @Test
+    func aNewExclusionAfterAnUnchangedRefreshForcesAFullReconcile() async throws {
+        let fixture = try FolderRefreshFixture()
+        try fixture.write("ALPHA-MARKER launch checklist", to: "plans/launch.md")
+        try fixture.write("BETA-MARKER retro notes", to: "archive/retro.md")
+        let record = try await fixture.createFolderSource()
+        _ = try await fixture.coordinator.sync(id: record.id)
+        _ = try await fixture.coordinator.sync(id: record.id)
+        let unchangedHealth = try #require(await fixture.repository.verifiedIndexHealth(for: record.id))
+
+        // No file changed on disk; only what the source may index did.
+        var excluding = try #require(await fixture.repository.record(id: record.id))
+        excluding.configuration.excludedRelativePaths = ["archive"]
+        try await fixture.repository.save(excluding)
+        let refreshed = try await fixture.coordinator.sync(id: record.id)
+        let refreshedHealth = try #require(await fixture.repository.verifiedIndexHealth(for: record.id))
+
+        #expect(refreshed.documentCount == 1)
+        #expect(refreshedHealth.documentCount == 1)
+        #expect(try #require(refreshedHealth.lastVerifiedAt) > (try #require(unchangedHealth.lastVerifiedAt)))
+        #expect(try await fixture.database.searchChunks(matching: "BETA-MARKER").isEmpty)
+        #expect(try await fixture.database.searchChunks(matching: "ALPHA-MARKER").count == 1)
+        #expect(refreshed.configuration.fileFingerprints.keys.allSatisfy { !$0.contains("/archive/") })
+    }
+
+    @Test
     func aSourceWithoutAVerifiedGenerationIsNeverConfirmedAsUnchanged() async throws {
         let fixture = try FolderRefreshFixture()
         let record = ConnectorRecord(

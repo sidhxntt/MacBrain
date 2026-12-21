@@ -10,6 +10,11 @@ actor LocalSourceCoordinator {
     private let syncTimeout: Duration
     /// Hard ceiling on one sync's scan, however steadily it reports progress.
     private let maximumSyncDuration: Duration
+    private let watchdogClock: any SyncClock
+    /// Scans that were told to stop, by a timeout or a cancellation, and have
+    /// not returned yet. A source listed here is not scanned again until its
+    /// earlier scan has unwound, so two scans of one source never overlap.
+    private var unwindingScanCounts: [UUID: Int] = [:]
     private var activeSyncIDs = Set<UUID>()
     private var activeSyncWaiters: [
         UUID: [UUID: CheckedContinuation<Result<ConnectorRecord, Error>, Never>]
@@ -20,6 +25,7 @@ actor LocalSourceCoordinator {
         indexingJobs: IndexingJobCoordinator? = nil,
         syncTimeout: Duration = .seconds(120),
         maximumSyncDuration: Duration = .seconds(7_200),
+        watchdogClock: any SyncClock = SuspendingSyncClock(),
         connectors: [any SourceConnector] = [
             AppleNotesConnector(),
             AppleMailLocalStoreConnector(),
@@ -38,6 +44,7 @@ actor LocalSourceCoordinator {
         self.indexingJobs = indexingJobs
         self.syncTimeout = syncTimeout
         self.maximumSyncDuration = maximumSyncDuration
+        self.watchdogClock = watchdogClock
         self.connectors = Dictionary(uniqueKeysWithValues: connectors.map { ($0.kind, $0) })
     }
 
@@ -134,6 +141,9 @@ actor LocalSourceCoordinator {
             && (
                 record.lastError == "macOS Automation request failed."
                     || record.lastError?.localizedCaseInsensitiveContains("AppleEvent timed out") == true
+                    // What an AppleEvent timeout has been reported as since
+                    // it got its own message.
+                    || record.lastError == AppleScriptExecutor.applicationTimedOutMessage
             )
     }
 
@@ -188,13 +198,21 @@ actor LocalSourceCoordinator {
             throw ConnectorError.failed("This connector is unavailable.")
         }
 
+        guard unwindingScanCounts[id] == nil else {
+            // Not a failure of this attempt: the record, its failure count
+            // and its backoff are left exactly as the earlier sync set them.
+            throw ConnectorError.failed(Self.previousSyncStoppingMessage)
+        }
+
+        let priorStatus = record.status
+        let priorError = record.lastError
         record.status = .syncing
         record.lastError = nil
         try await repository.save(record)
         logger.info("Connector sync started: \(record.kind.rawValue, privacy: .public)")
 
-        let heartbeat = SyncHeartbeat()
-        let deadline = ContinuousClock.now.advanced(by: maximumSyncDuration)
+        let heartbeat = SyncHeartbeat(clock: watchdogClock)
+        let deadline = watchdogClock.now() + maximumSyncDuration
 
         // `record` is what the failure paths below persist. A successful scan
         // is applied to a copy, so a commit that then fails cannot leave the
@@ -211,6 +229,14 @@ actor LocalSourceCoordinator {
             }
 
             if let fileBackedConnector = connector as? any FileBackedSourceConnector {
+                // Documents split by an older chunker are re-chunked by the
+                // next verified commit. Invalidating first makes that sync a
+                // full pass: every item is read again and reported as changed,
+                // so it is also queued for embedding again.
+                if await repository.hasOutdatedChunks(for: id) {
+                    try await repository.invalidateIndexFormat(for: id)
+                    record.configuration.fileFingerprints = [:]
+                }
                 let outcome = try await scanAndCommit(
                     using: fileBackedConnector,
                     record: record,
@@ -236,8 +262,10 @@ actor LocalSourceCoordinator {
             // the scan itself on an independent task.
             let worker = connector
             let syncRecord = record
-            let documents = try await watched(heartbeat: heartbeat, deadline: deadline) {
-                try await Self.syncInWorker(worker, record: syncRecord)
+            let documents = try await reportingProgress(of: heartbeat, for: id) {
+                try await self.watched(sourceID: id, heartbeat: heartbeat, deadline: deadline) {
+                    try await Self.syncInWorker(worker, record: syncRecord)
+                }
             }
             if let latest = await repository.record(id: id), latest.status == .paused {
                 return latest
@@ -256,7 +284,19 @@ actor LocalSourceCoordinator {
             logger.info("Connector sync saved: \(record.kind.rawValue, privacy: .public), count \(health.documentCount, privacy: .public)")
             return committed
         } catch is CancellationError {
-            record.status = priorVerifiedHealth == nil ? .syncing : .ready
+            // A cancelled sync says nothing new about the source, so it goes
+            // back to what it was: a source that had failed or lost its
+            // permission must not come out of an interrupted retry as ready.
+            switch (priorStatus, priorVerifiedHealth) {
+            case (.syncing, nil), (.ready, nil):
+                // Never verified: stay interrupted so recovery restarts it.
+                record.status = .syncing
+            case (.syncing, _):
+                record.status = .ready
+            default:
+                record.status = priorStatus
+                record.lastError = priorError
+            }
             record.documentCount = priorVerifiedHealth?.documentCount ?? record.documentCount
             record.lastSuccessfulSync = priorVerifiedHealth?.lastSuccessfulSync
             record.syncProgress = nil
@@ -301,7 +341,7 @@ actor LocalSourceCoordinator {
         record: ConnectorRecord,
         priorVerifiedHealth: ConnectorIndexHealth?,
         heartbeat: SyncHeartbeat,
-        deadline: ContinuousClock.Instant
+        deadline: Duration
     ) async throws -> FileBackedSyncOutcome {
         // File-backed connectors establish security-scoped access as part
         // of scanning. Their async protocol boundary yields this actor while
@@ -309,7 +349,7 @@ actor LocalSourceCoordinator {
         let id = record.id
         let scanStartedAt = Date.now
         let result = try await reportingProgress(of: heartbeat, for: id) {
-            try await self.watched(heartbeat: heartbeat, deadline: deadline, priority: .utility) {
+            try await self.watched(sourceID: id, heartbeat: heartbeat, deadline: deadline, priority: .utility) {
                 try await Self.scanInWorker(connector, record: record)
             }
         }
@@ -320,8 +360,10 @@ actor LocalSourceCoordinator {
             return FileBackedSyncOutcome(record: latest, changedExternalIDs: [])
         }
 
+        // `committed` keeps the record's own fingerprint dictionary until a
+        // change has to be written. The database recognises storage it
+        // already holds without comparing tens of thousands of entries.
         var committed = record
-        committed.configuration.fileFingerprints = result.fingerprints
         committed.configuration.initialSyncCompleted = true
         Self.markSucceeded(&committed, at: .now)
 
@@ -337,6 +379,7 @@ actor LocalSourceCoordinator {
             return FileBackedSyncOutcome(record: committed, changedExternalIDs: [])
         }
 
+        committed.configuration.fileFingerprints = result.fingerprints
         if !result.changedDocuments.isEmpty {
             // The commit is one transaction with no intermediate state to report.
             await repository.updateSyncProgress(
@@ -351,6 +394,18 @@ actor LocalSourceCoordinator {
         )
         committed.documentCount = health.documentCount
         logger.info("Connector incremental sync saved: \(record.kind.rawValue, privacy: .public), count \(health.documentCount, privacy: .public)")
+
+        // The scan trusted fingerprints for documents the index does not
+        // hold (an earlier build could persist fingerprints for a commit that
+        // failed). Forget them, so the next scan reads every item and the
+        // commit after it restores what is missing. A scan that already read
+        // everything cannot be helped by reading it again.
+        let presentCount = Set(result.presentExternalIDs).count
+        if health.documentCount != presentCount, result.changedDocuments.count < presentCount {
+            logger.notice("Connector fingerprints did not match the index and were cleared: \(record.kind.rawValue, privacy: .public), indexed \(health.documentCount, privacy: .public), scanned \(presentCount, privacy: .public)")
+            try await repository.clearFileFingerprints(for: id)
+            committed.configuration.fileFingerprints = [:]
+        }
         return FileBackedSyncOutcome(
             record: committed,
             changedExternalIDs: Set(result.changedDocuments.map(\.externalID))
@@ -385,20 +440,43 @@ actor LocalSourceCoordinator {
         record.lastSyncFailure = date
     }
 
+    static let previousSyncStoppingMessage =
+        "The previous sync of this source is still stopping. It will be retried."
+
+    /// True while an earlier scan of the source has been told to stop but has not returned.
+    func isStoppingPreviousSync(of sourceID: UUID) -> Bool {
+        unwindingScanCounts[sourceID] != nil
+    }
+
     private func watched<T: Sendable>(
+        sourceID: UUID,
         heartbeat: SyncHeartbeat,
-        deadline: ContinuousClock.Instant,
+        deadline: Duration,
         priority: TaskPriority? = nil,
         operation: @escaping @Sendable () async throws -> T
     ) async throws -> T {
-        try await SyncWatchdog.run(
-            stallTimeout: syncTimeout,
-            deadline: deadline,
-            maximumDuration: maximumSyncDuration,
-            heartbeat: heartbeat,
-            priority: priority,
-            operation: operation
-        )
+        do {
+            return try await SyncWatchdog.run(
+                stallTimeout: syncTimeout,
+                deadline: deadline,
+                maximumDuration: maximumSyncDuration,
+                heartbeat: heartbeat,
+                priority: priority,
+                operation: operation
+            )
+        } catch let abandoned as SyncWatchdog.AbandonedWorker {
+            unwindingScanCounts[sourceID, default: 0] += 1
+            Task {
+                await abandoned.worker.value
+                self.scanDidUnwind(sourceID)
+            }
+            throw abandoned.reason
+        }
+    }
+
+    private func scanDidUnwind(_ sourceID: UUID) {
+        let remaining = (unwindingScanCounts[sourceID] ?? 1) - 1
+        unwindingScanCounts[sourceID] = remaining > 0 ? remaining : nil
     }
 
     /// Mirrors the heartbeat's progress into the record the source list polls
@@ -482,7 +560,7 @@ actor LocalSourceCoordinator {
         using connector: any BatchedSourceConnector,
         record initialRecord: ConnectorRecord,
         heartbeat: SyncHeartbeat,
-        deadline: ContinuousClock.Instant
+        deadline: Duration
     ) async throws -> ConnectorRecord {
         var record = initialRecord
         var changedExternalIDs = Set<String>()
@@ -493,7 +571,7 @@ actor LocalSourceCoordinator {
             let batchRecord = record
             // Every batch is progress, so each gets a full stall window; the
             // deadline still bounds the sync as a whole.
-            let batch = try await watched(heartbeat: heartbeat, deadline: deadline) {
+            let batch = try await watched(sourceID: record.id, heartbeat: heartbeat, deadline: deadline) {
                 try await Self.batchInWorker(worker, record: batchRecord)
             }
             if let latest = await repository.record(id: record.id), latest.status == .paused {

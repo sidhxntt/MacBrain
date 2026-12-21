@@ -193,6 +193,131 @@ final class LocalFileIndexerTests: XCTestCase {
         }
     }
 
+    func testTextSniffAcceptsThreeAndFourByteScalarsCutAtTheSniffBoundary() {
+        let sniffLength = 8_192
+        for scalar in ["€", "😀"] {
+            let scalarBytes = Array(scalar.utf8)
+            // Every cut inside the scalar: one byte of it left in the prefix, up
+            // to all but its last byte.
+            for keptBytes in 1..<scalarBytes.count {
+                let padding = [UInt8](repeating: 0x61, count: sniffLength - keptBytes)
+                let prefix = Data(padding + scalarBytes.prefix(keptBytes))
+                XCTAssertEqual(prefix.count, sniffLength)
+                XCTAssertTrue(
+                    LocalFileIndexer.looksLikeText(prefix: prefix, isTruncated: true),
+                    "\(scalarBytes.count)-byte scalar cut after \(keptBytes) byte(s)"
+                )
+                XCTAssertFalse(
+                    LocalFileIndexer.looksLikeText(prefix: prefix, isTruncated: false),
+                    "an untruncated file ending mid-scalar is not UTF-8"
+                )
+            }
+        }
+    }
+
+    func testExtensionlessFilesWithAFourByteScalarAcrossTheSniffBoundaryAreIndexed() throws {
+        let root = try makeIndexerDirectory()
+        // The sniff reads 8,192 bytes, which ends after the emoji's second byte.
+        let text = String(repeating: "a", count: 8_190) + "😀 RUNBOOK-MARKER deploy steps"
+        try write(text, to: root.appendingPathComponent("RUNBOOK"))
+
+        let result = try LocalFileIndexer.scan(rootURL: root, connectorID: UUID(), sourceLabel: "Folder: Work")
+
+        XCTAssertEqual(result.changedDocuments.count, 1)
+        XCTAssertTrue(result.changedDocuments[0].text.contains("RUNBOOK-MARKER"))
+    }
+
+    func testAnUnreadableSubfolderHoldingIndexedFilesFailsTheScanInsteadOfDroppingThem() throws {
+        let root = try makeIndexerDirectory()
+        try write("alpha", to: root.appendingPathComponent("plans/alpha.md"))
+        try write("beta", to: root.appendingPathComponent("archive/beta.md"))
+        let initial = try LocalFileIndexer.scan(rootURL: root, connectorID: UUID(), sourceLabel: "Folder: Work")
+        XCTAssertEqual(initial.changedDocuments.count, 2)
+
+        let archive = root.appendingPathComponent("archive")
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: archive.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: archive.path) }
+
+        XCTAssertThrowsError(try LocalFileIndexer.scan(
+            rootURL: root,
+            connectorID: UUID(),
+            sourceLabel: "Folder: Work",
+            knownFingerprints: initial.fingerprints
+        )) { error in
+            XCTAssertEqual(error as? ConnectorError, .permissionDenied(LocalFolderAccess.permissionMessage))
+        }
+    }
+
+    func testAnUnreadableSubfolderTheIndexNeverHeldIsSkipped() throws {
+        let root = try makeIndexerDirectory()
+        try write("alpha", to: root.appendingPathComponent("plans/alpha.md"))
+        try write("secret", to: root.appendingPathComponent("private/secret.md"))
+        let privateFolder = root.appendingPathComponent("private")
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: privateFolder.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: privateFolder.path) }
+
+        let result = try LocalFileIndexer.scan(rootURL: root, connectorID: UUID(), sourceLabel: "Folder: Work")
+
+        XCTAssertEqual(result.fingerprints.keys.map { URL(fileURLWithPath: $0).lastPathComponent }, ["alpha.md"])
+    }
+
+    func testAnIndexedFileThatCannotBeReadFailsTheScanWhileADeletedOneIsDropped() throws {
+        let root = try makeIndexerDirectory()
+        let kept = root.appendingPathComponent("kept.md")
+        let deleted = root.appendingPathComponent("deleted.md")
+        try write("kept", to: kept)
+        try write("deleted", to: deleted)
+        let initial = try LocalFileIndexer.scan(rootURL: root, connectorID: UUID(), sourceLabel: "Folder: Work")
+
+        // Changed, so the scan must read it, and unreadable.
+        try write("kept, revised", to: kept)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: kept.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: kept.path) }
+        XCTAssertThrowsError(try LocalFileIndexer.scan(
+            rootURL: root,
+            connectorID: UUID(),
+            sourceLabel: "Folder: Work",
+            knownFingerprints: initial.fingerprints
+        )) { error in
+            XCTAssertEqual(error as? ConnectorError, .permissionDenied(LocalFolderAccess.permissionMessage))
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: kept.path)
+
+        try FileManager.default.removeItem(at: deleted)
+        let afterDeletion = try LocalFileIndexer.scan(
+            rootURL: root,
+            connectorID: UUID(),
+            sourceLabel: "Folder: Work",
+            knownFingerprints: initial.fingerprints
+        )
+        XCTAssertEqual(afterDeletion.fingerprints.keys.map { URL(fileURLWithPath: $0).lastPathComponent }, ["kept.md"])
+    }
+
+    func testAFolderThatDisappearsDuringTheScanFailsInsteadOfLookingEmpty() throws {
+        let root = try makeIndexerDirectory()
+        for index in 0..<5 {
+            try write("note \(index)", to: root.appendingPathComponent("note-\(index).md"))
+        }
+        let initial = try LocalFileIndexer.scan(rootURL: root, connectorID: UUID(), sourceLabel: "Folder: Work")
+        // The volume goes away after the files were listed, before any is read.
+        let heartbeat = SyncHeartbeat { progress in
+            if progress?.activity == "Reading files", progress?.completed == 0 {
+                try? FileManager.default.removeItem(at: root)
+            }
+        }
+
+        XCTAssertThrowsError(try SyncHeartbeat.$current.withValue(heartbeat) {
+            try LocalFileIndexer.scan(
+                rootURL: root,
+                connectorID: UUID(),
+                sourceLabel: "Folder: Work",
+                knownFingerprints: initial.fingerprints
+            )
+        }) { error in
+            XCTAssertEqual(error as? ConnectorError, .sourceUnavailable("The selected folder could not be read."))
+        }
+    }
+
     private func write(_ text: String, to url: URL) throws {
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(),

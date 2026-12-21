@@ -26,7 +26,7 @@ struct DatabaseSourceRevisionState: Sendable {
 }
 
 actor NotchBrainDatabase: VectorStore {
-    static let currentSchemaVersion = 23
+    static let currentSchemaVersion = 24
 
     private let logger = Logger(subsystem: "com.macbrain.app", category: "connector-index")
     private let connection: SQLiteConnection
@@ -34,6 +34,11 @@ actor NotchBrainDatabase: VectorStore {
     /// How many times `embeddingCoverage` has run. That count is proportional
     /// to the whole index, so tests hold its callers to "once per pass".
     private(set) var embeddingCoverageQueryCount = 0
+    /// Each source's fingerprints as `source_file_fingerprints` holds them.
+    /// A record handed back for saving normally still shares this storage,
+    /// which makes "did they change?" a constant-time comparison instead of a
+    /// pass over tens of thousands of entries.
+    private var storedFileFingerprints: [UUID: [String: FileFingerprint]] = [:]
 
     init() throws {
         try self.init(url: NotchBrainDatabase.defaultURL())
@@ -81,24 +86,31 @@ actor NotchBrainDatabase: VectorStore {
     }
 
     func save(connectorRecord: ConnectorRecord) throws {
-        try save(
-            source: StoredSource(
-                id: connectorRecord.id,
-                kind: connectorRecord.kind.rawValue,
-                displayName: connectorRecord.displayName,
-                updatedAt: connectorRecord.lastSuccessfulSync ?? .now
+        try ensureMigrated()
+        try atomically {
+            try save(
+                source: StoredSource(
+                    id: connectorRecord.id,
+                    kind: connectorRecord.kind.rawValue,
+                    displayName: connectorRecord.displayName,
+                    updatedAt: connectorRecord.lastSuccessfulSync ?? .now
+                )
             )
-        )
-        try connection.execute(
-            "INSERT INTO source_records(source_id, record_json) VALUES (?, ?) ON CONFLICT(source_id) DO UPDATE SET record_json = excluded.record_json",
-            [.text(connectorRecord.id.uuidString), .blob(try JSONEncoder().encode(connectorRecord))]
-        )
+            try connection.execute(
+                "INSERT INTO source_records(source_id, record_json) VALUES (?, ?) ON CONFLICT(source_id) DO UPDATE SET record_json = excluded.record_json",
+                [.text(connectorRecord.id.uuidString), .blob(try Self.recordJSON(connectorRecord))]
+            )
+            try saveFileFingerprints(
+                connectorRecord.configuration.fileFingerprints,
+                sourceID: connectorRecord.id
+            )
+        }
     }
 
     func connectorRecord(id: UUID) throws -> ConnectorRecord? {
         try ensureMigrated()
         guard let row = try connection.row("SELECT record_json FROM source_records WHERE source_id = ?", [.text(id.uuidString)]) else { return nil }
-        return try JSONDecoder().decode(ConnectorRecord.self, from: row.data("record_json"))
+        return try connectorRecord(fromJSON: row.data("record_json"))
     }
 
     func allConnectorRecords() throws -> [ConnectorRecord] {
@@ -106,7 +118,135 @@ actor NotchBrainDatabase: VectorStore {
         return try connection.rows(
             "SELECT record_json FROM source_records ORDER BY source_id"
         ).map { row in
-            try JSONDecoder().decode(ConnectorRecord.self, from: row.data("record_json"))
+            try connectorRecord(fromJSON: row.data("record_json"))
+        }
+    }
+
+    /// A record as `source_records` stores it: without its fingerprints.
+    /// A large folder has tens of thousands of them. Kept in this row they were
+    /// re-encoded on every status change and decoded by every reader of it.
+    private static func recordJSON(_ record: ConnectorRecord) throws -> Data {
+        var stored = record
+        stored.configuration.fileFingerprints = [:]
+        return try JSONEncoder().encode(stored)
+    }
+
+    private func connectorRecord(fromJSON data: Data) throws -> ConnectorRecord {
+        var record = try JSONDecoder().decode(ConnectorRecord.self, from: data)
+        let stored = try fileFingerprints(sourceID: record.id)
+        // A row that still carries fingerprints was written before they moved
+        // and has none in the table yet; its next save moves them.
+        if !stored.isEmpty || record.configuration.fileFingerprints.isEmpty {
+            record.configuration.fileFingerprints = stored
+        }
+        return record
+    }
+
+    /// Removes every fingerprint of a source, so its next scan reads each
+    /// item again instead of trusting what an earlier scan recorded.
+    func clearFileFingerprints(sourceID: UUID) throws {
+        try ensureMigrated()
+        try atomically {
+            try saveFileFingerprints([:], sourceID: sourceID)
+        }
+    }
+
+    private func fileFingerprints(sourceID: UUID) throws -> [String: FileFingerprint] {
+        if let stored = storedFileFingerprints[sourceID] { return stored }
+        let rows = try connection.rows(
+            "SELECT fingerprint_key, byte_count, modified_at, document_external_ids FROM source_file_fingerprints WHERE source_id = ?",
+            [.text(sourceID.uuidString)]
+        )
+        var fingerprints: [String: FileFingerprint] = [:]
+        fingerprints.reserveCapacity(rows.count)
+        let decoder = JSONDecoder()
+        for row in rows {
+            let key = try row.text("fingerprint_key")
+            let documentExternalIDs: [String]
+            if let encoded = try? row.data("document_external_ids") {
+                documentExternalIDs = try decoder.decode([String].self, from: encoded)
+            } else {
+                documentExternalIDs = [key]
+            }
+            fingerprints[key] = FileFingerprint(
+                byteCount: Int64(try row.integer("byte_count")),
+                // Seconds since the reference date, exactly as `Date` holds
+                // them. A fingerprint matches only on an identical date, so a
+                // conversion that rounds would make every file look modified.
+                modifiedAt: (try? row.double("modified_at")).map(Date.init(timeIntervalSinceReferenceDate:)),
+                documentExternalIDs: documentExternalIDs
+            )
+        }
+        storedFileFingerprints[sourceID] = fingerprints
+        return fingerprints
+    }
+
+    /// Writes only the entries that differ from what the table holds.
+    private func saveFileFingerprints(_ fingerprints: [String: FileFingerprint], sourceID: UUID) throws {
+        let stored = try fileFingerprints(sourceID: sourceID)
+        guard stored != fingerprints else { return }
+        if fingerprints.isEmpty {
+            try connection.execute(
+                "DELETE FROM source_file_fingerprints WHERE source_id = ?",
+                [.text(sourceID.uuidString)]
+            )
+        } else {
+            try connection.withPreparedStatement(Self.upsertFileFingerprintSQL) { upsert in
+                for (key, fingerprint) in fingerprints where stored[key] != fingerprint {
+                    try upsert(try Self.fileFingerprintBindings(sourceID: sourceID.uuidString, key: key, fingerprint: fingerprint))
+                }
+            }
+            try connection.withPreparedStatement(
+                "DELETE FROM source_file_fingerprints WHERE source_id = ? AND fingerprint_key = ?"
+            ) { delete in
+                for key in stored.keys where fingerprints[key] == nil {
+                    try delete([.text(sourceID.uuidString), .text(key)])
+                }
+            }
+        }
+        storedFileFingerprints[sourceID] = fingerprints
+    }
+
+    fileprivate static let upsertFileFingerprintSQL = """
+        INSERT INTO source_file_fingerprints(source_id, fingerprint_key, byte_count, modified_at, document_external_ids)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(source_id, fingerprint_key) DO UPDATE SET
+            byte_count = excluded.byte_count,
+            modified_at = excluded.modified_at,
+            document_external_ids = excluded.document_external_ids
+        """
+
+    fileprivate static func fileFingerprintBindings(
+        sourceID: String,
+        key: String,
+        fingerprint: FileFingerprint
+    ) throws -> [SQLiteValue] {
+        [
+            .text(sourceID),
+            .text(key),
+            .integer(Int(fingerprint.byteCount)),
+            fingerprint.modifiedAt.map { .double($0.timeIntervalSinceReferenceDate) } ?? .null,
+            // Almost every file is one document named by its own key; NULL
+            // says so without a JSON array per row.
+            fingerprint.documentExternalIDs == [key]
+                ? .null
+                : .blob(try JSONEncoder().encode(fingerprint.documentExternalIDs)),
+        ]
+    }
+
+    /// Runs `body` as one transaction, joining the caller's if one is open.
+    /// If it fails, the fingerprint cache goes back to what the table still holds.
+    private func atomically(_ body: () throws -> Void) throws {
+        let fingerprintsBefore = storedFileFingerprints
+        do {
+            if connection.isInTransaction {
+                try body()
+            } else {
+                try connection.transaction(body)
+            }
+        } catch {
+            storedFileFingerprints = fingerprintsBefore
+            throw error
         }
     }
 
@@ -217,7 +357,7 @@ actor NotchBrainDatabase: VectorStore {
         }
 
         var committedHealth = health
-        try connection.transaction {
+        try atomically {
             // The parent row must exist before documents can satisfy their
             // foreign key. The transaction still rolls this write back with
             // the generation if any subsequent verification fails.
@@ -302,7 +442,7 @@ actor NotchBrainDatabase: VectorStore {
 
         var committedHealth = health
         let reconciliationStartedAt = Date.now
-        try connection.transaction {
+        try atomically {
             try save(
                 source: StoredSource(
                     id: record.id,
@@ -377,6 +517,32 @@ actor NotchBrainDatabase: VectorStore {
         return committedHealth
     }
 
+    /// Records a sync that found a source identical to its verified
+    /// generation: the record and the health row's sync time, together.
+    func confirmUnchangedSourceGeneration(
+        record: ConnectorRecord,
+        health: ConnectorIndexHealth
+    ) throws {
+        try ensureMigrated()
+        guard record.id == health.sourceID else {
+            throw NotchBrainDatabaseError.sqlite("A confirmed source generation contained mismatched source identifiers.")
+        }
+        try atomically {
+            try save(connectorRecord: record)
+            try save(indexHealth: health)
+        }
+    }
+
+    /// How many documents of a source were split by another `DocumentChunker`
+    /// version. Answered from `documents_chunker_version_index` alone.
+    func outdatedChunkDocumentCount(sourceID: UUID) throws -> Int {
+        try ensureMigrated()
+        return try connection.integer(
+            "SELECT COUNT(*) FROM documents WHERE source_id = ?1 AND (chunker_version < ?2 OR chunker_version > ?2)",
+            [.text(sourceID.uuidString), .integer(DocumentChunker.version)]
+        )
+    }
+
     func source(id: UUID) throws -> StoredSource? {
         try ensureMigrated()
         guard let row = try connection.row("SELECT id, kind, display_name, created_at, updated_at FROM sources WHERE id = ?", [.text(id.uuidString)]) else { return nil }
@@ -410,6 +576,7 @@ actor NotchBrainDatabase: VectorStore {
             )
             try connection.execute("DELETE FROM sources WHERE id = ?", [.text(sourceID.uuidString)])
         }
+        storedFileFingerprints[sourceID] = nil
     }
 
     func replace(
@@ -1829,6 +1996,59 @@ private func rebuildChunkSearchIndex(_ connection: SQLiteConnection) throws {
     }
 }
 
+/// Moves the fingerprints every stored record carries into
+/// `source_file_fingerprints` and rewrites the record without them.
+///
+/// It reads the JSON as plain objects rather than through `ConnectorRecord`,
+/// so the migration keeps meaning the same thing if that type changes. A
+/// fingerprint it cannot read is dropped, which only makes the next scan read
+/// that one file again.
+private func moveFileFingerprintsOutOfRecordJSON(_ connection: SQLiteConnection) throws {
+    let rows = try connection.rows("SELECT source_id, record_json FROM source_records")
+    try connection.withPreparedStatement(NotchBrainDatabase.upsertFileFingerprintSQL) { upsert in
+        for row in rows {
+            let sourceID = try row.text("source_id")
+            guard var record = try JSONSerialization.jsonObject(with: row.data("record_json")) as? [String: Any],
+                  var configuration = record["configuration"] as? [String: Any],
+                  let fingerprints = configuration["fileFingerprints"] as? [String: Any],
+                  !fingerprints.isEmpty else {
+                continue
+            }
+            for (key, value) in fingerprints {
+                guard let fields = value as? [String: Any],
+                      let byteCount = fields["byteCount"] as? NSNumber,
+                      let documentExternalIDs = fields["documentExternalIDs"] as? [String] else {
+                    continue
+                }
+                let modifiedAt: Date?
+                switch fields["modifiedAt"] {
+                case nil:
+                    modifiedAt = nil
+                case let seconds as NSNumber:
+                    modifiedAt = Date(timeIntervalSinceReferenceDate: seconds.doubleValue)
+                default:
+                    continue
+                }
+                try upsert(try NotchBrainDatabase.fileFingerprintBindings(
+                    sourceID: sourceID,
+                    key: key,
+                    fingerprint: FileFingerprint(
+                        byteCount: byteCount.int64Value,
+                        modifiedAt: modifiedAt,
+                        documentExternalIDs: documentExternalIDs
+                    )
+                ))
+            }
+            configuration["fileFingerprints"] = [String: Any]()
+            record["configuration"] = configuration
+            try connection.execute(
+                "UPDATE source_records SET record_json = ? WHERE source_id = ?",
+                [.blob(try JSONSerialization.data(withJSONObject: record)), .text(sourceID)]
+            )
+        }
+    }
+}
+
 private let migrations: [DatabaseMigration] = [
     DatabaseMigration(version: 1, statements: [
         "PRAGMA foreign_keys = ON",
@@ -1929,7 +2149,17 @@ private let migrations: [DatabaseMigration] = [
     // chunk, removed with the chunk. Holds a category and counts, never text.
     DatabaseMigration(version: 23, statements: [
         "CREATE TABLE IF NOT EXISTS embedding_failures (chunk_id TEXT PRIMARY KEY NOT NULL REFERENCES chunks(id) ON DELETE CASCADE, index_identifier TEXT NOT NULL, attempts INTEGER NOT NULL, next_eligible_at REAL NOT NULL, category TEXT NOT NULL, updated_at REAL NOT NULL)"
-    ])
+    ]),
+    // File fingerprints move out of `source_records.record_json` into rows of
+    // their own, keyed by source and by whatever the connector fingerprints
+    // (a file path, or an item identifier).
+    DatabaseMigration(
+        version: 24,
+        statements: [
+            "CREATE TABLE IF NOT EXISTS source_file_fingerprints (source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE, fingerprint_key TEXT NOT NULL, byte_count INTEGER NOT NULL, modified_at REAL, document_external_ids BLOB, PRIMARY KEY (source_id, fingerprint_key)) WITHOUT ROWID"
+        ],
+        afterStatements: moveFileFingerprintsOutOfRecordJSON
+    )
 ]
 
 private enum SQLiteValue {
@@ -1972,6 +2202,8 @@ private final class SQLiteConnection: @unchecked Sendable {
     }
 
     deinit { sqlite3_close(handle) }
+
+    var isInTransaction: Bool { sqlite3_get_autocommit(handle) == 0 }
 
     func transaction(_ body: () throws -> Void) throws {
         try execute("BEGIN IMMEDIATE")

@@ -40,12 +40,11 @@ struct ConnectorProcessBoundsTests {
             body: "echo $$ > '\(pidFile.path)'\nexec sleep 600\n"
         )
         let repository = LocalSourceRepository(fileURL: directory.appendingPathComponent("sources.json"))
-        // Long enough that the fake Git has certainly launched before the
-        // watchdog fires, even on a loaded machine.
-        let stallTimeout = Duration.seconds(2)
+        let clock = ManualSyncClock()
         let coordinator = LocalSourceCoordinator(
             repository: repository,
-            syncTimeout: stallTimeout,
+            syncTimeout: .seconds(120),
+            watchdogClock: clock,
             connectors: [GitRepositoryConnector(runner: GitRunner(executableURL: script))]
         )
         let record = try await coordinator.create(
@@ -55,14 +54,90 @@ struct ConnectorProcessBoundsTests {
         )
 
         let sync = Task { try await coordinator.sync(id: record.id) }
+        // The fake Git is running and silent, and the watchdog is waiting.
         let pid = try await waitForPID(in: pidFile)
         #expect(kill(pid, 0) == 0)
+        await clock.waitForSleepCount(1)
+        clock.advance(by: .seconds(120))
 
-        await #expect(throws: SyncWatchdog.stalledError(after: stallTimeout)) {
+        await #expect(throws: SyncWatchdog.stalledError(after: .seconds(120))) {
             try await sync.value
         }
         try await waitUntilExited(pid)
         #expect(await repository.record(id: record.id)?.status == .failed)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func aGitThatIgnoresTerminationIsKilledAfterTheGrace() async throws {
+        let directory = try makeDirectory()
+        let pidFile = directory.appendingPathComponent("pid")
+        // An ignored signal stays ignored across `exec`, so SIGTERM does nothing.
+        let script = try makeExecutable(
+            in: directory,
+            body: "trap '' TERM\necho $$ > '\(pidFile.path)'\nexec sleep 600\n"
+        )
+        let runner = GitRunner(executableURL: script, terminationGrace: 0.3)
+
+        let run = Task { try await runner.run(arguments: [], at: directory) }
+        let pid = try await waitForPID(in: pidFile)
+        run.cancel()
+
+        await #expect(throws: CancellationError.self) {
+            try await run.value
+        }
+        let signalResult = kill(pid, 0)
+        let signalError = errno
+        #expect(signalResult == -1)
+        #expect(signalError == ESRCH)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func aDescendantHoldingThePipeOpenDoesNotKeepAFinishedGitRunWaiting() async throws {
+        let directory = try makeDirectory()
+        let descendantPIDFile = directory.appendingPathComponent("descendant-pid")
+        // The background `sleep` inherits both pipes and outlives the script.
+        let script = try makeExecutable(
+            in: directory,
+            body: "sleep 600 &\necho $! > '\(descendantPIDFile.path)'\necho finished\n"
+        )
+        let runner = GitRunner(executableURL: script, terminationGrace: 0.3)
+
+        let started = ContinuousClock.now
+        let output = try await runner.run(arguments: [], at: directory)
+        let elapsed = ContinuousClock.now - started
+        let descendant = try await waitForPID(in: descendantPIDFile)
+        defer { kill(descendant, SIGKILL) }
+
+        #expect(output == "finished\n")
+        #expect(kill(descendant, 0) == 0)
+        #expect(elapsed < .seconds(60))
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func aDescendantHoldingThePipeOpenDoesNotKeepACancelledGitRunWaiting() async throws {
+        let directory = try makeDirectory()
+        let pidFile = directory.appendingPathComponent("pid")
+        let descendantPIDFile = directory.appendingPathComponent("descendant-pid")
+        // Terminating Git also signals the rest of its process group, so the
+        // descendant ignores SIGTERM to outlive it and keep holding the pipe.
+        let script = try makeExecutable(
+            in: directory,
+            body: "(trap '' TERM; exec sleep 600) &\necho $! > '\(descendantPIDFile.path)'\necho $$ > '\(pidFile.path)'\nwait\n"
+        )
+        let runner = GitRunner(executableURL: script, terminationGrace: 0.3)
+
+        let run = Task { try await runner.run(arguments: [], at: directory) }
+        let pid = try await waitForPID(in: pidFile)
+        let descendant = try await waitForPID(in: descendantPIDFile)
+        defer { kill(descendant, SIGKILL) }
+        run.cancel()
+
+        await #expect(throws: CancellationError.self) {
+            try await run.value
+        }
+        try await waitUntilExited(pid)
+        // The descendant still holds the pipe; the run returned regardless.
+        #expect(kill(descendant, 0) == 0)
     }
 
     @Test
@@ -124,6 +199,31 @@ struct ConnectorProcessBoundsTests {
     }
 
     @Test
+    func localLibraryReadsBeatPerQueryAndPerPageOfRows() async throws {
+        let directory = try makeDirectory()
+        let databaseURL = directory.appendingPathComponent("library.sqlite")
+        try Data().write(to: databaseURL)
+        let beats = BeatCounter()
+        let heartbeat = SyncHeartbeat { _ in beats.increment() }
+        let rowCount = 2 * LocalSQLiteConnection.heartbeatRowInterval + 1
+
+        let outputs = try await SyncHeartbeat.$current.withValue(heartbeat) {
+            try await LocalSQLiteReader().read(
+                databaseURL: databaseURL,
+                queries: [
+                    "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < \(rowCount)) SELECT x FROM n;",
+                    "SELECT 1;",
+                ],
+                sourceName: "a test library"
+            )
+        }
+
+        #expect(outputs[0].split(separator: "\n").count == rowCount)
+        // One beat as each query starts, and one per full page of rows.
+        #expect(beats.count == 2 + 2)
+    }
+
+    @Test
     func gitLogIsBoundedToTheNewestCommits() async throws {
         let directory = try makeDirectory()
         let runner = ArgumentCapturingGitRunner()
@@ -168,25 +268,146 @@ struct ConnectorProcessBoundsTests {
 
     // MARK: AppleScript
 
-    @MainActor
     @Test
-    func appleScriptRunsOffTheMainThread() async throws {
+    func appleScriptRunsOnTheMainThreadWhateverThreadAsksForIt() async throws {
         let executor = AppleScriptExecutor { source in
-            Thread.isMainThread ? "main" : "background:\(source)"
+            Thread.isMainThread ? "main:\(source)" : "background"
         }
 
-        let output = try await executor.execute("notes script")
+        let output = try await Task.detached {
+            try await executor.execute("notes script")
+        }.value
 
-        #expect(output == "background:notes script")
+        #expect(output == "main:notes script")
     }
 
-    @MainActor
     @Test
-    func nsAppleScriptExecutesOnTheBackgroundQueue() async throws {
+    func nsAppleScriptExecutesThroughTheExecutor() async throws {
         // Pure AppleScript: no application is addressed and no permission is needed.
         let output = try await AppleScriptExecutor().execute("return \"note\" & \"book\"")
 
         #expect(output == "notebook")
+    }
+
+    @Test
+    func aCancelledTaskDoesNotRunItsScript() async throws {
+        let ran = BeatCounter()
+        let executor = AppleScriptExecutor { _ in
+            ran.increment()
+            return ""
+        }
+
+        let run = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await executor.execute("notes script")
+        }
+
+        await #expect(throws: CancellationError.self) {
+            try await run.value
+        }
+        #expect(ran.count == 0)
+    }
+
+    // MARK: Notes paging
+
+    @Test
+    func notesAreReadInPagesOfTwentyFiveByIdentifier() async throws {
+        let executor = PagedNotesExecutor(folders: [
+            ("iCloud", "Work", (1...30).map { "note-work-\($0)" }),
+            ("iCloud", "Home", (1...26).map { "note-home-\($0)" }),
+        ])
+        let record = ConnectorRecord(kind: .appleNotes, displayName: "Apple Notes", configuration: .init())
+
+        let documents = try await AppleNotesConnector(scriptExecutor: executor).sync(record: record)
+
+        // One listing, then 25 + 5 for the first folder and 25 + 1 for the second.
+        #expect(await executor.pageSizes == [25, 5, 25, 1])
+        #expect(await executor.listingCount == 1)
+        #expect(documents.count == 56)
+        #expect(Set(documents.map(\.externalID)).count == 56)
+        let workNote = try #require(documents.first { $0.externalID == "note-work-30" })
+        #expect(workNote.title == "Title of note-work-30")
+        #expect(workNote.text == "Body of note-work-30")
+        #expect(workNote.sourceLabel == "Notes: iCloud / Work")
+        #expect(workNote.metadata == ["account": "iCloud", "folder": "Work", "modified": "Monday"])
+        #expect(documents.first { $0.externalID == "note-home-26" }?.metadata["folder"] == "Home")
+    }
+
+    @Test
+    func notesBeatTheHeartbeatOncePerPageWithTheirProgress() async throws {
+        let executor = PagedNotesExecutor(folders: [("iCloud", "Work", (1...60).map { "note-\($0)" })])
+        let record = ConnectorRecord(kind: .appleNotes, displayName: "Apple Notes", configuration: .init())
+        let progress = ProgressRecorder()
+        let heartbeat = SyncHeartbeat { beat in
+            if let beat { progress.record(beat) }
+        }
+
+        _ = try await SyncHeartbeat.$current.withValue(heartbeat) {
+            try await AppleNotesConnector(scriptExecutor: executor).sync(record: record)
+        }
+
+        #expect(progress.values == [0, 25, 50, 60].map {
+            SyncProgress(activity: "Reading notes", completed: $0, total: 60)
+        })
+    }
+
+    @Test
+    func cancellationStopsNotesBetweenPages() async throws {
+        let executor = PagedNotesExecutor(
+            folders: [("iCloud", "Work", (1...100).map { "note-\($0)" })],
+            cancelsCallerAfterPage: 2
+        )
+        let record = ConnectorRecord(kind: .appleNotes, displayName: "Apple Notes", configuration: .init())
+
+        let sync = Task {
+            try await AppleNotesConnector(scriptExecutor: executor).sync(record: record)
+        }
+
+        await #expect(throws: CancellationError.self) {
+            try await sync.value
+        }
+        // Four pages were due; the third was never asked for.
+        #expect(await executor.pageSizes == [25, 25])
+    }
+
+    @Test
+    func notesScriptsAreShortBoundedAndEscapeWhatTheyAreGiven() {
+        let listing = AppleNotesConnector.listingScript(account: "Work \"A\"", folder: "")
+        let page = AppleNotesConnector.pageScript(noteIDs: ["x-coredata://A/ICNote/p1", "id\"quoted"])
+
+        #expect(listing.contains("with timeout of 30 seconds"))
+        #expect(listing.contains("is \"Work \\\"A\\\"\" then"))
+        #expect(listing.contains("id of every note of sourceFolder"))
+        // The listing carries identifiers only: no note content is requested.
+        #expect(!listing.contains("body of"))
+        #expect(page.contains("with timeout of 30 seconds"))
+        #expect(page.contains("{\"x-coredata://A/ICNote/p1\", \"id\\\"quoted\"}"))
+        #expect(page.contains("note id (noteID as text)"))
+        #expect(page.contains("if errorNumber is not -1728 then error errorMessage number errorNumber"))
+    }
+
+    @Test
+    func notesThatAreListedButAllUnreadableFailInsteadOfEmptyingTheIndex() async throws {
+        let executor = PagedNotesExecutor(
+            folders: [("iCloud", "Work", ["note-1", "note-2"])],
+            returnsNoRows: true
+        )
+        let record = ConnectorRecord(kind: .appleNotes, displayName: "Apple Notes", configuration: .init())
+
+        await #expect(throws: ConnectorError.failed(AppleNotesConnector.unreadableNotesMessage)) {
+            try await AppleNotesConnector(scriptExecutor: executor).sync(record: record)
+        }
+    }
+
+    @Test
+    func anAccountWithNoNotesSyncsAsEmpty() async throws {
+        let executor = PagedNotesExecutor(folders: [("iCloud", "Work", [])])
+        let record = ConnectorRecord(kind: .appleNotes, displayName: "Apple Notes", configuration: .init())
+
+        let documents = try await AppleNotesConnector(scriptExecutor: executor).sync(record: record)
+
+        #expect(documents.isEmpty)
+        #expect(await executor.pageSizes.isEmpty)
     }
 
     @Test
@@ -270,6 +491,51 @@ private actor ArgumentCapturingGitRunner: GitRunning {
         invocations.append(arguments)
         return ""
     }
+}
+
+/// Answers the Notes connector's two scripts from an in-memory library.
+private actor PagedNotesExecutor: AppleScriptExecuting {
+    private let folders: [(account: String, name: String, noteIDs: [String])]
+    private let cancelsCallerAfterPage: Int?
+    private let returnsNoRows: Bool
+    private(set) var listingCount = 0
+    private(set) var pageSizes: [Int] = []
+
+    init(
+        folders: [(String, String, [String])],
+        cancelsCallerAfterPage: Int? = nil,
+        returnsNoRows: Bool = false
+    ) {
+        self.folders = folders.map { (account: $0.0, name: $0.1, noteIDs: $0.2) }
+        self.cancelsCallerAfterPage = cancelsCallerAfterPage
+        self.returnsNoRows = returnsNoRows
+    }
+
+    func execute(_ source: String) async throws -> String {
+        guard source.contains("repeat with noteID in {") else {
+            listingCount += 1
+            return folders.map { folder in
+                [folder.account, folder.name, folder.noteIDs.joined(separator: "\u{1F}")].joined(separator: "\u{1E}")
+            }.joined(separator: "\u{1D}")
+        }
+        let requested = folders.flatMap(\.noteIDs).filter { source.contains("\"\($0)\"") }
+        pageSizes.append(requested.count)
+        if pageSizes.count == cancelsCallerAfterPage {
+            withUnsafeCurrentTask { $0?.cancel() }
+        }
+        guard !returnsNoRows else { return "" }
+        return requested.map { id in
+            [id, "Title of \(id)", "Body of \(id)", "Monday"].joined(separator: "\u{1E}")
+        }.joined(separator: "\u{1D}")
+    }
+}
+
+private final class ProgressRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [SyncProgress] = []
+
+    var values: [SyncProgress] { lock.withLock { recorded } }
+    func record(_ progress: SyncProgress) { lock.withLock { recorded.append(progress) } }
 }
 
 private final class BeatCounter: @unchecked Sendable {

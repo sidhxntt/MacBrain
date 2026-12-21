@@ -21,6 +21,27 @@ struct SyncProgress: Equatable, Sendable {
     }
 }
 
+/// Time as the sync watchdog measures it: monotonic, and standing still
+/// while the Mac sleeps. A sync that was merely suspended with the machine has
+/// not stalled, and must not come back to an expired deadline.
+protocol SyncClock: Sendable {
+    /// Time elapsed on this clock since a fixed, arbitrary origin.
+    func now() -> Duration
+    func sleep(until deadline: Duration) async throws
+}
+
+struct SuspendingSyncClock: SyncClock {
+    private static let origin = SuspendingClock.now
+
+    func now() -> Duration {
+        Self.origin.duration(to: .now)
+    }
+
+    func sleep(until deadline: Duration) async throws {
+        try await SuspendingClock().sleep(until: Self.origin.advanced(by: deadline), tolerance: nil)
+    }
+}
+
 /// Liveness signal for one running connector sync.
 ///
 /// The coordinator binds an instance to the sync's task, so a connector reports
@@ -35,16 +56,21 @@ final class SyncHeartbeat: Sendable {
     @TaskLocal static var current: SyncHeartbeat?
 
     private struct State {
-        var lastBeat: ContinuousClock.Instant
+        var lastBeat: Duration
         var progress: SyncProgress?
     }
 
+    let clock: any SyncClock
     private let state: OSAllocatedUnfairLock<State>
     private let onBeat: (@Sendable (SyncProgress?) -> Void)?
 
     /// - Parameter onBeat: Called synchronously, on the reporting thread, for every beat.
-    init(onBeat: (@Sendable (SyncProgress?) -> Void)? = nil) {
-        state = OSAllocatedUnfairLock(initialState: State(lastBeat: .now, progress: nil))
+    init(
+        clock: any SyncClock = SuspendingSyncClock(),
+        onBeat: (@Sendable (SyncProgress?) -> Void)? = nil
+    ) {
+        self.clock = clock
+        state = OSAllocatedUnfairLock(initialState: State(lastBeat: clock.now(), progress: nil))
         self.onBeat = onBeat
     }
 
@@ -53,7 +79,7 @@ final class SyncHeartbeat: Sendable {
     }
 
     func beat(_ progress: SyncProgress? = nil) {
-        let now = ContinuousClock.now
+        let now = clock.now()
         state.withLock { state in
             state.lastBeat = now
             if let progress {
@@ -63,7 +89,8 @@ final class SyncHeartbeat: Sendable {
         onBeat?(progress)
     }
 
-    var lastBeat: ContinuousClock.Instant {
+    /// When the latest beat happened, on `clock`.
+    var lastBeat: Duration {
         state.withLock { $0.lastBeat }
     }
 
@@ -77,19 +104,27 @@ final class SyncHeartbeat: Sendable {
 /// quiet.
 enum SyncWatchdog {
     enum Verdict: Equatable {
-        case wait(until: ContinuousClock.Instant)
+        case wait(until: Duration)
         case stalled
         case exceededLimit
     }
 
+    /// The operation was told to stop but has not returned yet. `reason` is
+    /// why the sync ended; `worker` finishes when the operation has unwound.
+    struct AbandonedWorker: Error {
+        let reason: Error
+        let worker: Task<Void, Never>
+    }
+
+    /// All three times are readings of the same `SyncClock`.
     static func verdict(
-        now: ContinuousClock.Instant,
-        lastBeat: ContinuousClock.Instant,
+        now: Duration,
+        lastBeat: Duration,
         stallTimeout: Duration,
-        deadline: ContinuousClock.Instant
+        deadline: Duration
     ) -> Verdict {
         if now >= deadline { return .exceededLimit }
-        let stallDeadline = lastBeat.advanced(by: stallTimeout)
+        let stallDeadline = lastBeat + stallTimeout
         if now >= stallDeadline { return .stalled }
         return .wait(until: min(stallDeadline, deadline))
     }
@@ -105,17 +140,20 @@ enum SyncWatchdog {
     /// Runs `operation` with `heartbeat` bound as `SyncHeartbeat.current`.
     ///
     /// The operation is cancelled, and this call throws, once `stallTimeout`
-    /// passes without a beat or `deadline` is reached. The call does not wait
-    /// for a cancelled operation to unwind: one that ignores cancellation must
-    /// not be able to hold the sync open.
+    /// passes without a beat or `deadline` (a reading of the heartbeat's
+    /// clock) is reached. The call does not wait for a cancelled operation to
+    /// unwind, because one that ignores cancellation must not be able to hold
+    /// the sync open. If the operation is still running when this call ends,
+    /// the error is an `AbandonedWorker` carrying the task to wait on.
     static func run<T: Sendable>(
         stallTimeout: Duration,
-        deadline: ContinuousClock.Instant,
+        deadline: Duration,
         maximumDuration: Duration,
         heartbeat: SyncHeartbeat,
         priority: TaskPriority? = nil,
         operation: @escaping @Sendable () async throws -> T
     ) async throws -> T {
+        let clock = heartbeat.clock
         let result = SyncWatchdogRace<T>()
         // Starting counts as progress, so a heartbeat reused across batches
         // gives each batch a full stall window.
@@ -125,16 +163,15 @@ enum SyncWatchdog {
                 let value = try await SyncHeartbeat.$current.withValue(heartbeat) {
                     try await operation()
                 }
-                await result.resolve(.success(value))
+                await result.workerFinished(.success(value))
             } catch {
-                await result.resolve(.failure(error))
+                await result.workerFinished(.failure(error))
             }
         }
         let watchdog = Task {
-            let clock = ContinuousClock()
             while !Task.isCancelled {
                 switch verdict(
-                    now: clock.now,
+                    now: clock.now(),
                     lastBeat: heartbeat.lastBeat,
                     stallTimeout: stallTimeout,
                     deadline: deadline
@@ -167,7 +204,15 @@ enum SyncWatchdog {
         }
         work.cancel()
         watchdog.cancel()
-        return try completed.get()
+        switch completed {
+        case .success(let value):
+            return value
+        case .failure(let error):
+            if await result.isWorkerFinished {
+                throw error
+            }
+            throw AbandonedWorker(reason: error, worker: work)
+        }
     }
 
     private static func describe(_ duration: Duration) -> String {
@@ -185,6 +230,7 @@ enum SyncWatchdog {
 private actor SyncWatchdogRace<Value: Sendable> {
     private var result: Result<Value, Error>?
     private var continuation: CheckedContinuation<Result<Value, Error>, Never>?
+    private(set) var isWorkerFinished = false
 
     func wait() async -> Result<Value, Error> {
         if let result { return result }
@@ -197,6 +243,11 @@ private actor SyncWatchdogRace<Value: Sendable> {
         }
     }
 
+    func workerFinished(_ result: Result<Value, Error>) {
+        isWorkerFinished = true
+        resolve(result)
+    }
+
     func resolve(_ result: Result<Value, Error>) {
         guard self.result == nil else { return }
         self.result = result
@@ -205,10 +256,12 @@ private actor SyncWatchdogRace<Value: Sendable> {
     }
 }
 
-/// Automatic retry spacing for a source whose every sync so far has failed.
+/// Automatic retry spacing for a source that keeps failing, whether or not it
+/// ever synced.
 ///
 /// Without it the refresh loop retried such a source at every tick forever.
-/// A user-initiated refresh is never held back by this.
+/// A source that synced before keeps answering from its verified index while
+/// it backs off. A user-initiated sync is never held back by this.
 enum SyncRetryBackoff {
     static let initialDelay: TimeInterval = 300
     static let maximumDelay: TimeInterval = 7_200
@@ -225,7 +278,6 @@ enum SyncRetryBackoff {
     /// The earliest moment an automatic retry may run, or nil when the record is not backing off.
     static func earliestAutomaticRetry(for record: ConnectorRecord) -> Date? {
         guard record.status == .failed,
-              record.lastSuccessfulSync == nil,
               let failures = record.consecutiveSyncFailures, failures > 0,
               let lastFailure = record.lastSyncFailure else {
             return nil

@@ -678,9 +678,11 @@ final class SourceConnectorTests: XCTestCase {
     }
 
     func testNotesPartialRowsCreateOnlyValidDocuments() async throws {
-        let connector = AppleNotesConnector(scriptExecutor: FixedAppleScriptExecutor(
-            output: "note-1\u{1E}Decision\u{1E}<b>Use local indexing</b>\u{1E}today\u{1D}incomplete"
-        ))
+        // The connector lists note identifiers per folder, then reads them a page at a time.
+        let connector = AppleNotesConnector(scriptExecutor: SequencedAppleScriptExecutor(outputs: [
+            "iCloud\u{1E}Work\u{1E}note-1\u{1F}note-2",
+            "note-1\u{1E}Decision\u{1E}<b>Use local indexing</b>\u{1E}today\u{1D}incomplete",
+        ]))
         let record = ConnectorRecord(
             kind: .appleNotes,
             displayName: "Notes",
@@ -1396,6 +1398,19 @@ final class SourceConnectorTests: XCTestCase {
 private struct FixedAppleScriptExecutor: AppleScriptExecuting {
     let output: String
     func execute(_ source: String) async throws -> String { output }
+}
+
+/// Returns its outputs in order, one per script executed.
+private actor SequencedAppleScriptExecutor: AppleScriptExecuting {
+    private var outputs: [String]
+
+    init(outputs: [String]) {
+        self.outputs = outputs
+    }
+
+    func execute(_ source: String) async throws -> String {
+        outputs.isEmpty ? "" : outputs.removeFirst()
+    }
 }
 
 private actor CapturingAppleScriptExecutor: AppleScriptExecuting {

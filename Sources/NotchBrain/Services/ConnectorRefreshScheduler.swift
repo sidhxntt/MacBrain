@@ -35,6 +35,10 @@ actor ConnectorRefreshScheduler {
     private var loopTask: Task<Void, Never>?
     private var loopID: UUID?
     private var inFlightSourceIDs = Set<UUID>()
+    /// Refreshes started by the loop that have not finished. The loop does
+    /// not wait for them: a first index of a large folder runs for many
+    /// minutes, and every other source is still due at the next tick.
+    private var tickRefreshTasks: [UUID: Task<Void, Never>] = [:]
     private(set) var nextRunAt: Date?
 
     var isRunning: Bool { loopTask != nil }
@@ -74,6 +78,10 @@ actor ConnectorRefreshScheduler {
         nextRunAt = nil
         task.cancel()
         await task.value
+        let refreshTasks = Array(tickRefreshTasks.values)
+        tickRefreshTasks.removeAll()
+        for refreshTask in refreshTasks { refreshTask.cancel() }
+        for refreshTask in refreshTasks { await refreshTask.value }
         await onEvent(.stopped)
     }
 
@@ -92,10 +100,13 @@ actor ConnectorRefreshScheduler {
                   !inFlightSourceIDs.contains(record.id) else {
                 return false
             }
+            // A source that keeps failing waits out its backoff, whether or
+            // not it ever synced.
+            guard SyncRetryBackoff.allowsAutomaticRetry(of: record, at: now) else {
+                return false
+            }
             guard let lastSuccessfulSync = record.lastSuccessfulSync else {
-                // Never synced: due at once, unless every attempt so far has
-                // failed and the source is still backing off.
-                return SyncRetryBackoff.allowsAutomaticRetry(of: record, at: now)
+                return true
             }
             return now.timeIntervalSince(lastSuccessfulSync) >= interval.timeInterval
         }
@@ -111,9 +122,12 @@ actor ConnectorRefreshScheduler {
         }
         guard !candidates.isEmpty else { return }
 
-        let selectedSourceIDs = Set(candidates.map(\.id))
-        inFlightSourceIDs.formUnion(selectedSourceIDs)
-        defer { inFlightSourceIDs.subtract(selectedSourceIDs) }
+        // A source leaves the in-flight set as soon as its own refresh ends,
+        // not when the slowest refresh of this run does: the next tick runs
+        // while a long refresh is still going, and must find the others free.
+        var unfinishedSourceIDs = Set(candidates.map(\.id))
+        inFlightSourceIDs.formUnion(unfinishedSourceIDs)
+        defer { inFlightSourceIDs.subtract(unfinishedSourceIDs) }
 
         await withTaskGroup(of: RefreshOutcome.self) { group in
             var iterator = candidates.makeIterator()
@@ -123,6 +137,8 @@ actor ConnectorRefreshScheduler {
             }
 
             while let outcome = await group.next() {
+                unfinishedSourceIDs.remove(outcome.sourceID)
+                inFlightSourceIDs.remove(outcome.sourceID)
                 switch outcome {
                 case .succeeded(let sourceID, let documentCount):
                     await onEvent(.succeeded(sourceID, documentCount))
@@ -150,7 +166,14 @@ actor ConnectorRefreshScheduler {
                 break
             }
             guard !Task.isCancelled, loopID == id else { break }
-            await runDueRefresh(referenceDate: await clock.now())
+            // Sources still in flight from an earlier tick are skipped by
+            // `runDueRefresh`, so a long sync is never started twice.
+            let now = await clock.now()
+            let refreshID = UUID()
+            tickRefreshTasks[refreshID] = Task { [weak self] in
+                await self?.runDueRefresh(referenceDate: now)
+                await self?.tickRefreshFinished(refreshID)
+            }
         }
 
         if loopID == id {
@@ -160,6 +183,10 @@ actor ConnectorRefreshScheduler {
         }
     }
 
+    private func tickRefreshFinished(_ refreshID: UUID) {
+        tickRefreshTasks[refreshID] = nil
+    }
+
     private func addRefresh(
         _ record: ConnectorRecord,
         to group: inout TaskGroup<RefreshOutcome>
@@ -167,14 +194,14 @@ actor ConnectorRefreshScheduler {
         let refresh = self.refresh
         let onEvent = self.onEvent
         group.addTask {
-            guard !Task.isCancelled else { return .cancelled }
+            guard !Task.isCancelled else { return .cancelled(record.id) }
             await onEvent(.started(record.id))
             do {
                 try Task.checkCancellation()
                 let refreshed = try await refresh(record)
                 return .succeeded(record.id, refreshed.documentCount)
             } catch is CancellationError {
-                return .cancelled
+                return .cancelled(record.id)
             } catch {
                 return .failed(record.id, error.localizedDescription)
             }
@@ -194,7 +221,14 @@ actor ConnectorRefreshScheduler {
 private enum RefreshOutcome: Sendable {
     case succeeded(UUID, Int)
     case failed(UUID, String)
-    case cancelled
+    case cancelled(UUID)
+
+    var sourceID: UUID {
+        switch self {
+        case .succeeded(let sourceID, _), .failed(let sourceID, _), .cancelled(let sourceID):
+            sourceID
+        }
+    }
 }
 
 extension Duration {

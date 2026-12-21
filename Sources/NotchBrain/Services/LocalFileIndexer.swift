@@ -66,6 +66,7 @@ enum LocalFileIndexer {
                 in: rootURL,
                 allowedRelativePaths: allowedRelativePaths,
                 excludedRelativePaths: excludedRelativePaths,
+                knownFingerprints: knownFingerprints,
                 heartbeat: heartbeat
             )
         } else {
@@ -80,6 +81,7 @@ enum LocalFileIndexer {
             heartbeat?.beat(SyncProgress(activity: "Reading files", completed: index, total: fileURLs.count))
             // Foundation file reads leave autoreleased temporaries. Nothing
             // drains them while this loop holds its thread, so drain per file.
+            var readFailure: Error?
             autoreleasepool {
                 let relativePath = relativePath(for: url, rootURL: rootURL)
                 guard allowedRelativePaths == nil || allowedRelativePaths?.contains(relativePath) == true else { return }
@@ -90,13 +92,33 @@ enum LocalFileIndexer {
                     presentExternalIDs.append(contentsOf: existing.documentExternalIDs)
                     return
                 }
-                let documents = documents(for: url, relativePath: relativePath, connectorID: connectorID, sourceLabel: sourceLabel)
+                let documents: [ConnectorDocument]
+                do {
+                    documents = try self.documents(for: url, relativePath: relativePath, connectorID: connectorID, sourceLabel: sourceLabel)
+                } catch {
+                    // Leaving an indexed file out of the result removes it from
+                    // the index. That is right for a file deleted since it was
+                    // listed, and wrong for one that merely could not be read.
+                    if knownFingerprints[key] != nil, !LocalFolderAccess.isMissingFile(error) {
+                        readFailure = error
+                    }
+                    return
+                }
                 guard !documents.isEmpty else { return }
                 let updatedFingerprint = fingerprint(for: url, documentExternalIDs: documents.map(\.externalID))
                 fingerprints[key] = updatedFingerprint
                 presentExternalIDs.append(contentsOf: updatedFingerprint.documentExternalIDs)
                 changedDocuments.append(contentsOf: documents)
             }
+            if let readFailure {
+                throw LocalFolderAccess.incompleteScanError(readFailure)
+            }
+        }
+        if values.isDirectory == true {
+            // A volume that went away during the scan makes every file after
+            // that point look deleted. The root can still be listed only if it
+            // is still there.
+            try verifyDirectoryIsReadable(rootURL)
         }
         return ScanResult(
             changedDocuments: changedDocuments.sorted { $0.externalID < $1.externalID },
@@ -109,13 +131,30 @@ enum LocalFileIndexer {
         in rootURL: URL,
         allowedRelativePaths: Set<String>?,
         excludedRelativePaths: [String],
+        knownFingerprints: [String: FileFingerprint],
         heartbeat: SyncHeartbeat?
     ) throws -> [URL] {
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .fileSizeKey]
+        // Without a handler the enumerator skips whatever it cannot read, and
+        // the files beneath it then look deleted. A failure is fatal to the
+        // scan when the index holds anything under the failing path, because
+        // committing the scan would remove it. A folder the index never held
+        // anything from is skipped: it has nothing to lose, and failing on it
+        // would keep the whole source from ever indexing.
+        var enumerationFailure: Error?
         guard let enumerator = FileManager.default.enumerator(
             at: rootURL,
             includingPropertiesForKeys: Array(keys),
-            options: []
+            options: [],
+            errorHandler: { url, error in
+                let path = url.standardizedFileURL.path
+                let prefix = path.hasSuffix("/") ? path : path + "/"
+                guard knownFingerprints.keys.contains(where: { $0 == path || $0.hasPrefix(prefix) }) else {
+                    return true
+                }
+                enumerationFailure = error
+                return false
+            }
         ) else {
             throw ConnectorError.sourceUnavailable("The selected folder could not be read.")
         }
@@ -149,6 +188,9 @@ enum LocalFileIndexer {
                       isSupported(url) else { return }
                 files.append(url)
             }
+            if let enumerationFailure {
+                throw LocalFolderAccess.incompleteScanError(enumerationFailure)
+            }
         }
         return files.sorted { $0.path < $1.path }
     }
@@ -178,10 +220,10 @@ enum LocalFileIndexer {
 
     /// A file without an extension may be a script or a compiled binary. It is
     /// text when its first 8 KiB hold no NUL byte and decode as UTF-8.
-    static func looksLikeText(_ url: URL) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+    static func looksLikeText(_ url: URL) throws -> Bool {
+        let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
-        guard let prefix = try? handle.read(upToCount: textSniffLength) else { return false }
+        let prefix = try handle.read(upToCount: textSniffLength) ?? Data()
         return looksLikeText(prefix: prefix, isTruncated: prefix.count == textSniffLength)
     }
 
@@ -208,11 +250,16 @@ enum LocalFileIndexer {
         relativePath: String,
         connectorID: UUID,
         sourceLabel: String
-    ) -> [ConnectorDocument] {
+    ) throws -> [ConnectorDocument] {
         let extensionName = url.pathExtension.lowercased()
         let resourceValues = try? url.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
         if extensionName == "pdf" {
-            guard let document = PDFDocument(url: url) else { return [] }
+            guard let document = PDFDocument(url: url) else {
+                // PDFKit does not say why. Opening the file tells an
+                // unreadable one, which throws, from one that is not a PDF.
+                try FileHandle(forReadingFrom: url).close()
+                return []
+            }
             return pdfDocuments(
                 pageTexts: (0..<document.pageCount).compactMap { document.page(at: $0)?.string },
                 url: url,
@@ -223,8 +270,10 @@ enum LocalFileIndexer {
                 modifiedAt: resourceValues?.contentModificationDate
             )
         }
-        if extensionName.isEmpty, !looksLikeText(url) { return [] }
-        guard let rawText = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        if extensionName.isEmpty, try !looksLikeText(url) { return [] }
+        // Reading and decoding are separate steps: a file that cannot be read
+        // throws, a file that is not UTF-8 is simply not indexed.
+        guard let rawText = String(data: try Data(contentsOf: url), encoding: .utf8) else { return [] }
         let text = extensionName == "srt" || extensionName == "vtt" ? cleanCaptions(rawText) : rawText
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedText.isEmpty else { return [] }
@@ -321,5 +370,30 @@ enum LocalFolderAccess {
             return isPermissionDenied(underlying)
         }
         return false
+    }
+
+    /// True when the error says the file is no longer there.
+    static func isMissingFile(_ error: Error) -> Bool {
+        let error = error as NSError
+        if error.domain == NSCocoaErrorDomain,
+           error.code == NSFileReadNoSuchFileError || error.code == NSFileNoSuchFileError {
+            return true
+        }
+        if error.domain == NSPOSIXErrorDomain, error.code == Int(ENOENT) { return true }
+        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return isMissingFile(underlying)
+        }
+        return false
+    }
+
+    static let incompleteScanMessage =
+        "Part of this folder could not be read, so its index was left as it was."
+
+    /// The error for a scan that must not be committed because it could not
+    /// read something the index already holds.
+    static func incompleteScanError(_ error: Error) -> ConnectorError {
+        isPermissionDenied(error)
+            ? .permissionDenied(permissionMessage)
+            : .sourceUnavailable(incompleteScanMessage)
     }
 }

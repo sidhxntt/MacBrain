@@ -7,25 +7,23 @@ struct SyncWatchdogTests {
 
     @Test
     func verdictWaitsUntilTheStallDeadlineWhileBeatsAreRecent() {
-        let start = ContinuousClock.now
         let verdict = SyncWatchdog.verdict(
-            now: start.advanced(by: .seconds(100)),
-            lastBeat: start.advanced(by: .seconds(90)),
+            now: .seconds(100),
+            lastBeat: .seconds(90),
             stallTimeout: .seconds(120),
-            deadline: start.advanced(by: .seconds(7_200))
+            deadline: .seconds(7_200)
         )
 
-        #expect(verdict == .wait(until: start.advanced(by: .seconds(210))))
+        #expect(verdict == .wait(until: .seconds(210)))
     }
 
     @Test
     func verdictIsStalledOnceTheStallTimeoutPassesWithoutABeat() {
-        let start = ContinuousClock.now
         let verdict = SyncWatchdog.verdict(
-            now: start.advanced(by: .seconds(1_320)),
-            lastBeat: start.advanced(by: .seconds(1_200)),
+            now: .seconds(1_320),
+            lastBeat: .seconds(1_200),
             stallTimeout: .seconds(120),
-            deadline: start.advanced(by: .seconds(7_200))
+            deadline: .seconds(7_200)
         )
 
         #expect(verdict == .stalled)
@@ -33,22 +31,31 @@ struct SyncWatchdogTests {
 
     @Test
     func verdictEnforcesTheOverallLimitEvenWhileBeatsContinue() {
-        let start = ContinuousClock.now
         let beating = SyncWatchdog.verdict(
-            now: start.advanced(by: .seconds(7_200)),
-            lastBeat: start.advanced(by: .seconds(7_199)),
+            now: .seconds(7_200),
+            lastBeat: .seconds(7_199),
             stallTimeout: .seconds(120),
-            deadline: start.advanced(by: .seconds(7_200))
+            deadline: .seconds(7_200)
         )
         let approaching = SyncWatchdog.verdict(
-            now: start.advanced(by: .seconds(7_150)),
-            lastBeat: start.advanced(by: .seconds(7_149)),
+            now: .seconds(7_150),
+            lastBeat: .seconds(7_149),
             stallTimeout: .seconds(120),
-            deadline: start.advanced(by: .seconds(7_200))
+            deadline: .seconds(7_200)
         )
 
         #expect(beating == .exceededLimit)
-        #expect(approaching == .wait(until: start.advanced(by: .seconds(7_200))))
+        #expect(approaching == .wait(until: .seconds(7_200)))
+    }
+
+    @Test
+    func theProductionClockDoesNotRunBackwardsAndSleepsUntilItsDeadline() async throws {
+        let clock = SuspendingSyncClock()
+        let start = clock.now()
+
+        try await clock.sleep(until: start + .milliseconds(30))
+
+        #expect(clock.now() >= start + .milliseconds(30))
     }
 
     @Test
@@ -68,17 +75,32 @@ struct SyncWatchdogTests {
     @Test(.timeLimit(.minutes(1)))
     func aSyncThatKeepsBeatingOutlivesTheStallTimeout() async throws {
         let fixture = try WatchdogFixture()
-        // Runs for two and a half stall windows. Only heartbeats can carry it past the first.
-        let connector = BeatingConnector(beatInterval: .milliseconds(100), beatCount: 25)
+        let clock = ManualSyncClock()
+        let connector = SteppedConnector()
         let coordinator = LocalSourceCoordinator(
             repository: fixture.repository,
-            syncTimeout: .seconds(1),
+            syncTimeout: .seconds(120),
+            watchdogClock: clock,
             connectors: [connector]
         )
         let record = try await coordinator.create(kind: .calendar, displayName: "Calendar", configuration: .init())
 
-        let synced = try await coordinator.sync(id: record.id)
+        let sync = Task { try await coordinator.sync(id: record.id) }
+        // The watchdog is asleep until 120 s. A beat at 100 s moves that to 220 s.
+        await clock.waitForSleepCount(1)
+        clock.advance(by: .seconds(100))
+        await connector.beat()
+        clock.advance(by: .seconds(100))
+        // Woken at 200 s, it found the beat and went back to sleep.
+        await clock.waitForSleepCount(2)
+        await connector.beat()
+        clock.advance(by: .seconds(100))
+        await clock.waitForSleepCount(3)
+        // 300 s in, two and a half stall windows, and still running.
+        await connector.finish()
+        let synced = try await sync.value
 
+        #expect(clock.now() == .seconds(300))
         #expect(synced.status == .ready)
         #expect(synced.documentCount == 1)
     }
@@ -86,21 +108,28 @@ struct SyncWatchdogTests {
     @Test(.timeLimit(.minutes(1)))
     func aSyncThatGoesQuietFailsAndIsCancelled() async throws {
         let fixture = try WatchdogFixture()
+        let clock = ManualSyncClock()
         let connector = QuietAfterBeatsConnector(beatCount: 3)
         let coordinator = LocalSourceCoordinator(
             repository: fixture.repository,
-            syncTimeout: .milliseconds(200),
+            syncTimeout: .seconds(120),
+            watchdogClock: clock,
             connectors: [connector]
         )
         let record = try await coordinator.create(kind: .calendar, displayName: "Calendar", configuration: .init())
 
-        await #expect(throws: SyncWatchdog.stalledError(after: .milliseconds(200))) {
-            try await coordinator.sync(id: record.id)
-        }
+        let sync = Task { try await coordinator.sync(id: record.id) }
+        await clock.waitForSleepCount(1)
+        clock.advance(by: .seconds(119))
+        #expect(await fixture.repository.record(id: record.id)?.status == .syncing)
+        clock.advance(by: .seconds(1))
 
+        await #expect(throws: SyncWatchdog.stalledError(after: .seconds(120))) {
+            try await sync.value
+        }
         let saved = try #require(await fixture.repository.record(id: record.id))
         #expect(saved.status == .failed)
-        #expect(saved.lastError == SyncWatchdog.stalledError(after: .milliseconds(200)).localizedDescription)
+        #expect(saved.lastError == "The source sync stopped making progress for 2 minutes.")
         await connector.waitUntilCancelled()
         #expect(await fixture.repository.verifiedIndexHealth(for: record.id) == nil)
     }
@@ -108,19 +137,158 @@ struct SyncWatchdogTests {
     @Test(.timeLimit(.minutes(1)))
     func aSyncThatBeatsForeverIsStoppedAtTheOverallLimit() async throws {
         let fixture = try WatchdogFixture()
-        let connector = BeatingConnector(beatInterval: .milliseconds(20), beatCount: .max)
+        let clock = ManualSyncClock()
+        let connector = BeatingConnector(beatInterval: .milliseconds(5), beatCount: .max)
         let coordinator = LocalSourceCoordinator(
             repository: fixture.repository,
-            syncTimeout: .seconds(30),
-            maximumSyncDuration: .milliseconds(300),
+            syncTimeout: .seconds(120),
+            maximumSyncDuration: .seconds(7_200),
+            watchdogClock: clock,
             connectors: [connector]
         )
         let record = try await coordinator.create(kind: .calendar, displayName: "Calendar", configuration: .init())
 
-        await #expect(throws: SyncWatchdog.exceededLimitError(limit: .milliseconds(300))) {
-            try await coordinator.sync(id: record.id)
+        let sync = Task { try await coordinator.sync(id: record.id) }
+        await clock.waitForSleepCount(1)
+        // The connector never stops beating, so only the limit can end this.
+        clock.advance(by: .seconds(7_200))
+
+        await #expect(throws: SyncWatchdog.exceededLimitError(limit: .seconds(7_200))) {
+            try await sync.value
         }
         #expect(await fixture.repository.record(id: record.id)?.status == .failed)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func aSourceIsNotScannedAgainWhileItsTimedOutScanIsStillStopping() async throws {
+        let fixture = try WatchdogFixture()
+        let clock = ManualSyncClock()
+        // Ignores cancellation: it returns only when the test lets it.
+        let connector = SteppedConnector()
+        let coordinator = LocalSourceCoordinator(
+            repository: fixture.repository,
+            syncTimeout: .seconds(120),
+            watchdogClock: clock,
+            connectors: [connector]
+        )
+        let record = try await coordinator.create(kind: .calendar, displayName: "Calendar", configuration: .init())
+
+        let stalled = Task { try await coordinator.sync(id: record.id) }
+        await clock.waitForSleepCount(1)
+        clock.advance(by: .seconds(120))
+        await #expect(throws: SyncWatchdog.stalledError(after: .seconds(120))) {
+            try await stalled.value
+        }
+        let afterStall = try #require(await fixture.repository.record(id: record.id))
+        #expect(await coordinator.isStoppingPreviousSync(of: record.id))
+
+        await #expect(throws: ConnectorError.failed(LocalSourceCoordinator.previousSyncStoppingMessage)) {
+            try await coordinator.sync(id: record.id)
+        }
+        // The refused attempt is not a failure of the source: nothing about
+        // the record moved, including its failure count and backoff.
+        #expect(await fixture.repository.record(id: record.id) == afterStall)
+        #expect(afterStall.consecutiveSyncFailures == 1)
+        #expect(await connector.syncCount == 1)
+
+        await connector.finish()
+        while await coordinator.isStoppingPreviousSync(of: record.id) {
+            await Task.yield()
+        }
+        let retry = Task { try await coordinator.sync(id: record.id) }
+        await connector.finish()
+        #expect(try await retry.value.status == .ready)
+        #expect(await connector.syncCount == 2)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func aCancelledRetryLeavesAFailedSourceFailedWithItsError() async throws {
+        let fixture = try WatchdogFixture()
+        let connector = HangingUntilCancelledConnector()
+        let coordinator = LocalSourceCoordinator(repository: fixture.repository, connectors: [connector])
+        // A source with a verified, empty generation whose latest sync failed.
+        var record = ConnectorRecord(
+            kind: .calendar,
+            displayName: "Calendar",
+            configuration: .init(initialSyncCompleted: true),
+            status: .ready,
+            lastSuccessfulSync: .now
+        )
+        _ = try await fixture.repository.commitSourceGeneration(record: record, documents: [])
+        record.status = .failed
+        record.lastError = "No calendars are visible to NotchBrain."
+        record.consecutiveSyncFailures = 2
+        try await fixture.repository.save(record)
+        let sourceID = record.id
+
+        let sync = Task { try await coordinator.sync(id: sourceID) }
+        await connector.waitUntilStarted()
+        sync.cancel()
+        await #expect(throws: CancellationError.self) {
+            try await sync.value
+        }
+
+        let saved = try #require(await fixture.repository.record(id: record.id))
+        #expect(saved.status == .failed)
+        #expect(saved.lastError == "No calendars are visible to NotchBrain.")
+        #expect(saved.consecutiveSyncFailures == 2)
+        #expect(ConnectorPresentationState(
+            record: saved,
+            health: await fixture.repository.verifiedIndexHealth(for: record.id)
+        ) == .failed(documentCount: 0, hasSearchableIndex: false))
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func aCancelledRetryLeavesADeniedSourceNeedingAuthorization() async throws {
+        let fixture = try WatchdogFixture()
+        let connector = HangingUntilCancelledConnector()
+        let coordinator = LocalSourceCoordinator(repository: fixture.repository, connectors: [connector])
+        let record = ConnectorRecord(
+            kind: .calendar,
+            displayName: "Calendar",
+            configuration: .init(),
+            status: .needsAuthorization,
+            lastError: "Calendar permission denied."
+        )
+        try await fixture.repository.save(record)
+
+        let sync = Task { try await coordinator.sync(id: record.id) }
+        await connector.waitUntilStarted()
+        sync.cancel()
+        _ = try? await sync.value
+
+        let saved = try #require(await fixture.repository.record(id: record.id))
+        #expect(saved.status == .needsAuthorization)
+        #expect(saved.lastError == "Calendar permission denied.")
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func aCancelledFirstSyncStaysInterruptedAndACancelledRefreshStaysReady() async throws {
+        let fixture = try WatchdogFixture()
+        let connector = HangingUntilCancelledConnector()
+        let coordinator = LocalSourceCoordinator(repository: fixture.repository, connectors: [connector])
+        let neverSynced = try await coordinator.create(kind: .calendar, displayName: "New", configuration: .init())
+        let synced = ConnectorRecord(
+            kind: .calendar,
+            displayName: "Synced",
+            configuration: .init(initialSyncCompleted: true),
+            status: .ready,
+            lastSuccessfulSync: .now
+        )
+        _ = try await fixture.repository.commitSourceGeneration(record: synced, documents: [])
+
+        for id in [neverSynced.id, synced.id] {
+            let sync = Task { try await coordinator.sync(id: id) }
+            await connector.waitUntilStarted(count: id == neverSynced.id ? 1 : 2)
+            sync.cancel()
+            _ = try? await sync.value
+            while await coordinator.isStoppingPreviousSync(of: id) { await Task.yield() }
+        }
+
+        // Recovery restarts the first; the second keeps its verified index.
+        #expect(await fixture.repository.record(id: neverSynced.id)?.status == .syncing)
+        #expect(await fixture.repository.record(id: synced.id)?.status == .ready)
+        #expect(await fixture.repository.record(id: synced.id)?.lastError == nil)
     }
 
     @Test(.timeLimit(.minutes(1)))
@@ -220,7 +388,7 @@ struct SyncWatchdogTests {
     }
 
     @Test
-    func backoffAppliesOnlyToFailedSourcesThatNeverSynced() {
+    func backoffAppliesToEveryFailingSourceWhetherOrNotItEverSynced() {
         let failedAt = Date(timeIntervalSince1970: 1_780_000_000)
         let neverSynced = ConnectorRecord(
             kind: .folder,
@@ -235,13 +403,75 @@ struct SyncWatchdogTests {
         var legacyFailure = neverSynced
         legacyFailure.consecutiveSyncFailures = nil
         legacyFailure.lastSyncFailure = nil
+        var recovered = syncedBefore
+        recovered.status = .ready
 
         #expect(SyncRetryBackoff.earliestAutomaticRetry(for: neverSynced) == failedAt.addingTimeInterval(1_200))
         #expect(!SyncRetryBackoff.allowsAutomaticRetry(of: neverSynced, at: failedAt.addingTimeInterval(1_199)))
         #expect(SyncRetryBackoff.allowsAutomaticRetry(of: neverSynced, at: failedAt.addingTimeInterval(1_200)))
         #expect(SyncRetryBackoff.allowsAutomaticRetry(of: neverSynced, at: failedAt.addingTimeInterval(-60)))
-        #expect(SyncRetryBackoff.earliestAutomaticRetry(for: syncedBefore) == nil)
+        #expect(SyncRetryBackoff.earliestAutomaticRetry(for: syncedBefore) == failedAt.addingTimeInterval(1_200))
         #expect(SyncRetryBackoff.earliestAutomaticRetry(for: legacyFailure) == nil)
+        #expect(SyncRetryBackoff.earliestAutomaticRetry(for: recovered) == nil)
+    }
+
+    @Test
+    func schedulerBacksOffASourceThatSyncedOnceAndNowKeepsFailing() async throws {
+        let failedAt = Date(timeIntervalSince1970: 1_780_000_000)
+        let record = ConnectorRecord(
+            kind: .browserProfile,
+            displayName: "Browser",
+            configuration: .init(initialSyncCompleted: true),
+            status: .failed,
+            lastSuccessfulSync: failedAt.addingTimeInterval(-86_400),
+            consecutiveSyncFailures: 3,
+            lastSyncFailure: failedAt
+        )
+        let refreshes = RefreshCounter()
+        let scheduler = ConnectorRefreshScheduler(
+            loadCandidates: { [record] },
+            refresh: { record in
+                await refreshes.increment()
+                return record
+            }
+        )
+
+        // Third failure: 20 minutes. Its last success is a day old, so without
+        // the backoff it would be due at every tick.
+        await scheduler.runDueRefresh(referenceDate: failedAt.addingTimeInterval(600))
+        #expect(await refreshes.count == 0)
+        await scheduler.runDueRefresh(referenceDate: failedAt.addingTimeInterval(1_200))
+        #expect(await refreshes.count == 1)
+
+        // A sync the user asks for is not held back.
+        await scheduler.runRefresh([record])
+        #expect(await refreshes.count == 2)
+    }
+
+    @Test
+    func aSourceThatSyncedOnceKeepsItsIndexAndBacksOffWhileItFails() async throws {
+        let fixture = try WatchdogFixture()
+        let connector = SucceedingThenFailingConnector()
+        let coordinator = LocalSourceCoordinator(repository: fixture.repository, connectors: [connector])
+        let record = try await coordinator.create(kind: .calendar, displayName: "Calendar", configuration: .init())
+        _ = try await coordinator.sync(id: record.id)
+
+        _ = try? await coordinator.sync(id: record.id)
+        _ = try? await coordinator.sync(id: record.id)
+
+        let failing = try #require(await fixture.repository.record(id: record.id))
+        #expect(failing.status == .failed)
+        #expect(failing.consecutiveSyncFailures == 2)
+        #expect(failing.lastSuccessfulSync != nil)
+        #expect(SyncRetryBackoff.earliestAutomaticRetry(for: failing)
+            == failing.lastSyncFailure?.addingTimeInterval(600))
+        #expect(await fixture.repository.verifiedIndexHealth(for: record.id)?.documentCount == 1)
+        #expect(try await fixture.database.searchChunks(matching: "KEPT-MARKER").count == 1)
+
+        await connector.recover()
+        let recovered = try await coordinator.sync(id: record.id)
+        #expect(recovered.consecutiveSyncFailures == nil)
+        #expect(SyncRetryBackoff.earliestAutomaticRetry(for: recovered) == nil)
     }
 
     @Test
@@ -357,6 +587,59 @@ struct SyncWatchdogTests {
     }
 
     @Test
+    func recoveryTreatsTheCurrentAppleEventTimeoutMessageAsALegacyMailAutomationFailure() async throws {
+        let fixture = try WatchdogFixture()
+        let coordinator = LocalSourceCoordinator(
+            repository: fixture.repository,
+            connectors: [FailingThenSucceedingConnector(failures: 0, kind: .appleMail)]
+        )
+        let record = ConnectorRecord(
+            kind: .appleMail,
+            displayName: "Apple Mail",
+            configuration: .init(),
+            status: .failed,
+            lastError: AppleScriptExecutor.applicationTimedOutMessage
+        )
+        try await fixture.repository.save(record)
+
+        await coordinator.recoverInterruptedSyncs()
+
+        #expect(await fixture.repository.record(id: record.id)?.status == .needsAuthorization)
+    }
+
+    @Test
+    func fingerprintsForDocumentsTheIndexDoesNotHoldAreClearedSoTheNextScanRereads() async throws {
+        let fixture = try WatchdogFixture()
+        let fingerprints = [
+            "/tmp/code/a.md": FileFingerprint(byteCount: 5, modifiedAt: nil, documentExternalIDs: ["/tmp/code/a.md"]),
+            "/tmp/code/b.md": FileFingerprint(byteCount: 7, modifiedAt: nil, documentExternalIDs: ["/tmp/code/b.md"]),
+        ]
+        // What an earlier build left after a commit failed: fingerprints for
+        // files whose documents never reached the index.
+        let record = ConnectorRecord(
+            kind: .folder,
+            displayName: "Code",
+            configuration: .init(localPath: "/tmp/code", fileFingerprints: fingerprints),
+            status: .failed
+        )
+        try await fixture.repository.save(record)
+        let connector = FingerprintTrustingScanConnector()
+        let coordinator = LocalSourceCoordinator(repository: fixture.repository, connectors: [connector])
+
+        let first = try await coordinator.sync(id: record.id)
+        #expect(first.documentCount == 0)
+        #expect(first.configuration.fileFingerprints.isEmpty)
+        #expect(await fixture.repository.record(id: record.id)?.configuration.fileFingerprints.isEmpty == true)
+        #expect(try await fixture.database.connectorRecord(id: record.id)?.configuration.fileFingerprints.isEmpty == true)
+
+        let second = try await coordinator.sync(id: record.id)
+        #expect(second.documentCount == 2)
+        #expect(second.configuration.fileFingerprints.count == 2)
+        #expect(await connector.rereadCount == 1)
+        #expect(try await fixture.database.searchChunks(matching: "RESTORED-MARKER").count == 2)
+    }
+
+    @Test
     func recordsWrittenBeforeFailureTrackingStillDecode() throws {
         let legacyJSON = """
             {"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","kind":"folder","displayName":"Code",
@@ -411,6 +694,144 @@ private struct BeatingConnector: SourceConnector {
                 sourceLabel: "Calendar"
             )
         ]
+    }
+}
+
+/// A sync the test drives one step at a time. It ignores cancellation, the
+/// way a blocked system call does: it returns only when told to finish.
+private actor SteppedConnector: SourceConnector {
+    private enum Step { case beat, finish }
+
+    nonisolated let kind: SourceConnectorKind = .calendar
+    private(set) var syncCount = 0
+    private var pendingSteps: [Step] = []
+    private var stepWaiter: CheckedContinuation<Step, Never>?
+    private var acknowledgements: [CheckedContinuation<Void, Never>] = []
+
+    func sync(record: ConnectorRecord) async throws -> [ConnectorDocument] {
+        syncCount += 1
+        while true {
+            let step = await nextStep()
+            if step == .beat { SyncHeartbeat.beat() }
+            acknowledgements.removeFirst().resume()
+            if step == .finish {
+                return [
+                    ConnectorDocument(
+                        connectorID: record.id,
+                        externalID: "event",
+                        title: "Event",
+                        text: "Planning review",
+                        sourceLabel: "Calendar"
+                    )
+                ]
+            }
+        }
+    }
+
+    /// Returns after the running sync has beaten.
+    func beat() async { await perform(.beat) }
+
+    /// Returns after the running sync, or the next one, has been told to return.
+    func finish() async { await perform(.finish) }
+
+    private func perform(_ step: Step) async {
+        await withCheckedContinuation { acknowledgement in
+            acknowledgements.append(acknowledgement)
+            if let stepWaiter {
+                self.stepWaiter = nil
+                stepWaiter.resume(returning: step)
+            } else {
+                pendingSteps.append(step)
+            }
+        }
+    }
+
+    private func nextStep() async -> Step {
+        if !pendingSteps.isEmpty { return pendingSteps.removeFirst() }
+        return await withCheckedContinuation { stepWaiter = $0 }
+    }
+}
+
+private actor HangingUntilCancelledConnector: SourceConnector {
+    nonisolated let kind: SourceConnectorKind = .calendar
+    private var startCount = 0
+    private var startWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
+
+    func sync(record: ConnectorRecord) async throws -> [ConnectorDocument] {
+        startCount += 1
+        let satisfied = startWaiters.filter { $0.count <= startCount }
+        startWaiters.removeAll { $0.count <= startCount }
+        satisfied.forEach { $0.continuation.resume() }
+        try await Task.sleep(for: .seconds(600))
+        return []
+    }
+
+    func waitUntilStarted(count: Int = 1) async {
+        if startCount >= count { return }
+        await withCheckedContinuation { startWaiters.append((count, $0)) }
+    }
+}
+
+private actor SucceedingThenFailingConnector: SourceConnector {
+    nonisolated let kind: SourceConnectorKind = .calendar
+    private var syncCount = 0
+    private var hasRecovered = false
+
+    func sync(record: ConnectorRecord) async throws -> [ConnectorDocument] {
+        syncCount += 1
+        guard syncCount == 1 || hasRecovered else {
+            throw ConnectorError.sourceUnavailable("Controlled refresh failure")
+        }
+        return [
+            ConnectorDocument(
+                connectorID: record.id,
+                externalID: "event",
+                title: "Event",
+                text: "KEPT-MARKER planning review",
+                sourceLabel: "Calendar"
+            )
+        ]
+    }
+
+    func recover() { hasRecovered = true }
+}
+
+/// Reports every file it has a fingerprint for as present and unchanged, and
+/// reads the two files only when it has none, as the folder connector does.
+private actor FingerprintTrustingScanConnector: FileBackedSourceConnector {
+    nonisolated let kind: SourceConnectorKind = .folder
+    private(set) var rereadCount = 0
+
+    func sync(record: ConnectorRecord) async throws -> [ConnectorDocument] {
+        try await scan(record: record).changedDocuments
+    }
+
+    func scan(record: ConnectorRecord) async throws -> FileBackedSyncResult {
+        let known = record.configuration.fileFingerprints
+        guard known.isEmpty else {
+            return FileBackedSyncResult(
+                changedDocuments: [],
+                presentExternalIDs: known.values.flatMap(\.documentExternalIDs).sorted(),
+                fingerprints: known
+            )
+        }
+        rereadCount += 1
+        let paths = ["/tmp/code/a.md", "/tmp/code/b.md"]
+        return FileBackedSyncResult(
+            changedDocuments: paths.map { path in
+                ConnectorDocument(
+                    connectorID: record.id,
+                    externalID: path,
+                    title: path,
+                    text: "RESTORED-MARKER \(path)",
+                    sourceLabel: "Folder: Code"
+                )
+            },
+            presentExternalIDs: paths,
+            fingerprints: Dictionary(uniqueKeysWithValues: paths.map {
+                ($0, FileFingerprint(byteCount: 1, modifiedAt: nil, documentExternalIDs: [$0]))
+            })
+        )
     }
 }
 
@@ -488,12 +909,13 @@ private struct FixedScanConnector: FileBackedSourceConnector {
 }
 
 private actor FailingThenSucceedingConnector: SourceConnector {
-    nonisolated let kind: SourceConnectorKind = .calendar
+    nonisolated let kind: SourceConnectorKind
     private var remainingFailures: Int
     private(set) var syncCount = 0
 
-    init(failures: Int) {
+    init(failures: Int, kind: SourceConnectorKind = .calendar) {
         remainingFailures = failures
+        self.kind = kind
     }
 
     func sync(record: ConnectorRecord) async throws -> [ConnectorDocument] {

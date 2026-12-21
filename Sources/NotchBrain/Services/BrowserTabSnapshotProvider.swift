@@ -28,6 +28,7 @@ struct BrowserTabSnapshotProvider: BrowserTabSnapshotProviding {
     private func script(for browser: BrowserKind) -> String {
         if browser == .safari {
             return """
+            with timeout of \(Self.requestTimeout) seconds
             tell application "Safari"
                 set outputRows to {}
                 repeat with browserWindow in every window
@@ -38,9 +39,11 @@ struct BrowserTabSnapshotProvider: BrowserTabSnapshotProviding {
                 set AppleScript's text item delimiters to character id 30
                 return outputRows as text
             end tell
+            end timeout
             """
         }
         return """
+        with timeout of \(Self.requestTimeout) seconds
         tell application "\(browser.applicationName)"
             set outputRows to {}
             repeat with browserWindow in every window
@@ -51,6 +54,12 @@ struct BrowserTabSnapshotProvider: BrowserTabSnapshotProviding {
             set AppleScript's text item delimiters to character id 30
             return outputRows as text
         end tell
+        end timeout
         """
     }
+
+    /// Seconds one request to the browser may take. The script runs on the
+    /// main thread, where AppleScript's default of two minutes per request
+    /// would freeze the app behind a browser that has stopped responding.
+    private static let requestTimeout = 10
 }

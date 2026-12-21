@@ -400,8 +400,36 @@ final class SourceLibraryStore: ObservableObject {
     }
 
     private func startAutomaticRefreshAfterRecovery() async {
-        // Recovery can run a long first index of a large folder. No view action
-        // started it, so nothing else would reload the list to show its progress.
+        // The refresh loop starts before recovery, not after it. Recovery can
+        // run a first index of a large folder for many minutes, and the other
+        // sources' refreshes must not wait for that. The loop's first tick is
+        // one interval away, and the coordinator joins a sync that is already
+        // running instead of starting a second one.
+        await refreshSchedulerInstance().start()
+        // For the same reason recovery runs beside the rest of launch: the
+        // sources it is not touching are resynced and embedded meanwhile.
+        async let recovery: Void = recoverInterruptedSyncsShowingProgress()
+        await reload()
+        // After an update that changes how documents are split, resync first:
+        // embedding chunks that are about to be replaced would be wasted.
+        await refreshSourcesWithOutdatedChunks()
+        if !Task.isCancelled {
+            // Launch backfill: embed whatever earlier runs, or the resync above,
+            // left without a current vector. It runs beside the refresh loop
+            // instead of delaying it.
+            startBackgroundIndexing()
+            await retryAuthorizationNeededSources()
+        }
+        await recovery
+        guard !Task.isCancelled else { return }
+        await reload()
+        // Whatever recovery committed has no vectors yet.
+        startBackgroundIndexing()
+    }
+
+    private func recoverInterruptedSyncsShowingProgress() async {
+        // No view action started recovery, so nothing else would reload the
+        // list to show its progress.
         let progressReload = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
@@ -411,19 +439,6 @@ final class SourceLibraryStore: ObservableObject {
         }
         await coordinator.recoverInterruptedSyncs()
         progressReload.cancel()
-        guard !Task.isCancelled else { return }
-        await reload()
-        // After an update that changes how documents are split, resync first:
-        // embedding chunks that are about to be replaced would be wasted.
-        await refreshSourcesWithOutdatedChunks()
-        guard !Task.isCancelled else { return }
-        // Launch backfill: embed whatever earlier runs, or the resync above,
-        // left without a current vector. It runs beside the refresh loop
-        // instead of delaying it.
-        startBackgroundIndexing()
-        await retryAuthorizationNeededSources()
-        guard !Task.isCancelled else { return }
-        await refreshSchedulerInstance().start()
     }
 
     /// After an update that changes how documents are split, resync the

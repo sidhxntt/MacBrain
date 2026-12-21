@@ -137,6 +137,9 @@ struct BrowserProfileConnector: SourceConnector {
         case .webKit, .unknown:
             throw ConnectorError.sourceUnavailable("\(browser.displayName) does not expose a supported local profile format yet.")
         }
+        // The stored data is read: bookmarks, and each database table through
+        // the SQLite reader, which beats per query. Open tabs are one more step.
+        SyncHeartbeat.beat()
         documents += await openTabDocuments(browser: browser, record: record)
         return documents
     }

@@ -5,9 +5,21 @@ import Foundation
 struct LocalFileReadTool: Sendable {
     private static let maximumResponseCharacters = 12_000
 
+    /// A file answer together with the document it was read from.
+    struct Result: Sendable {
+        let response: String
+        /// The file as cited in `response`.
+        let source: RetrievalEvidence
+        let document: ConnectorDocument
+    }
+
     let repository: LocalSourceRepository
 
     func response(for prompt: String) async -> String? {
+        await read(for: prompt)?.response
+    }
+
+    func read(for prompt: String) async -> Result? {
         guard Self.isFileContentRequest(prompt), let requestedPath = Self.requestedPath(in: prompt) else {
             return nil
         }
@@ -47,7 +59,11 @@ struct LocalFileReadTool: Sendable {
             sourceURL: location.url
         )
         let sources = CitationValidator.renderedSources(for: [source])
-        return "## \(displayPath)\n\n\(visibleContent)\(truncationNotice)\n\n\(sources)"
+        return Result(
+            response: "## \(displayPath)\n\n\(visibleContent)\(truncationNotice)\n\n\(sources)",
+            source: source,
+            document: document
+        )
     }
 
     private func readCurrentContent(of document: ConnectorDocument, in record: ConnectorRecord) throws -> String {

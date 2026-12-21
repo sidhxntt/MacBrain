@@ -122,12 +122,23 @@ struct StreamingChatResponder: ChatResponder {
                     Self.logTerminal("connector-capability", startedAt: requestStartedAt)
                     return
                 case .connector(let operation, let scope):
-                    let response = await connectorQueryService.response(
+                    let answer = await connectorQueryService.answer(
                         for: operation,
                         scope: scope
                     )
+                    let response = answer.text
                     continuation.yield(response)
-                    trace.emit(terminal: "connector-query", answer: response)
+                    trace.emit(
+                        terminal: "connector-query",
+                        answer: response,
+                        documents: answer.documents.map { document in
+                            .document(
+                                document,
+                                connectorKind: records.first { $0.id == document.connectorID }?
+                                    .kind.rawValue ?? ""
+                            )
+                        }
+                    )
                     continuation.finish()
                     Self.logTerminal("connector-query", startedAt: requestStartedAt)
                     return
@@ -139,9 +150,20 @@ struct StreamingChatResponder: ChatResponder {
                 }
 
                 if searchesEvidence,
-                   let response = await LocalFileReadTool(repository: repository).response(for: prompt) {
+                   let file = await LocalFileReadTool(repository: repository).read(for: prompt) {
+                    let response = file.response
                     continuation.yield(response)
-                    trace.emit(terminal: "file-ready", answer: response)
+                    trace.emit(
+                        terminal: "file-ready",
+                        answer: response,
+                        documents: [
+                            .document(
+                                file.document,
+                                connectorKind: file.source.sourceType,
+                                citationID: file.source.citationID
+                            ),
+                        ]
+                    )
                     continuation.finish()
                     Self.logTerminal("file-ready", startedAt: requestStartedAt)
                     return

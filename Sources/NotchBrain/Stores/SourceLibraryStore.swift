@@ -352,9 +352,25 @@ final class SourceLibraryStore: ObservableObject {
         progressReload.cancel()
         guard !Task.isCancelled else { return }
         await reload()
+        await refreshSourcesWithOutdatedChunks()
+        guard !Task.isCancelled else { return }
         await retryAuthorizationNeededSources()
         guard !Task.isCancelled else { return }
         await refreshSchedulerInstance().start()
+    }
+
+    /// After an update that changes how documents are split, resync the
+    /// affected sources now instead of at their next scheduled refresh. Each
+    /// one keeps answering from its previous verified index until its sync
+    /// commits the re-chunked one.
+    private func refreshSourcesWithOutdatedChunks() async {
+        let outdatedSourceIDs = await repository.sourceIDsWithOutdatedChunks()
+        guard !outdatedSourceIDs.isEmpty else { return }
+        await refresh(records.filter {
+            outdatedSourceIDs.contains($0.id)
+                && ($0.status == .ready || $0.status == .failed)
+                && !syncingRecordIDs.contains($0.id)
+        })
     }
 
     private func refreshSchedulerInstance() -> ConnectorRefreshScheduler {

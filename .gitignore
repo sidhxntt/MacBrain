@@ -4,3 +4,4 @@ dist/
 /.env
 eval/*.local.json
 eval/results/
+eval/snapshots/

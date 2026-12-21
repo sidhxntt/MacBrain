@@ -159,6 +159,13 @@ struct LocalQueryPlannerTests {
                 == .evidenceSearch(scope: nil),
             "A self-contained question does not inherit a source."
         )
+        for general in ["What is it?", "What is Kubernetes and how does it work?", "How does it work?"] {
+            #expect(
+                planner.plan(prompt: general, records: [], conversation: conversation)
+                    == .evidenceSearch(scope: nil),
+                "A general-knowledge form never gets a source back: \(general)"
+            )
+        }
     }
 
     @Test

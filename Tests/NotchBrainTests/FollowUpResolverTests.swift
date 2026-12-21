@@ -44,6 +44,27 @@ struct FollowUpResolverTests {
         "Which one is cheaper?",
         "And when is it due?",
         "Is the plumber sure about it and can he come earlier?",
+        "Summarize and explain it",
+        "What time and where is it?",
+        // A general-knowledge form that only points back cannot be a
+        // general-knowledge question.
+        "What is it?",
+        "Who is he?",
+        "Explain that",
+        "Explain that email",
+        "What is the status of it?",
+        "Who is the sender of that email?",
+        "How does it work?",
+        "What is it called?",
+        "What is that in French?",
+        // `it` is the thing just discussed, not a stand-in for a clause.
+        "Is it safe?",
+        "Is it safe to eat?",
+        "Is it true?",
+        "How long does it take?",
+        "Is it hard to install?",
+        "What does it mean?",
+        "Is it cold?",
     ])
     func pronounReferenceIsAFollowUp(question: String) {
         #expect(FollowUpResolver().continuesConversation(question, after: Self.previousQuestion))
@@ -58,6 +79,9 @@ struct FollowUpResolverTests {
         "Anything else I should know?",
         "More details please",
         "Go on",
+        "Tell me more about the plumber",
+        "Tell me more about his quote",
+        "Say more about that visit",
     ])
     func openerIsAFollowUp(question: String) {
         #expect(FollowUpResolver().continuesConversation(question, after: Self.previousQuestion))
@@ -95,6 +119,45 @@ struct FollowUpResolverTests {
     ])
     func selfContainedQuestionIsNotAFollowUp(question: String) {
         #expect(!FollowUpResolver().continuesConversation(question, after: Self.previousQuestion))
+    }
+
+    @Test("A general-knowledge question is never a follow-up, whatever pronoun it contains", arguments: [
+        "What is Kubernetes?",
+        // The pronoun's antecedent is inside the question.
+        "What is Kubernetes and how does it work?",
+        "What's Kubernetes and how does it work?",
+        "What is Docker and why is it popular?",
+        "What is Gmail and how does it work?",
+        "Who called and what did they want?",
+        // A general-knowledge form with something of its own to say.
+        "How do they make cheese?",
+        "Who is that actor in Inception?",
+        "How does it feel to skydive?",
+        "What is it like to live in Tokyo?",
+        "Explain it like I am five",
+        // `it` stands for nothing, or for the clause that follows.
+        "What does it mean to be idempotent?",
+        "How long does it take to fly to Tokyo?",
+        "Is it safe to eat raw eggs?",
+        "Does it rain a lot in Seattle?",
+        "Is it true that the earth is flat?",
+        "Is it possible to learn Rust in a month?",
+        "Is it worth buying a house now?",
+        "Is it going to snow tomorrow?",
+        "Is it cold in Oslo in winter?",
+        "How much does it cost to rent a car?",
+        "Why is it so hard to find a job?",
+        "Does it make sense to lease a car?",
+        // A request for more that names a topic of its own.
+        "Tell me more about black holes",
+        "More about quantum computing",
+    ])
+    func generalKnowledgeQuestionIsNotAFollowUp(question: String) {
+        #expect(!FollowUpResolver().continuesConversation(question, after: Self.previousQuestion))
+        #expect(FollowUpResolver().resolve(
+            question: question,
+            conversation: Self.groundedConversation(citedChunkIDs: [UUID()])
+        ) == nil)
     }
 
     @Test("A long question is searched on its own even when it contains a pronoun")
@@ -154,12 +217,27 @@ struct FollowUpResolverTests {
         #expect(context.earlierQuestions == [Self.previousQuestion, "When is he coming?"])
     }
 
-    @Test("A chain of follow-ups is followed back a bounded number of questions")
-    func chainIsBounded() throws {
+    @Test("A long chain keeps the question that named the topic and the latest follow-ups")
+    func longChainKeepsTheTopicQuestion() throws {
         let context = try #require(FollowUpResolver().resolve(
             question: "And why?",
             conversation: Self.groundedConversation(questions: [
+                "When is my dentist appointment?",
                 Self.previousQuestion, "When is he coming?", "Who booked it?", "Is that final?", "How much is it?",
+            ])
+        ))
+
+        #expect(context.earlierQuestions == [Self.previousQuestion, "Is that final?", "How much is it?"])
+        #expect(context.retrievalQuery.hasPrefix(Self.previousQuestion + "\n"))
+        #expect(context.retrievalQuery.hasSuffix("\nAnd why?"))
+    }
+
+    @Test("A chain with no topic question in reach keeps the latest follow-ups")
+    func chainWithoutATopicQuestionIsBounded() throws {
+        let context = try #require(FollowUpResolver().resolve(
+            question: "And why?",
+            conversation: Self.groundedConversation(questions: [
+                "When is he coming?", "Who booked it?", "Is that final?", "How much is it?",
             ])
         ))
 

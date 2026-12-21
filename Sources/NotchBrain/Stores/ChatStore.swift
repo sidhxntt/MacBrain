@@ -422,19 +422,7 @@ final class ChatStore: ObservableObject {
               let index = messages.firstIndex(where: { $0.id == messageID })
         else { return }
 
-        let message = messages[index]
-        var seen = Set<String>()
-        let sourceIDs = ChatCitationCard.parse(from: message.text)
-            .map(\.citationID)
-            .filter { seen.insert($0).inserted }
-        messages[index] = ChatMessage(
-            id: message.id,
-            role: message.role,
-            text: message.text,
-            createdAt: message.createdAt,
-            groundingSourceIDs: sourceIDs,
-            groundingChunkIDs: sourceIDs.isEmpty ? [] : chunkIDs
-        )
+        messages[index] = messages[index].groundedAsAnswer(citedChunkIDs: chunkIDs)
     }
 
     @discardableResult

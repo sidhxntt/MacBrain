@@ -122,8 +122,8 @@ Which questions a column counts:
   retrieval stage ran. A structured or file answer and a question that ended
   without a trace have no ranking and are left out (shown as `–`, `null` in the
   JSON). A follow-up is ranked like any other question: it runs a fresh search
-  for the earlier question plus the new one, and the chunks its previous answer
-  cited come last among its candidates when that search did not rank them.
+  for the earlier question plus the new one. Chunks carried over from its
+  previous answer are not candidates; they count for Evidence hit only.
 - Evidence hit and the citation check: every question with an
   `expectedItemTitle`.
 - Answer correct, both columns: every question. An answer is never correct when

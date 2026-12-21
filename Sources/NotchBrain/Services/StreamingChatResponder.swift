@@ -220,7 +220,8 @@ struct StreamingChatResponder: ChatResponder {
                         )
                     }
                     retrieval = fresh.carryingOver(carriedOver)
-                    trace.rankedCandidates = lexical.carryingOver(carriedOver).rankedCandidates
+                    trace.rankedCandidates = lexical.rankedCandidates
+                    trace.carriedOver = carriedOver.rankedCandidates
                     Self.logger.info(
                         "lexical_count=\(lexical.evidence.count, privacy: .public) accepted=\(acceptance.accepted) reason=\(acceptance.reason, privacy: .public) follow_up=\(followUp != nil) cited_count=\(carriedOver.evidence.count, privacy: .public)"
                     )
@@ -276,7 +277,7 @@ struct StreamingChatResponder: ChatResponder {
                         lexicalFallback: fresh
                     )
                     retrieval = fresh.carryingOver(carriedOver)
-                    trace.rankedCandidates = retrieval.rankedCandidates
+                    trace.rankedCandidates = fresh.rankedCandidates
                 }
 
                 let systemProfile = systemProfileProvider.currentProfile()

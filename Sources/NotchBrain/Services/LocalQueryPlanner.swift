@@ -30,7 +30,8 @@ struct LocalQueryPlanner: Sendable {
         if let operation = connectorOperation(for: normalized, scope: scope) {
             return .connector(operation, scope: scope)
         }
-        if isPublicSourceConcept(normalized) {
+        let isPublicConcept = isPublicSourceConcept(normalized)
+        if isPublicConcept {
             scope = nil
         }
         if explicitlyDisablesLocalSources(normalized) {
@@ -39,8 +40,10 @@ struct LocalQueryPlanner: Sendable {
 
         // A follow-up that names no source keeps the source of the question it
         // continues: "when did she send it?" after a question about my mail
-        // still searches mail only.
-        if scope == nil, let followUp = followUp(prompt: prompt, conversation: conversation) {
+        // still searches mail only. A question in a general-knowledge form had
+        // its scope cleared on purpose above and never gets one back.
+        if scope == nil, !isPublicConcept,
+           let followUp = followUp(prompt: prompt, conversation: conversation) {
             let vocabulary = SourceVocabulary(records: records)
             scope = followUp.earlierQuestions.reversed().lazy
                 .compactMap { vocabulary.scope(in: $0) }

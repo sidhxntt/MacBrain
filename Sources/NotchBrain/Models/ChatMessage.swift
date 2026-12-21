@@ -32,4 +32,22 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
         self.groundingSourceIDs = groundingSourceIDs
         self.groundingChunkIDs = groundingChunkIDs
     }
+
+    /// This message as a completed answer: grounded by the citation IDs its
+    /// rendered Sources section lists and, only when it lists any, by the
+    /// index chunks the responder reported for them.
+    func groundedAsAnswer(citedChunkIDs: [UUID]) -> ChatMessage {
+        var seen = Set<String>()
+        let sourceIDs = ChatCitationCard.parse(from: text)
+            .map(\.citationID)
+            .filter { seen.insert($0).inserted }
+        return ChatMessage(
+            id: id,
+            role: role,
+            text: text,
+            createdAt: createdAt,
+            groundingSourceIDs: sourceIDs,
+            groundingChunkIDs: sourceIDs.isEmpty ? [] : citedChunkIDs
+        )
+    }
 }

@@ -62,8 +62,14 @@ final class FollowUpRetrievalTests: XCTestCase {
         XCTAssertEqual(trace.terminal, "ready")
         XCTAssertTrue(trace.retrievalRan)
         XCTAssertEqual(
-            trace.evidence.map(\.item.documentTitle),
-            ["Dentist"],
+            Set(trace.candidates.map(\.documentTitle)),
+            ["Dentist", "Carpool", "Insurance"],
+            "Other notes mention a dentist too; the search has to rank the right one first."
+        )
+        XCTAssertEqual(trace.candidates.first?.documentTitle, "Dentist")
+        XCTAssertEqual(trace.evidence.first?.item.documentTitle, "Dentist")
+        XCTAssertFalse(
+            trace.evidence.contains { $0.item.documentTitle == "Plumber quote" },
             "Neither the previous question nor the chunks its answer cited reach a new topic."
         )
         XCTAssertEqual(trace.citations.map(\.item.documentTitle), ["Dentist"])
@@ -103,7 +109,11 @@ final class FollowUpRetrievalTests: XCTestCase {
         )
         XCTAssertEqual(trace.evidence.map(\.citationID), ["S1", "S2", "S3"])
         XCTAssertTrue(trace.evidence.allSatisfy { $0.item.documentID != nil && $0.item.sourceID != nil })
-        XCTAssertEqual(trace.candidates.map(\.documentTitle), ["Sunday lunch", "Plumber quote", "Book club"])
+        XCTAssertEqual(
+            trace.candidates.map(\.documentTitle),
+            ["Sunday lunch"],
+            "Candidates are what the search ranked; carried chunks are evidence only."
+        )
         XCTAssertEqual(trace.citations.map(\.item.documentTitle), ["Plumber quote"])
         let evidencePrompt = try XCTUnwrap(fixture.provider.lastSystemPrompt)
         XCTAssertTrue(evidencePrompt.contains("booked for Thursday"))
@@ -133,9 +143,13 @@ final class FollowUpRetrievalTests: XCTestCase {
             ["Plumber quote"],
             "The weak keyword match is rejected; the note the previous answer cited is still read."
         )
-        XCTAssertEqual(trace.candidates.map(\.documentTitle), ["Sunday lunch", "Plumber quote"])
+        XCTAssertEqual(trace.candidates.map(\.documentTitle), ["Sunday lunch"])
         let evidencePrompt = try XCTUnwrap(fixture.provider.lastSystemPrompt)
         XCTAssertTrue(evidencePrompt.contains("booked for Thursday"))
+        XCTAssertTrue(
+            evidencePrompt.contains("Retrieval confidence: low"),
+            "Evidence that is only carried over is not presented as a confident match."
+        )
         XCTAssertFalse(evidencePrompt.contains("He charged 480 dollars"))
     }
 
@@ -179,6 +193,51 @@ final class FollowUpRetrievalTests: XCTestCase {
         XCTAssertEqual(Set(trace.evidence.map(\.item.connectorKind)), ["appleNotes"])
         XCTAssertEqual(Set(trace.candidates.map(\.connectorKind)), ["appleNotes"])
         XCTAssertFalse(try XCTUnwrap(fixture.provider.lastSystemPrompt).contains("last day of April"))
+    }
+
+    func testGeneralKnowledgeQuestionAfterACitedAnswerSeesNoLocalContent() async throws {
+        let questions = [
+            "What is Kubernetes?",
+            "What is Kubernetes and how does it work?",
+            "What is Docker and why is it popular?",
+            "What is Gmail and how does it work?",
+            "What does it mean to be idempotent?",
+            "How long does it take to fly to Tokyo?",
+            "Is it safe to eat raw eggs?",
+            "Does it rain a lot in Seattle?",
+            "Is it true that the earth is flat?",
+            "How do they make cheese?",
+            "Tell me more about black holes",
+        ]
+        // Text that exists only in the indexed sources or in the cited answer.
+        let localText = [
+            "Harbor Plumbing", "480 dollars", "booked for Thursday", "as the model paraphrased it",
+            "staging workloads", "last day of April",
+        ]
+
+        for question in questions {
+            let fixture = try await makeFixture(answers: [Self.plumberAnswer, "A general answer."])
+            var history = [ChatMessage]()
+            _ = try await fixture.ask(
+                "In my notes, what did the plumber quote for the kitchen sink repair?",
+                history: &history
+            )
+            XCTAssertFalse(try XCTUnwrap(history.last).groundingChunkIDs.isEmpty, "The cited chunks are stored.")
+
+            let answer = try await fixture.ask(question, history: &history)
+
+            let trace = try XCTUnwrap(fixture.traces.last)
+            XCTAssertEqual(trace.plan, .evidenceSearch(scope: nil), question)
+            XCTAssertTrue(trace.evidence.isEmpty, question)
+            XCTAssertEqual(trace.terminal, "ready", question)
+            XCTAssertEqual(answer, "A general answer.", question)
+            XCTAssertEqual(try XCTUnwrap(history.last).groundingChunkIDs, [], question)
+            let sent = fixture.provider.lastMessages
+            XCTAssertEqual(sent.last, .user(question))
+            for text in localText {
+                XCTAssertFalse(sent.contains { $0.content.contains(text) }, "\(question) was sent \(text)")
+            }
+        }
     }
 
     func testCitedChunksOfARevokedSourceAreNotCarriedOver() async throws {
@@ -284,6 +343,17 @@ private struct FollowUpFixture {
             Self.document(notes, "Book club", """
             The group picked a novel about lighthouse keepers for the autumn.
             """),
+            // Mention a dentist without being about the appointment.
+            Self.document(notes, "Carpool", """
+            Maya's dad is a dentist. The dentist drives the school run on Fridays.
+            """),
+            Self.document(notes, "Insurance", """
+            The dental plan pays for two visits a year when the dentist is in network.
+            """),
+            // Matches a general-knowledge question by keyword.
+            Self.document(notes, "Cluster", """
+            Our Kubernetes cluster runs the staging workloads.
+            """),
         ])
         let mail = Self.verified(.appleMail, name: "Inbox")
         _ = try await repository.commitSourceGeneration(record: mail, documents: [
@@ -322,22 +392,16 @@ private struct FollowUpFixture {
         )) {
             answer.append(token)
         }
-        let citationIDs = ChatCitationCard.parse(from: answer).map(\.citationID)
         history += [
             ChatMessage(role: .user, text: question),
-            ChatMessage(
-                role: .assistant,
-                text: answer,
-                groundingSourceIDs: citationIDs,
-                groundingChunkIDs: citationIDs.isEmpty ? [] : grounding.chunkIDs
-            ),
+            ChatMessage(role: .assistant, text: answer).groundedAsAnswer(citedChunkIDs: grounding.chunkIDs),
         ]
         return answer
     }
 
     func chunkID(titled title: String) async throws -> UUID {
         let found = await repository.searchLexicalEvidence(title, limit: 6)
-        return try XCTUnwrap(found.evidence.first { $0.sourceTitle == title }?.chunkID)
+        return try XCTUnwrap(found.rankedCandidates.first { $0.documentTitle == title }?.chunkID)
     }
 
     private static func verified(_ kind: SourceConnectorKind, name: String) -> ConnectorRecord {

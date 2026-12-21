@@ -58,9 +58,9 @@ struct RetrievalTrace: Equatable, Sendable {
     /// skips retrieval), so `candidates` says nothing about ranking quality.
     let retrievalRan: Bool
     /// Ranked candidates of the last retrieval stage that ran, before
-    /// per-document and budget truncation; at most `candidateLimit`. For a
-    /// follow-up, chunks carried over from the previous answer that the fresh
-    /// search did not rank come last.
+    /// per-document and budget truncation; at most `candidateLimit`. Only what
+    /// this question's own search ranked: chunks a follow-up carries over from
+    /// the previous answer appear in `evidence`, not here.
     let candidates: [RetrievalTraceItem]
     /// Local content used for the answer, in citation order: the evidence
     /// passed to the model, or the documents a `file-ready` or
@@ -76,12 +76,15 @@ struct RetrievalTrace: Equatable, Sendable {
 
     /// - Parameters:
     ///   - rankedCandidates: `nil` when no retrieval stage ran.
+    ///   - carriedOver: Chunks the previous answer cited, used only to
+    ///     identify evidence the search did not rank.
     ///   - evidence: Evidence blocks passed to the model.
     ///   - documents: Whole documents the answer was rendered from directly.
     init(
         plan: LocalQueryPlan,
         route: String,
         rankedCandidates: [RetrievalTraceItem]?,
+        carriedOver: [RetrievalTraceItem] = [],
         evidence: [RetrievalEvidence],
         documents: [RetrievalTraceEvidence] = [],
         terminal: String,
@@ -96,6 +99,7 @@ struct RetrievalTrace: Equatable, Sendable {
             RetrievalTraceEvidence(
                 citationID: evidence.citationID,
                 item: rankedCandidates.first { $0.chunkID == evidence.chunkID }
+                    ?? carriedOver.first { $0.chunkID == evidence.chunkID }
                     ?? RetrievalTraceItem(
                         chunkID: evidence.chunkID,
                         documentID: nil,
@@ -121,6 +125,8 @@ struct RetrievalTraceRecorder: Sendable {
     let route: String
     /// `nil` until a retrieval stage has run.
     var rankedCandidates: [RetrievalTraceItem]?
+    /// Chunks the previous answer cited, loaded for a follow-up.
+    var carriedOver: [RetrievalTraceItem] = []
 
     func emit(
         terminal: String,
@@ -133,6 +139,7 @@ struct RetrievalTraceRecorder: Sendable {
             plan: plan,
             route: route,
             rankedCandidates: rankedCandidates,
+            carriedOver: carriedOver,
             evidence: evidence,
             documents: documents(),
             terminal: terminal,

@@ -92,7 +92,9 @@ struct RealDataEvalRunner {
                 scores.append(EvalScoring.score(turn.question, outcome: outcome))
                 historyAfterTurn.append(history + [
                     ChatMessage(role: .user, text: turn.question.question),
-                    Self.assistantMessage(outcome.answer, citedChunkIDs: outcome.citedChunkIDs),
+                    // The same grounding rule `ChatStore` applies.
+                    ChatMessage(role: .assistant, text: outcome.answer)
+                        .groundedAsAnswer(citedChunkIDs: outcome.citedChunkIDs),
                 ])
             }
         }
@@ -204,22 +206,6 @@ struct RealDataEvalRunner {
             terminalOverride: timedOut ? "timeout" : nil,
             latency: latency,
             citedChunkIDs: grounding.chunkIDs
-        )
-    }
-
-    /// Mirrors `ChatStore`: an assistant turn is grounded by the citation IDs
-    /// listed in its rendered Sources section and, when it lists any, by the
-    /// index chunks the responder reported for them.
-    private static func assistantMessage(_ answer: String, citedChunkIDs: [UUID]) -> ChatMessage {
-        var seen = Set<String>()
-        let grounding = ChatCitationCard.parse(from: answer)
-            .map(\.citationID)
-            .filter { seen.insert($0).inserted }
-        return ChatMessage(
-            role: .assistant,
-            text: answer,
-            groundingSourceIDs: grounding,
-            groundingChunkIDs: grounding.isEmpty ? [] : citedChunkIDs
         )
     }
 

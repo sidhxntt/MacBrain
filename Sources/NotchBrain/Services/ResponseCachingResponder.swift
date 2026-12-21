@@ -17,15 +17,7 @@ struct ResponseCacheKey: Sendable, Hashable {
     let model: String
     let sourceRevision: String
 
-    /// - Parameter attachedContext: Text the user attached to the question.
-    ///   It changes what the model is asked, so it is part of the key.
-    init(
-        prompt: String,
-        attachedContext: String = "",
-        conversation: [ChatMessage],
-        model: String,
-        sourceRevision: String
-    ) {
+    init(prompt: String, conversation: [ChatMessage], model: String, sourceRevision: String) {
         self.model = model
         self.sourceRevision = sourceRevision
         let history = conversation.suffix(8).map { message in
@@ -34,11 +26,8 @@ struct ResponseCacheKey: Sendable, Hashable {
             let chunks = message.groundingChunkIDs.map(\.uuidString).joined(separator: ",")
             return "\(message.role.rawValue):\(Self.normalize(message.text)):grounding=\(grounding):chunks=\(chunks)"
         }.joined(separator: "\n")
-        var material = [model, sourceRevision, history, Self.normalize(prompt)]
-        if !attachedContext.isEmpty {
-            material.append("attached-context:" + Self.normalize(attachedContext))
-        }
-        value = Self.digest(material.joined(separator: "\n---\n"))
+        let material = [model, sourceRevision, history, Self.normalize(prompt)].joined(separator: "\n---\n")
+        value = Self.digest(material)
     }
 
     private static func normalize(_ input: String) -> String {
@@ -136,7 +125,9 @@ struct ResponseCachingResponder: ChatResponder {
                     records: [],
                     conversation: conversation
                 )
-                guard Self.isCacheable(plan, prompt: prompt) else {
+                // An answer built from attached context (clipboard, selected
+                // text) is never read from or written to the cache.
+                guard request.attachedContext.isEmpty, Self.isCacheable(plan, prompt: prompt) else {
                     await Self.forward(upstream.stream(request), to: continuation)
                     return
                 }
@@ -145,7 +136,6 @@ struct ResponseCachingResponder: ChatResponder {
                 let revision = await sourceRevisionProvider.currentSourceRevision()
                 let key = ResponseCacheKey(
                     prompt: prompt,
-                    attachedContext: request.attachedContext,
                     conversation: conversation,
                     model: model,
                     sourceRevision: revision

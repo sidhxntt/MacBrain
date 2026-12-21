@@ -180,6 +180,140 @@ struct ChunkerUpgradeTests {
     }
 }
 
+/// The chunker upgrade and the embedding backfill meet here: re-chunking
+/// replaces chunk rows, their vectors go with them, and nothing but the
+/// backfill puts vectors on the new rows.
+struct ChunkerUpgradeEmbeddingTests {
+    private static let model = "test-embed"
+
+    @Test(.timeLimit(.minutes(1)))
+    func chunksReplacedByARechunkAreReembeddedByTheBackfillWithoutAnEnqueue() async throws {
+        let fixture = try ChunkerUpgradeFixture()
+        let legacy = try await fixture.makeSchema13Database()
+        let database = try NotchBrainDatabase(url: fixture.databaseURL)
+        try await database.migrate()
+        let identifier = EmbeddingIndex.currentIdentifier(embeddingModel: Self.model)
+        let jobs = IndexingJobCoordinator(database: database, configuration: .init(), sleep: { _ in })
+        let legacyChunkCount = legacy.longDocumentChunkIDs.count + 1
+
+        // Before the upgrade's resync: the old chunks are embedded, except the
+        // one the model refuses, which is set aside.
+        await jobs.processPending(
+            using: UpgradeEmbeddingProvider(refusedMarker: "TAIL-MARKER-88"),
+            embeddingModel: Self.model
+        )
+        #expect(try await database.embeddingCoverage(indexIdentifier: identifier)[fixture.sourceID] == EmbeddingCoverage(
+            embeddedChunkCount: legacyChunkCount - 1,
+            liveChunkCount: legacyChunkCount,
+            skippedChunkCount: 1
+        ))
+        #expect(try fixture.scalar("SELECT COUNT(*) FROM embedding_failures") == 1)
+
+        // The sync after the chunker changed. The commit re-chunks the long
+        // document; this test never enqueues a job for it.
+        let committed = try await database.commitSourceGeneration(
+            record: fixture.record,
+            documents: [fixture.longDocument, fixture.shortDocument],
+            health: fixture.health
+        )
+        let rechunked = try fixture.chunkIDs(documentID: fixture.longDocument.id)
+        #expect(Set(rechunked).isDisjoint(with: legacy.longDocumentChunkIDs))
+        // The replaced chunks took their vectors and the failure marker with
+        // them. Only the short document, which splits as before, has a vector.
+        #expect(try fixture.scalar("SELECT COUNT(*) FROM embedding_failures") == 0)
+        #expect(try await database.embeddingCoverage(indexIdentifier: identifier)[fixture.sourceID]
+            == EmbeddingCoverage(embeddedChunkCount: 1, liveChunkCount: committed.chunkCount))
+        let jobsBeforeThePass = try await database.indexingJobs(sourceID: fixture.sourceID)
+        #expect(jobsBeforeThePass.map(\.state) == [.completed])
+
+        // The next pass finds the new chunks by itself and embeds them all.
+        let provider = UpgradeEmbeddingProvider()
+        await jobs.processPending(using: provider, embeddingModel: Self.model)
+
+        #expect(try await database.embeddingCoverage(indexIdentifier: identifier)[fixture.sourceID]
+            == EmbeddingCoverage(embeddedChunkCount: committed.chunkCount, liveChunkCount: committed.chunkCount))
+        #expect(await provider.embeddedTextCount == committed.chunkCount - 1)
+        let jobsAfterThePass = try await database.indexingJobs(sourceID: fixture.sourceID)
+        #expect(jobsAfterThePass.map(\.kind) == [.embedding, .embedding])
+        #expect(jobsAfterThePass.allSatisfy { $0.state == .completed })
+        // Keyword search and verification are as the commit left them.
+        #expect(try await database.verifiedIndexHealth(sourceID: fixture.sourceID) == committed)
+        #expect(try await database.searchChunks(matching: "TAIL-MARKER-88").count == 1)
+    }
+
+    /// Launch does both jobs: it resyncs sources whose chunks predate the
+    /// current chunker, and it runs the embedding pass that gives every chunk
+    /// a vector.
+    @MainActor
+    @Test(.timeLimit(.minutes(1)))
+    func launchResyncsOutdatedSourcesAndEmbedsTheirChunks() async throws {
+        let fixture = try ChunkerUpgradeFixture()
+        let database = try NotchBrainDatabase(url: fixture.databaseURL)
+        let repository = LocalSourceRepository(
+            fileURL: fixture.directory.appendingPathComponent("local-sources.json"),
+            database: database
+        )
+        try await repository.bootstrap()
+        let connector = CountingNotesConnector()
+        let coordinator = LocalSourceCoordinator(
+            repository: repository,
+            indexingJobs: IndexingJobCoordinator(database: database),
+            connectors: [connector]
+        )
+        let record = try await coordinator.create(kind: .appleNotes, displayName: "Apple Notes", configuration: .init())
+        _ = try await coordinator.sync(id: record.id)
+        try fixture.execute("UPDATE documents SET chunker_version = 1")
+        let store = SourceLibraryStore(repository: repository, coordinator: coordinator, database: database)
+        store.configureAutomaticIndexing(using: UpgradeEmbeddingProvider(), selectedEmbeddingModel: { Self.model })
+        let identifier = EmbeddingIndex.currentIdentifier(embeddingModel: Self.model)
+        #expect(try await database.embeddingCoverage(indexIdentifier: identifier)[record.id]?.embeddedChunkCount == 0)
+
+        await store.startAutomaticRefreshAndWait()
+        await store.waitForBackgroundIndexing()
+        await store.stopAutomaticRefreshAndWait()
+
+        #expect(await connector.syncCount == 2)
+        #expect(await repository.sourceIDsWithOutdatedChunks().isEmpty)
+        let coverage = try #require(try await database.embeddingCoverage(indexIdentifier: identifier)[record.id])
+        #expect(coverage.liveChunkCount > 0)
+        #expect(coverage.isComplete)
+        #expect(store.indexHealthBySourceID[record.id]?.embeddingCoverage == coverage)
+    }
+}
+
+/// Embeds everything, except input that contains `refusedMarker`.
+private struct UpgradeEmbeddingProvider: InferenceProvider {
+    var refusedMarker: String?
+    private let counter = Counter()
+
+    actor Counter {
+        private(set) var count = 0
+        func add(_ amount: Int) { count += amount }
+    }
+
+    var embeddedTextCount: Int {
+        get async { await counter.count }
+    }
+
+    func status() async -> InferenceProviderStatus { .ready(models: []) }
+
+    func streamChat(model: String, messages: [InferenceChatMessage]) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+
+    func embeddings(model: String, input: [String]) async throws -> [InferenceEmbedding] {
+        if let refusedMarker, input.contains(where: { $0.contains(refusedMarker) }) {
+            throw OllamaClientError.server(status: 400, message: "invalid input")
+        }
+        await counter.add(input.count)
+        return input.map { _ in InferenceEmbedding(values: [0.6, 0.8]) }
+    }
+
+    func pull(model: String) -> AsyncThrowingStream<OllamaPullProgress, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+}
+
 private actor CountingNotesConnector: SourceConnector {
     nonisolated let kind = SourceConnectorKind.appleNotes
     private(set) var syncCount = 0
@@ -292,6 +426,11 @@ private struct ChunkerUpgradeFixture {
             try run("DROP INDEX documents_chunker_version_index", on: connection)
             try run("DROP INDEX chunks_source_chunk_index", on: connection)
             try run("ALTER TABLE documents DROP COLUMN chunker_version", on: connection)
+            // What migrations 14 and 23 add does not exist at schema 13 either.
+            try run("DROP INDEX embeddings_identifier_chunk_index", on: connection)
+            try run("DROP INDEX chunks_live_source_index", on: connection)
+            try run("DROP INDEX documents_deleted_index", on: connection)
+            try run("DROP TABLE embedding_failures", on: connection)
             try run("DELETE FROM schema_migrations WHERE version > 13", on: connection)
             try run("PRAGMA user_version = 13", on: connection)
         }

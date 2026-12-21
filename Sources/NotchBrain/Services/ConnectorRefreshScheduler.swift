@@ -195,7 +195,8 @@ private enum RefreshOutcome: Sendable {
     case cancelled
 }
 
-private extension Duration {
+extension Duration {
+    /// Shared by the refresh scheduler and the indexing jobs.
     var timeInterval: TimeInterval {
         let components = self.components
         return Double(components.seconds)

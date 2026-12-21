@@ -234,6 +234,23 @@ actor LocalSourceRepository {
         return verifiedIndexHealthCache
     }
 
+    /// Verified source health with each source's embedding coverage (counts
+    /// only) for the vectors `embeddingModel` currently produces.
+    func sourceHealth(embeddingModel: String?) async -> [UUID: ConnectorIndexHealth] {
+        var health = await sourceHealth()
+        guard let database, let embeddingModel, !embeddingModel.isEmpty,
+              let coverage = try? await database.embeddingCoverage(
+                  indexIdentifier: EmbeddingIndex.currentIdentifier(embeddingModel: embeddingModel)
+              ) else {
+            return health
+        }
+        for sourceID in health.keys {
+            health[sourceID]?.embeddingCoverage = coverage[sourceID]
+                ?? EmbeddingCoverage(embeddedChunkCount: 0, liveChunkCount: 0)
+        }
+        return health
+    }
+
     /// `timeZone` decides which day is "today" for `.nextEvent`.
     func executeConnectorQuery(
         _ operation: ConnectorQueryOperation,

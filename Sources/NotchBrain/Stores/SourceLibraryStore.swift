@@ -11,6 +11,26 @@ final class SourceLibraryStore: ObservableObject {
     @Published var alertMessage: String?
     @Published private var syncingRecordIDs = Set<UUID>()
     @Published private var syncingKinds = Set<SourceConnectorKind>()
+    /// True while a background pass is embedding. It is separate from the
+    /// sync state on purpose: a source is usable (and can be synced again) as
+    /// soon as its commit is verified, however long its vectors take.
+    @Published private(set) var isBuildingSemanticIndex = false
+    /// How often the coverage counts are re-read while a pass is embedding.
+    var embeddingProgressRefreshInterval: Duration = .seconds(2)
+    /// Waits out a failure cooldown before the retry pass. Replaced in tests.
+    var indexingRetrySleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    /// The one background indexing task. A pass requested while it runs sets
+    /// `indexingPassIsRequested` instead of parking another task behind it.
+    private var indexingTask: Task<Void, Never>?
+    private var indexingPassIsRequested = false
+    /// The last full coverage count, and the job coordinator's embedded-chunk
+    /// counters read with it. Progress during a pass is this baseline plus
+    /// what the counters have gained since, so it needs no index-wide query.
+    private var embeddingCoverageBaseline: [UUID: EmbeddingCoverage] = [:]
+    private var embeddedChunkCountsAtBaseline: [UUID: Int] = [:]
+    private var embeddingProgressTask: Task<Void, Never>?
+    private var indexingRetryTask: Task<Void, Never>?
+    private var indexingRetriesAreStopped = false
     private var automaticRefreshStartTask: Task<Void, Never>?
     private var refreshScheduler: ConnectorRefreshScheduler?
     private var indexingProvider: (any InferenceProvider)?
@@ -30,7 +50,7 @@ final class SourceLibraryStore: ObservableObject {
         let jobs = database ?? (try? NotchBrainDatabase())
         self.coordinator = coordinator ?? LocalSourceCoordinator(
             repository: repository,
-            indexingJobs: jobs.map(IndexingJobCoordinator.init)
+            indexingJobs: jobs.map { IndexingJobCoordinator(database: $0) }
         )
         self.browserProfileCatalog = browserProfileCatalog
     }
@@ -41,13 +61,42 @@ final class SourceLibraryStore: ObservableObject {
 
     func reload() async {
         async let loadedRecords = coordinator.records()
-        async let loadedHealth = repository.sourceHealth()
+        // Health carries embedding coverage (counts only) once the embedding
+        // model is known, so the source list shows how much is vector-indexed.
+        let embeddingModel = selectedEmbeddingModel?()
+        async let loadedHealth = repository.sourceHealth(embeddingModel: embeddingModel)
+        let (newRecords, health) = await (loadedRecords, loadedHealth)
+        // Read after the count: a batch stored in between is then missing from
+        // the progress shown until the next count, never counted twice.
+        let embeddedChunkCounts = await coordinator.indexingEmbeddedChunkCounts()
+        records = newRecords
+        indexHealthBySourceID = health
+        embeddingCoverageBaseline = health.compactMapValues(\.embeddingCoverage)
+        embeddedChunkCountsAtBaseline = embeddedChunkCounts
+    }
+
+    /// The reload used several times a second while a source syncs. It leaves
+    /// the coverage counts as they are instead of counting the index each time.
+    private func reloadKeepingEmbeddingCoverage() async {
+        async let loadedRecords = coordinator.records()
+        var health = await repository.sourceHealth()
+        for (sourceID, current) in indexHealthBySourceID {
+            health[sourceID]?.embeddingCoverage = current.embeddingCoverage
+        }
         records = await loadedRecords
-        indexHealthBySourceID = await loadedHealth
+        indexHealthBySourceID = health
+    }
+
+    /// Returns once every background indexing pass this store started has
+    /// ended. The app never waits for this; tests do.
+    func waitForBackgroundIndexing() async {
+        while let task = indexingTask {
+            await task.value
+        }
     }
 
     func processQueuedIndexing(using provider: any InferenceProvider, embeddingModel: String) async {
-        await coordinator.processQueuedIndexing(using: provider, embeddingModel: embeddingModel)
+        _ = await coordinator.processQueuedIndexing(using: provider, embeddingModel: embeddingModel)
     }
 
     func configureAutomaticIndexing(
@@ -59,6 +108,7 @@ final class SourceLibraryStore: ObservableObject {
     }
 
     func startAutomaticRefresh() {
+        indexingRetriesAreStopped = false
         automaticRefreshStartTask?.cancel()
         nextAutomaticRefresh = .now.addingTimeInterval(300)
         automaticRefreshStartTask = Task { [weak self] in
@@ -67,6 +117,7 @@ final class SourceLibraryStore: ObservableObject {
     }
 
     func startAutomaticRefreshAndWait() async {
+        indexingRetriesAreStopped = false
         automaticRefreshStartTask?.cancel()
         automaticRefreshStartTask = nil
         nextAutomaticRefresh = .now.addingTimeInterval(300)
@@ -74,21 +125,27 @@ final class SourceLibraryStore: ObservableObject {
     }
 
     func stopAutomaticRefresh() {
+        stopIndexingRetries()
         automaticRefreshStartTask?.cancel()
         automaticRefreshStartTask = nil
         let scheduler = refreshScheduler
         refreshScheduler = nil
         nextAutomaticRefresh = nil
-        Task { await scheduler?.stop() }
+        Task { [coordinator] in
+            await scheduler?.stop()
+            await coordinator.cancelQueuedIndexing()
+        }
     }
 
     func stopAutomaticRefreshAndWait() async {
+        stopIndexingRetries()
         automaticRefreshStartTask?.cancel()
         automaticRefreshStartTask = nil
         let scheduler = refreshScheduler
         refreshScheduler = nil
         nextAutomaticRefresh = nil
         await scheduler?.stop()
+        await coordinator.cancelQueuedIndexing()
     }
 
     func refreshConnectedSourcesNow() async {
@@ -102,7 +159,7 @@ final class SourceLibraryStore: ObservableObject {
 
     func refreshConnectedSourcesIfDue(referenceDate: Date = .now) async {
         await refreshSchedulerInstance().runDueRefresh(referenceDate: referenceDate)
-        await processIndexingIfConfigured()
+        startBackgroundIndexing()
         await reload()
     }
 
@@ -149,7 +206,9 @@ final class SourceLibraryStore: ObservableObject {
                 }
                 defer { refreshTask.cancel() }
                 _ = try await self.coordinator.sync(id: record.id)
-                await self.processIndexingIfConfigured()
+                // The source is searchable from here. Its vectors are built in
+                // the background and never hold the syncing state.
+                self.startBackgroundIndexing()
             } catch {
                 self.alertMessage = error.localizedDescription
                 if let recordID, let record = await self.record(id: recordID) {
@@ -276,6 +335,8 @@ final class SourceLibraryStore: ObservableObject {
             defer { refreshTask.cancel() }
             do {
                 try await operation()
+                // A manual sync or resume commits a generation too.
+                self.startBackgroundIndexing()
             } catch {
                 self.alertMessage = error.localizedDescription
                 if let record = await self.record(id: recordID) {
@@ -291,7 +352,7 @@ final class SourceLibraryStore: ObservableObject {
         while syncingRecordIDs.contains(recordID) && !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
-            await reload()
+            await reloadKeepingEmbeddingCoverage()
         }
     }
 
@@ -308,7 +369,7 @@ final class SourceLibraryStore: ObservableObject {
 
         do {
             let refreshed = try await coordinator.sync(id: record.id)
-            await processIndexingIfConfigured()
+            startBackgroundIndexing()
             let count = "\(refreshed.documentCount) \(refreshed.documentCount == 1 ? "item" : "items")"
             appendActivity(for: refreshed, state: .completed, detail: "Initial browser sync complete · \(count)")
         } catch {
@@ -334,7 +395,7 @@ final class SourceLibraryStore: ObservableObject {
     private func refresh(_ candidates: [ConnectorRecord]) async {
         guard !candidates.isEmpty else { return }
         await refreshSchedulerInstance().runRefresh(candidates)
-        await processIndexingIfConfigured()
+        startBackgroundIndexing()
         await reload()
     }
 
@@ -342,8 +403,14 @@ final class SourceLibraryStore: ObservableObject {
         await coordinator.recoverInterruptedSyncs()
         guard !Task.isCancelled else { return }
         await reload()
+        // After an update that changes how documents are split, resync first:
+        // embedding chunks that are about to be replaced would be wasted.
         await refreshSourcesWithOutdatedChunks()
         guard !Task.isCancelled else { return }
+        // Launch backfill: embed whatever earlier runs, or the resync above,
+        // left without a current vector. It runs beside the refresh loop
+        // instead of delaying it.
+        startBackgroundIndexing()
         await retryAuthorizationNeededSources()
         guard !Task.isCancelled else { return }
         await refreshSchedulerInstance().start()
@@ -379,7 +446,8 @@ final class SourceLibraryStore: ObservableObject {
         return scheduler
     }
 
-    private func handleRefreshEvent(_ event: ConnectorRefreshEvent) async {
+    /// Internal rather than private so tests can drive the scheduler's event path.
+    func handleRefreshEvent(_ event: ConnectorRefreshEvent) async {
         switch event {
         case .scheduled(let date):
             nextAutomaticRefresh = date
@@ -393,6 +461,10 @@ final class SourceLibraryStore: ObservableObject {
             }
         case .succeeded(let sourceID, let documentCount):
             syncingRecordIDs.remove(sourceID)
+            // Every committed refresh, including the scheduled ones, is
+            // followed by an indexing pass: a re-sync that replaced chunks
+            // dropped their vectors, and only the backfill restores them.
+            startBackgroundIndexing()
             await reload()
             guard let record = records.first(where: { $0.id == sourceID }) else { return }
             let count = "\(documentCount) \(documentCount == 1 ? "item" : "items")"
@@ -411,9 +483,98 @@ final class SourceLibraryStore: ObservableObject {
         }
     }
 
-    private func processIndexingIfConfigured() async {
-        guard let indexingProvider, let selectedEmbeddingModel else { return }
-        await coordinator.processQueuedIndexing(
+    /// Starts an indexing pass without holding up the caller or any sync
+    /// state. There is one background task at most: a pass requested while it
+    /// runs is noted and run by the same task, so a long drain never collects
+    /// waiting tasks that would all reload when it ends.
+    private func startBackgroundIndexing() {
+        guard indexingProvider != nil, selectedEmbeddingModel != nil else { return }
+        indexingPassIsRequested = true
+        guard indexingTask == nil else { return }
+        isBuildingSemanticIndex = true
+        startEmbeddingProgressUpdates()
+        indexingTask = Task { [weak self] in
+            guard let self else { return }
+            var retryAt: Date?
+            while self.indexingPassIsRequested {
+                self.indexingPassIsRequested = false
+                retryAt = await self.processIndexingIfConfigured()
+            }
+            self.indexingTask = nil
+            self.embeddingProgressTask?.cancel()
+            self.embeddingProgressTask = nil
+            self.isBuildingSemanticIndex = false
+            self.scheduleIndexingRetry(at: retryAt)
+            // The one index-wide coverage count of the pass.
+            await self.reload()
+        }
+    }
+
+    /// Shows embedding progress at a modest interval while a pass runs, from
+    /// the job coordinator's counters. It runs no database query, so a chat
+    /// question never waits behind it.
+    private func startEmbeddingProgressUpdates() {
+        guard embeddingProgressTask == nil else { return }
+        let interval = embeddingProgressRefreshInterval
+        embeddingProgressTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval)
+                guard !Task.isCancelled, let self else { return }
+                let embeddedChunkCounts = await self.coordinator.indexingEmbeddedChunkCounts()
+                guard !Task.isCancelled else { return }
+                self.showEmbeddingProgress(embeddedChunkCounts)
+            }
+        }
+    }
+
+    private func showEmbeddingProgress(_ embeddedChunkCounts: [UUID: Int]) {
+        var health = indexHealthBySourceID
+        for (sourceID, baseline) in embeddingCoverageBaseline {
+            let embeddedSinceBaseline = (embeddedChunkCounts[sourceID] ?? 0)
+                - (embeddedChunkCountsAtBaseline[sourceID] ?? 0)
+            guard embeddedSinceBaseline > 0 else { continue }
+            var coverage = baseline
+            coverage.embeddedChunkCount = min(
+                baseline.liveChunkCount,
+                baseline.embeddedChunkCount + embeddedSinceBaseline
+            )
+            health[sourceID]?.embeddingCoverage = coverage
+        }
+        if health != indexHealthBySourceID { indexHealthBySourceID = health }
+    }
+
+    /// Embedding work that failed waits out a cooldown in the job coordinator.
+    /// Nothing else would start a pass when it ends (a sync that changes
+    /// nothing emits no work), so the store schedules one.
+    private func scheduleIndexingRetry(at retryAt: Date?) {
+        indexingRetryTask?.cancel()
+        indexingRetryTask = nil
+        guard let retryAt, !indexingRetriesAreStopped else { return }
+        // One second past the cooldown, so the pass finds it over.
+        let delay = Duration.seconds(max(0, retryAt.timeIntervalSinceNow) + 1)
+        let sleep = indexingRetrySleep
+        indexingRetryTask = Task { [weak self] in
+            do {
+                try await sleep(delay)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.indexingRetryTask = nil
+            self.startBackgroundIndexing()
+        }
+    }
+
+    private func stopIndexingRetries() {
+        indexingRetriesAreStopped = true
+        indexingRetryTask?.cancel()
+        indexingRetryTask = nil
+    }
+
+    @discardableResult
+    private func processIndexingIfConfigured() async -> Date? {
+        guard let indexingProvider, let selectedEmbeddingModel else { return nil }
+        return await coordinator.processQueuedIndexing(
             using: indexingProvider,
             embeddingModel: selectedEmbeddingModel()
         )

@@ -8,7 +8,7 @@ struct NotchBrainDatabaseIndexHealthTests {
         let database = try NotchBrainDatabase(url: temporaryDatabaseURL())
         try await database.migrate()
 
-        #expect(await database.schemaVersion == 13)
+        #expect(await database.schemaVersion == 15)
         #expect(try await database.metadata("legacy_source_import_complete") == nil)
     }
 

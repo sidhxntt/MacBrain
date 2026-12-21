@@ -21,12 +21,13 @@ actor HybridEvidenceRetriever {
         let normalized = query.normalizedRetrievalQuery
         guard !normalized.isEmpty, sourceIDs?.isEmpty != true else { return .empty }
         let candidateLimit = max(limit, configuration.candidateLimit)
-        let lexical = try await database.searchChunks(
+        // Each match also carries its BM25 score and per-column term counts
+        // (`LexicalChunkMatch`); ranking below still uses position only.
+        let lexical = try await database.searchLexicalChunks(
             matching: normalized,
             limit: candidateLimit,
-            matchAllTerms: false,
             sourceIDs: sourceIDs
-        )
+        ).map(\.chunk)
         let semantic: [StoredChunk]
         do {
             guard let provider else { throw LexicalOnlySearchError() }
@@ -63,12 +64,11 @@ actor HybridEvidenceRetriever {
         let normalized = query.normalizedRetrievalQuery
         guard !normalized.isEmpty else { return .empty }
         let candidateLimit = max(limit, configuration.candidateLimit)
-        let lexical = try await database.searchChunks(
+        let lexical = try await database.searchLexicalChunks(
             matching: normalized,
             limit: candidateLimit,
-            matchAllTerms: false,
             sourceIDs: sourceIDs
-        )
+        ).map(\.chunk)
         var candidates = [UUID: Candidate]()
         try await add(lexical, rankWeight: 1, to: &candidates)
         return makeResult(from: candidates, limit: limit)

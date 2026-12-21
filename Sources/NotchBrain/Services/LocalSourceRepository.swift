@@ -814,6 +814,14 @@ actor LocalSourceRepository {
         return reconciled.count
     }
 
+    /// Sources whose stored chunks predate the current `DocumentChunker`.
+    /// Their next verified commit re-chunks them; until then they answer from
+    /// the chunks they have.
+    func sourceIDsWithOutdatedChunks() async -> Set<UUID> {
+        guard let database else { return [] }
+        return (try? await database.sourceIDsWithOutdatedChunks()) ?? []
+    }
+
     func indexedChunkIDs(for connectorID: UUID, externalIDs: Set<String>) async -> [UUID] {
         guard let database else { return [] }
         return (try? await database.chunkIDs(sourceID: connectorID, documentExternalIDs: externalIDs)) ?? []

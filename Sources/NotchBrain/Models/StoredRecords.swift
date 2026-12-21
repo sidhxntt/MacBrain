@@ -272,6 +272,8 @@ struct IndexingJob: Codable, Equatable, Identifiable, Sendable {
 
 protocol VectorStore: Sendable {
     func upsert(_ embedding: StoredEmbedding) async throws
-    func nearest(to vector: [Float], limit: Int) async throws -> [UUID]
+    /// Nearest chunk IDs among vectors stored under `indexIdentifier`; vectors
+    /// from another model or input scheme are never compared.
+    func nearest(to vector: [Float], indexIdentifier: String, limit: Int) async throws -> [UUID]
     func remove(chunkID: UUID) async throws
 }

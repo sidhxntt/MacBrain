@@ -292,7 +292,11 @@ struct EmbeddingBackfillTests {
         try await fixture.database.remove(chunkID: items[0].chunkID)
 
         let stored = try await fixture.database.saveEmbeddings(items.map {
-            StoredEmbedding(chunkID: $0.chunkID, vector: [0.6, 0.8], indexIdentifier: Self.model)
+            StoredEmbedding(
+                chunkID: $0.chunkID,
+                vector: [0.6, 0.8],
+                indexIdentifier: EmbeddingIndex.currentIdentifier(embeddingModel: Self.model)
+            )
         })
 
         #expect(stored == 3)
@@ -414,7 +418,8 @@ struct IndexDiagnosticsScriptTests {
             if call > 1 { throw OllamaClientError.connection("could not reach Ollama") }
         }
         await coordinator.processPending(using: provider, embeddingModel: "test-embed")
-        let embedded = try #require(try await fixture.database.embeddingCoverage(indexIdentifier: "test-embed").values.map(\.embeddedChunkCount).max())
+        let identifier = EmbeddingIndex.currentIdentifier(embeddingModel: "test-embed")
+        let embedded = try #require(try await fixture.database.embeddingCoverage(indexIdentifier: identifier).values.map(\.embeddedChunkCount).max())
 
         let script = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -423,13 +428,14 @@ struct IndexDiagnosticsScriptTests {
             .appendingPathComponent("scripts/index-diagnostics.sh")
         let output = try runProcess(
             "/bin/bash",
-            [script.path, "--db", fixture.databaseURL.path, "--identifier", "test-embed"]
+            // No --identifier: the script reads the one the pass recorded.
+            [script.path, "--db", fixture.databaseURL.path]
         )
 
         #expect(embedded == 5 || embedded == 7)
         #expect(output.contains("read-only"))
         #expect(!output.contains("temporary backup copy"))
-        #expect(output.contains("test-embed"))
+        #expect(output.contains("current index identifier: \(identifier)"))
         #expect(output.contains("ollama unreachable"))
         // Overall coverage: 5 or 7 of the 12 live chunks.
         #expect(output.contains(String(format: "%.1f%%", 100.0 * Double(embedded) / 12.0)))

@@ -49,7 +49,11 @@ struct SourceLibraryStoreInitialSyncTests {
         #expect(record.status == .ready)
         #expect(jobs.count == 2)
         #expect(jobs.allSatisfy { $0.state == .completed })
-        #expect(try await database.nearest(to: [0.25, 0.75], limit: 1).count == 1)
+        #expect(try await database.nearest(
+            to: [0.25, 0.75],
+            indexIdentifier: EmbeddingIndex.currentIdentifier(embeddingModel: "test-embed"),
+            limit: 1
+        ).count == 1)
     }
 }
 

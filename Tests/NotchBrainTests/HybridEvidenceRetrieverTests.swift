@@ -163,7 +163,7 @@ final class HybridEvidenceRetrieverTests: XCTestCase {
         try await database.save(source: source)
         let document = StoredDocument(sourceID: source.id, externalID: path, title: title, text: text, sourceLabel: source.displayName, modifiedAt: .now, metadata: ["path": path])
         let chunk = StoredChunk(documentID: document.id, sourceID: source.id, text: text, startOffset: 0, endOffset: text.utf16.count)
-        try await database.replace(document: document, chunks: [chunk], embeddings: [StoredEmbedding(chunkID: chunk.id, vector: vector, indexIdentifier: "test-embed")])
+        try await database.replace(document: document, chunks: [chunk], embeddings: [StoredEmbedding(chunkID: chunk.id, vector: vector, indexIdentifier: EmbeddingIndex.currentIdentifier(embeddingModel: "test-embed"))])
         return chunk
     }
 

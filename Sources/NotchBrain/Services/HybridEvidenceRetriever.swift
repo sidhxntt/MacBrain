@@ -30,12 +30,19 @@ actor HybridEvidenceRetriever {
         let semantic: [StoredChunk]
         do {
             guard let provider else { throw LexicalOnlySearchError() }
-            let embeddings = try await provider.embeddings(model: embeddingModel, input: [normalized])
-            semantic = try await database.nearestChunks(
+            // The question is embedded as typed (the punctuation-free form is
+            // for keyword search) with the model's query prefix, and compared
+            // only with vectors stored under the current index identifier.
+            let embeddings = try await provider.embeddings(
+                model: embeddingModel,
+                input: [EmbeddingModelConfiguration.resolve(embeddingModel).queryInput(query.collapsedWhitespace)]
+            )
+            semantic = try await database.nearestChunkMatches(
                 to: embeddings.first?.values ?? [],
+                indexIdentifier: EmbeddingIndex.currentIdentifier(embeddingModel: embeddingModel),
                 limit: candidateLimit,
                 sourceIDs: sourceIDs
-            )
+            ).map(\.chunk)
         } catch {
             semantic = []
         }
@@ -149,5 +156,9 @@ private struct Candidate: Sendable {
 private extension String {
     var normalizedRetrievalQuery: String {
         split { !$0.isLetter && !$0.isNumber }.map(String.init).joined(separator: " ")
+    }
+
+    var collapsedWhitespace: String {
+        split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 }

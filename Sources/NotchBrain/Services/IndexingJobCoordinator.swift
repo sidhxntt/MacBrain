@@ -133,6 +133,11 @@ actor IndexingJobCoordinator {
         }
         var embeddingIsHalted = request.embeddingModel.isEmpty || embeddingResumeNotBefore != nil
 
+        if !request.embeddingModel.isEmpty,
+           (try? await database.metadata(EmbeddingIndex.metadataKey)) != indexIdentifier {
+            try? await database.setMetadata(EmbeddingIndex.metadataKey, value: indexIdentifier)
+        }
+
         if !embeddingIsHalted,
            let queued = try? await database.queueEmbeddingBackfill(
                indexIdentifier: indexIdentifier,
@@ -193,6 +198,7 @@ actor IndexingJobCoordinator {
         job.updatedAt = now()
         guard await checkpoint(job) else { return .finished }
 
+        let inputConfiguration = EmbeddingModelConfiguration.resolve(embeddingModel)
         var cursor: UUID?
         var embeddedCount = 0
         var abandonedChunkCount = 0
@@ -222,7 +228,12 @@ actor IndexingJobCoordinator {
             guard let lastItem = batch.last else { break }
 
             do {
-                let vectors = try await provider.embeddings(model: embeddingModel, input: batch.map(\.text))
+                // Each chunk is embedded with the model's document prefix and a
+                // one-line header (title, date, kind of source).
+                let vectors = try await provider.embeddings(
+                    model: embeddingModel,
+                    input: batch.map(inputConfiguration.documentInput(for:))
+                )
                 guard vectors.count == batch.count, vectors.allSatisfy({ !$0.values.isEmpty }) else {
                     throw IncompleteEmbeddingBatch()
                 }

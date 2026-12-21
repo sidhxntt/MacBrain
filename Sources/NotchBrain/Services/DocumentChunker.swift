@@ -22,7 +22,8 @@ struct DocumentChunker: Sendable {
     func chunks(for document: StoredDocument) -> [StoredChunk] {
         let utf16 = Array(document.text.utf16)
         let length = utf16.count
-        guard length > 0 else { return [] }
+        // Whitespace alone holds nothing to retrieve, whatever its length.
+        guard utf16.contains(where: { !Self.isWhitespace($0) }) else { return [] }
 
         // One prefix table lets every chunk resolve its line numbers in
         // constant time, so large files stay linear during connector indexing.
@@ -115,6 +116,9 @@ struct DocumentChunker: Sendable {
         // Keeping the overlap below the minimum fill guarantees every chunk
         // adds text the previous one did not have.
         let overlap = min(overlapUTF16Length, minimumFill - 1)
+        // Indentation shorter than the minimum fill can never crowd the text
+        // it belongs to out of its own chunk.
+        let maximumIndentation = min(64, minimumFill - 1)
 
         var ranges: [Range<Int>] = []
         // Where the next chunk may begin: the previous cut, or earlier when the
@@ -123,11 +127,9 @@ struct DocumentChunker: Sendable {
         while true {
             var start = earliestStart
             while start < length, Self.isWhitespace(utf16[start]) { start += 1 }
+            // Nothing but whitespace is left; it is never a chunk of its own.
             guard start < length else { break }
-            // Keep the indentation of the first line; in code it carries meaning.
-            while start > earliestStart, utf16[start - 1] == Unit.space || utf16[start - 1] == Unit.tab {
-                start -= 1
-            }
+            start = Self.indentationStart(in: utf16, before: start, notBefore: earliestStart, limit: maximumIndentation)
 
             let remaining = length - start
             if remaining <= maximumUTF16Length {
@@ -210,6 +212,25 @@ struct DocumentChunker: Sendable {
         // through an unbroken run of characters needs a raw overlap.
         if isWhitespace(utf16[cut - 1]) { return cut }
         return UTF16.isTrailSurrogate(utf16[earliest]) ? earliest + 1 : earliest
+    }
+
+    /// The start of the line holding `content` when only a short run of
+    /// spaces and tabs separates the two: indentation, which carries meaning
+    /// in code and is kept. Anything else is padding, and the chunk starts at
+    /// its text. The scan is bounded so a huge run of spaces costs nothing.
+    private static func indentationStart(
+        in utf16: [UInt16],
+        before content: Int,
+        notBefore earliestStart: Int,
+        limit: Int
+    ) -> Int {
+        var start = content
+        while start > earliestStart, content - start < limit,
+              utf16[start - 1] == Unit.space || utf16[start - 1] == Unit.tab {
+            start -= 1
+        }
+        let isLineStart = start == 0 || utf16[start - 1] == Unit.lineFeed
+        return isLineStart ? start : content
     }
 
     private func appendTrimmingEnd(_ range: Range<Int>, in utf16: [UInt16], to ranges: inout [Range<Int>]) {

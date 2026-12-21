@@ -16,7 +16,11 @@ struct ChunkerUpgradeTests {
         let database = try NotchBrainDatabase(url: fixture.databaseURL)
         try await database.migrate()
 
-        #expect(await database.schemaVersion == NotchBrainDatabase.currentSchemaVersion)
+        // Migration 15 is this upgrade; later migrations may follow it.
+        #expect(await database.schemaVersion >= 15)
+        #expect(try fixture.scalar("SELECT COUNT(*) FROM schema_migrations WHERE version = 15") == 1)
+        #expect(try fixture.scalar("SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH 'title:planning'")
+            == legacy.longDocumentChunkIDs.count)
         // The old fixed-window chunks are still there, verified and searchable
         // through the new index, including by word forms the old one missed.
         let health = try #require(await database.verifiedIndexHealth(sourceID: fixture.sourceID))
@@ -113,6 +117,34 @@ struct ChunkerUpgradeTests {
         #expect(try await database.verifiedIndexHealth(sourceID: fixture.sourceID) != nil)
         #expect(try await database.searchChunks(matching: "TAIL-MARKER-88").count == 1)
         #expect(try await database.sourceIDsWithOutdatedChunks() == [fixture.sourceID])
+    }
+
+    @Test
+    func rechunkPagesThroughMoreDocumentsThanOnePageHolds() async throws {
+        let fixture = try ChunkerUpgradeFixture()
+        let database = try NotchBrainDatabase(url: fixture.databaseURL)
+        let documents = (1...1_100).map { index in
+            StoredDocument(
+                sourceID: fixture.sourceID,
+                externalID: "note-\(index)",
+                title: "Note \(index)",
+                text: "Short note number \(index).",
+                sourceLabel: "Apple Notes"
+            )
+        }
+        _ = try await database.commitSourceGeneration(record: fixture.record, documents: documents, health: fixture.health)
+        try fixture.execute("UPDATE documents SET chunker_version = 1")
+        #expect(try await database.sourceIDsWithOutdatedChunks() == [fixture.sourceID])
+
+        let committed = try await database.commitSourceGeneration(
+            record: fixture.record,
+            documents: documents,
+            health: fixture.health
+        )
+
+        #expect(try fixture.scalar("SELECT COUNT(*) FROM documents WHERE chunker_version != \(DocumentChunker.version)") == 0)
+        #expect(committed.chunkCount == 1_100)
+        #expect(try await database.verifiedIndexHealth(sourceID: fixture.sourceID) == committed)
     }
 
     @MainActor

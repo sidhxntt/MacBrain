@@ -239,6 +239,42 @@ final class DocumentChunkerTests: XCTestCase {
         XCTAssertLessThan(elapsed, .seconds(2))
     }
 
+    func testLongRunOfSpacesIsSkippedInLinearTime() {
+        for padding in [" ", "\t", " \t"] {
+            let document = makeDocument(
+                text: "header" + String(repeating: padding, count: 1_000_000 / padding.count) + "footer",
+                format: padding == " " ? nil : "swift"
+            )
+            let clock = ContinuousClock()
+            let startedAt = clock.now
+
+            let chunks = DocumentChunker().chunks(for: document)
+
+            XCTAssertEqual(chunks.map(\.text), ["header", "footer"])
+            XCTAssertLessThan(startedAt.duration(to: clock.now), .seconds(2))
+        }
+    }
+
+    func testIndentationIsKeptOnlyWhenItStartsALine() {
+        let filler = (1...8).map { "value\($0) = compute(\($0))" }.joined(separator: "\n")
+        let document = makeDocument(
+            text: "\(filler)\n\n    func indented() {\n        run()\n    }\n\(filler)\n",
+            format: "swift"
+        )
+
+        let chunks = DocumentChunker(maximumUTF16Length: 300, overlapUTF16Length: 0).chunks(for: document)
+
+        XCTAssertEqual(chunks.count, 2)
+        XCTAssertEqual(chunks.last?.text.hasPrefix("    func indented() {"), true)
+    }
+
+    func testWhitespaceOnlyDocumentsHaveNoChunks() {
+        for length in [0, 1, 40, 1_200, 1_201, 5_000] {
+            let text = String(repeating: " \n\t", count: length).prefix(length)
+            XCTAssertTrue(DocumentChunker().chunks(for: makeDocument(text: String(text))).isEmpty, "\(length)")
+        }
+    }
+
     func testEveryChunkIsBoundedAndNoTextIsLost() {
         var generator = SeededGenerator(state: 0x5EED)
         let fragments = [

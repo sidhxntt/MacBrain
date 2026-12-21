@@ -36,8 +36,11 @@ actor NotchBrainDatabase: VectorStore {
         try self.init(url: NotchBrainDatabase.defaultURL())
     }
 
-    init(url: URL) throws {
-        connection = try SQLiteConnection(url: url)
+    /// `installsLexicalRankFunction: false` leaves keyword ranking on SQLite's
+    /// built-in `bm25()`, the path taken when the function cannot be
+    /// installed. Tests use it to exercise that path.
+    init(url: URL, installsLexicalRankFunction: Bool = true) throws {
+        connection = try SQLiteConnection(url: url, installsLexicalRankFunction: installsLexicalRankFunction)
     }
 
     func migrate() throws {
@@ -736,8 +739,27 @@ actor NotchBrainDatabase: VectorStore {
             ranked = try rankedSearchRows(matching: expression, inSources: sourceBindings, limit: limit)
             chunksByRowID = try permittedChunks(searchRowIDs: ranked.map(\.rowID), sourceBindings: sourceBindings)
         }
-        let kept = ranked.filter { chunksByRowID[$0.rowID] != nil }.prefix(limit)
+        var kept = Array(ranked.filter { chunksByRowID[$0.rowID] != nil }.prefix(limit))
         guard !kept.isEmpty else { return [] }
+        // Chunks of one document often tie, for example when only its title
+        // matched. Tied chunks are returned in reading order, documents in
+        // the order the index holds them.
+        var firstRowIDByDocument: [UUID: Int] = [:]
+        for row in kept {
+            guard let documentID = chunksByRowID[row.rowID]?.documentID else { continue }
+            firstRowIDByDocument[documentID] = min(firstRowIDByDocument[documentID] ?? row.rowID, row.rowID)
+        }
+        var tieOrderByRowID: [Int: [Int]] = [:]
+        for row in kept {
+            guard let chunk = chunksByRowID[row.rowID] else { continue }
+            tieOrderByRowID[row.rowID] = [firstRowIDByDocument[chunk.documentID] ?? row.rowID, chunk.startOffset, row.rowID]
+        }
+        let tieOrder = tieOrderByRowID
+        kept.sort { first, second in
+            first.score != second.score
+                ? first.score > second.score
+                : (tieOrder[first.rowID] ?? []).lexicographicallyPrecedes(tieOrder[second.rowID] ?? [])
+        }
 
         var columnsByRowID: [Int: LexicalColumnMatches] = [:]
         if connection.hasLexicalRankFunction {
@@ -760,6 +782,7 @@ actor NotchBrainDatabase: VectorStore {
             return LexicalChunkMatch(
                 chunk: chunk,
                 bm25: max(0, row.score),
+                scorer: connection.hasLexicalRankFunction ? .bm25f : .builtInBM25,
                 queryTermCount: terms.count,
                 matchedAllTerms: requiringAllTerms || columns?.matchedTerms == terms.count,
                 columns: columns
@@ -1315,23 +1338,24 @@ actor NotchBrainDatabase: VectorStore {
         }
         while true {
             // Each pass marks its documents current, so the same query pages
-            // through the source without holding every body in memory. The
-            // two ranges keep it on `documents_chunker_version_index`: a
-            // commit with nothing outdated costs one index probe.
-            let rows = try connection.rows(
+            // through the source. The two ranges keep it on
+            // `documents_chunker_version_index`: a commit with nothing
+            // outdated costs one index probe. Only identifiers are paged;
+            // bodies are loaded one at a time, since a single file can be
+            // megabytes.
+            let documentIDs = try connection.rows(
                 """
-                SELECT id, source_id, external_id, title, text, source_label, content_hash,
-                       created_at, modified_at, is_deleted, metadata
+                SELECT id
                 FROM documents
                 WHERE source_id = ?1 AND (chunker_version < ?2 OR chunker_version > ?2)
-                LIMIT 200
+                LIMIT 500
                 """,
                 [.text(sourceID.uuidString), .integer(DocumentChunker.version)]
-            )
-            guard !rows.isEmpty else { return }
-            for row in rows {
-                let document = try StoredDocument(row: row)
-                let documentID: [SQLiteValue] = [.text(document.id.uuidString)]
+            ).map { try $0.uuid("id") }
+            guard !documentIDs.isEmpty else { return }
+            for id in documentIDs {
+                let documentID: [SQLiteValue] = [.text(id.uuidString)]
+                guard let document = try document(id: id) else { continue }
                 let chunks = chunker.chunks(for: document)
                 let existingChunkIDs = try connection.rows(
                     "SELECT id FROM chunks WHERE document_id = ?",
@@ -1624,7 +1648,7 @@ private final class SQLiteConnection: @unchecked Sendable {
     /// Whether `LexicalRankFunction` is installed on this connection.
     private(set) var hasLexicalRankFunction = false
 
-    init(url: URL) throws {
+    init(url: URL, installsLexicalRankFunction: Bool) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         var database: OpaquePointer?
         guard sqlite3_open_v2(url.path, &database, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK, let database else {
@@ -1639,7 +1663,15 @@ private final class SQLiteConnection: @unchecked Sendable {
         }
         try execute("PRAGMA foreign_keys = ON")
         try execute("PRAGMA journal_mode = WAL")
-        hasLexicalRankFunction = LexicalRankFunction.register(on: database)
+        if installsLexicalRankFunction {
+            hasLexicalRankFunction = LexicalRankFunction.register(on: database)
+            if !hasLexicalRankFunction {
+                // Search still works, ranked by the built-in bm25(); this
+                // line is how anyone finds out the ranking is the weaker one.
+                Logger(subsystem: "com.macbrain.app", category: "connector-index")
+                    .error("Keyword ranking function could not be installed; falling back to built-in bm25")
+            }
+        }
     }
 
     deinit { sqlite3_close(handle) }

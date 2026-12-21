@@ -11,35 +11,50 @@ struct LexicalIndexFields: Equatable, Sendable {
     /// Metadata whose values name people, places and containers. Keys that
     /// hold identifiers, dates, flags or paths are deliberately absent.
     static let metadataValueKeys = [
-        "sender", "senderOrHandle", "recipients", "attendees", "location",
-        "folder", "mailbox", "list", "calendar", "chat", "author",
+        "sender", "senderOrHandle", "recipients", "attendees", "participants", "location",
+        "folder", "mailbox", "list", "calendar", "chatName", "author",
     ]
 
     init(chunkText: String, documentTitle: String, metadata: [String: String]) {
-        var title = documentTitle
-        // People ask for files by name, and a file's title is often its first
-        // heading. The path below the source root is indexed with the title;
-        // the absolute path, shared by every file, is not.
-        if let relativePath = metadata["relativePath"], !relativePath.isEmpty,
-           title.range(of: relativePath, options: .caseInsensitive) == nil {
-            title += "\n" + relativePath
-        }
-        self.title = title
-        body = chunkText
-
-        var values = Self.metadataValueKeys.compactMap { key -> String? in
+        func value(_ key: String) -> String? {
             guard let value = metadata[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !value.isEmpty else { return nil }
             return value
         }
-        if let host = metadata["url"].flatMap(Self.host(of:)) {
+        var title = documentTitle
+        var values = Self.metadataValueKeys.compactMap(value)
+        // Messages names an unnamed conversation "chat" plus digits, or by
+        // phone number. Only a name someone would search for is indexed.
+        if let chat = value("chat"), Self.isDisplayName(chat) {
+            values.append(chat)
+        }
+        if let host = value("url").flatMap(Self.host(of:)) {
             values.append(host)
         }
+        // People ask for files by name, and a file's title is often its first
+        // heading, so the file name counts as title. Its folders and
+        // extension are shared with many other files and count as metadata.
+        // The absolute path, shared by every file of a source, is not indexed.
+        if let relativePath = value("relativePath") as NSString? {
+            let fileName = (relativePath.lastPathComponent as NSString).deletingPathExtension
+            if !fileName.isEmpty, title.range(of: fileName, options: .caseInsensitive) == nil {
+                title += "\n" + fileName
+            }
+            values.append(contentsOf: [relativePath.deletingLastPathComponent, relativePath.pathExtension]
+                .filter { !$0.isEmpty })
+        }
+        self.title = title
+        body = chunkText
         meta = values.joined(separator: "\n")
     }
 
     init(chunk: StoredChunk, document: StoredDocument) {
         self.init(chunkText: chunk.text, documentTitle: document.title, metadata: document.metadata)
+    }
+
+    private static func isDisplayName(_ chat: String) -> Bool {
+        chat.contains(where: \.isLetter)
+            && chat.range(of: #"^(\w+;[-+];)?chat\d+$"#, options: [.regularExpression, .caseInsensitive]) == nil
     }
 
     private static func host(of value: String) -> String? {
@@ -101,19 +116,30 @@ struct LexicalColumnMatches: Equatable, Sendable {
     let matchedTerms: Int
 }
 
+/// The function that produced a match's score. Scores from different scorers
+/// are on different scales and must not be compared or fused as one.
+enum LexicalScorer: String, Equatable, Sendable {
+    /// `LexicalRankFunction`, the field-weighted BM25 this app installs.
+    case bm25f
+    /// SQLite's `bm25()` with column weights, used only when the app's
+    /// function could not be installed on the connection.
+    case builtInBM25
+}
+
 /// One keyword-search hit with the evidence behind its rank.
 struct LexicalChunkMatch: Equatable, Sendable {
     let chunk: StoredChunk
-    /// Field-weighted BM25 of the chunk for the query; zero or greater, higher
+    /// The chunk's score for the query from `scorer`; zero or greater, higher
     /// is better. The same chunk scores the same whether it was found by the
     /// all-terms pass or the any-term pass, so scores are comparable across
     /// one result list. They are not comparable across different queries.
     let bm25: Double
+    /// Which function computed `bm25`. One result list has one scorer.
+    let scorer: LexicalScorer
     /// Number of significant terms in the query.
     let queryTermCount: Int
     /// Whether the chunk contains every query term.
     let matchedAllTerms: Bool
-    /// `nil` when the database could not install its ranking function and
-    /// fell back to SQLite's built-in `bm25()`.
+    /// Available with `LexicalScorer.bm25f` only.
     let columns: LexicalColumnMatches?
 }

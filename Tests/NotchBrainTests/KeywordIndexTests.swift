@@ -29,21 +29,44 @@ struct KeywordIndexTests {
     }
 
     @Test
-    func titleColumnCarriesThePathBelowTheSourceRootOnly() {
+    func fileNameCountsAsTitleAndItsFoldersAndExtensionAsMetadata() {
         let fields = LexicalIndexFields(
             chunkText: "body",
-            documentTitle: "Launch plan",
-            metadata: ["path": "/Users/alex/Vault/plans/launch.md", "relativePath": "plans/launch.md", "format": "md"]
+            documentTitle: "Q3 planning",
+            metadata: ["path": "/Users/alex/Vault/plans/q3/launch.md", "relativePath": "plans/q3/launch.md", "format": "md"]
         )
         let alreadyNamed = LexicalIndexFields(
             chunkText: "body",
             documentTitle: "private-brief.txt",
             metadata: ["relativePath": "private-brief.txt"]
         )
+        let noExtension = LexicalIndexFields(
+            chunkText: "body",
+            documentTitle: "Build rules",
+            metadata: ["relativePath": "Makefile"]
+        )
 
-        #expect(fields.title == "Launch plan\nplans/launch.md")
-        #expect(fields.meta.isEmpty)
+        #expect(fields.title == "Q3 planning\nlaunch")
+        #expect(fields.meta == "plans/q3\nmd")
         #expect(alreadyNamed.title == "private-brief.txt")
+        #expect(alreadyNamed.meta == "txt")
+        #expect(noExtension.title == "Build rules\nMakefile")
+        #expect(noExtension.meta.isEmpty)
+    }
+
+    @Test
+    func chatIsIndexedOnlyWhenItIsAName() {
+        func meta(_ metadata: [String: String]) -> String {
+            LexicalIndexFields(chunkText: "hi", documentTitle: "Message", metadata: metadata).meta
+        }
+
+        for identifier in ["chat248163264128", "iMessage;+;chat99887766", "+1 (555) 010-2030", "15550102030", ""] {
+            #expect(meta(["chat": identifier]).isEmpty, "\(identifier)")
+        }
+        #expect(meta(["chat": "Family Group"]) == "Family Group")
+        #expect(meta(["chat": "riya@example.org"]) == "riya@example.org")
+        #expect(meta(["chat": "chat248163264128", "chatName": "Climbing crew", "participants": "Riya Rao, Nila Quill"])
+            == "Riya Rao, Nila Quill\nClimbing crew")
     }
 
     // MARK: - Query expression
@@ -279,6 +302,129 @@ struct KeywordIndexTests {
     }
 
     @Test
+    func fileNameOutranksFolderNameWhichOutranksBodyMention() async throws {
+        let fixture = try KeywordIndexFixture()
+        try await fixture.index([
+            fixture.document("body", title: "Status", text: "The orbit review is on Friday."),
+            fixture.document("folder", title: "Overview", text: "Nothing to report.", metadata: ["relativePath": "orbit/readme.md"]),
+            fixture.document("file", title: "Heading", text: "Nothing to add.", metadata: ["relativePath": "notes/orbit.md"]),
+        ])
+
+        let matches = try await fixture.database.searchLexicalChunks(matching: "orbit")
+        let byName = try await fixture.database.searchLexicalChunks(matching: "orbit.md")
+
+        #expect(matches.map(\.chunk.text) == ["Nothing to add.", "Nothing to report.", "The orbit review is on Friday."])
+        #expect(matches.map(\.columns?.titleTerms) == [1, 0, 0])
+        #expect(matches.map(\.columns?.metaTerms) == [0, 1, 0])
+        #expect(byName.first?.chunk.text == "Nothing to add.")
+        #expect(byName.first?.matchedAllTerms == true)
+    }
+
+    @Test
+    func tiedChunksOfOneDocumentComeBackInReadingOrder() async throws {
+        let fixture = try KeywordIndexFixture()
+        try await fixture.database.save(source: StoredSource(id: fixture.sourceID, kind: "folder", displayName: "Vault"))
+        let document = fixture.document("manual", title: "Zephyr manual", text: "one two three four")
+        // Stored last-to-first, so index order is the reverse of reading order.
+        let chunks = [(12, "four"), (8, "three"), (4, "two"), (0, "one")].map { offset, text in
+            StoredChunk(
+                documentID: document.id,
+                sourceID: fixture.sourceID,
+                text: text,
+                startOffset: offset,
+                endOffset: offset + text.utf16.count
+            )
+        }
+        try await fixture.database.replace(document: document, chunks: chunks, embeddings: [])
+
+        let matches = try await fixture.database.searchLexicalChunks(matching: "zephyr")
+
+        #expect(Set(matches.map(\.bm25)).count == 1)
+        #expect(matches.map(\.chunk.text) == ["one", "two", "three", "four"])
+    }
+
+    // MARK: - Unusual input
+
+    @Test
+    func querySyntaxIsTreatedAsText() async throws {
+        let fixture = try KeywordIndexFixture()
+        try await fixture.index([
+            fixture.document("a", title: "Aurora", text: "Aurora budget notes."),
+            fixture.document("b", title: "Lunch", text: "Menu for Friday."),
+        ])
+
+        let hostile = [
+            "\"aurora", "aurora\"", "'aurora'", "title:aurora", "{title body}: aurora", "aurora*", "^aurora",
+            "-aurora", "NOT aurora", "aurora AND", "OR aurora OR", "NEAR(aurora budget, 2)", "(aurora", "aurora)",
+            "aurora\" OR \"1\"=\"1", "aurora; DROP TABLE chunks_fts;--", "chunk_id:aurora", "aurora + budget",
+        ]
+        for query in hostile {
+            let matches = try await fixture.database.searchLexicalChunks(matching: query)
+            #expect(matches.map(\.chunk.text) == ["Aurora budget notes."], "\(query)")
+        }
+        for query in ["", " ", "*", "()", "\"", "\"\"", "\"\"\"", "-", ":", "🚀", "AND OR NOT"] {
+            #expect(try await fixture.database.searchLexicalChunks(matching: query).isEmpty, "\(query)")
+        }
+        #expect(try await fixture.database.searchChunks(matching: "\"aurora NEAR(").count == 0)
+        #expect(try await fixture.database.searchDocuments(matching: "title:aurora*").map(\.externalID) == ["a"])
+    }
+
+    @Test
+    func nonLatinTextAndEmojiAreSearchedWithoutErrors() async throws {
+        let fixture = try KeywordIndexFixture()
+        try await fixture.index([
+            fixture.document("jp", title: "旅行メモ", text: "東京 旅行 の 予定 🚀 launch"),
+            fixture.document("ru", title: "Заметка", text: "Встреча в Москве завтра."),
+            fixture.document("emoji", title: "Party 🎉", text: "🎉🎉🎉"),
+        ])
+
+        #expect(try await fixture.database.searchLexicalChunks(matching: "東京").map(\.chunk.documentID.uuidString).count == 1)
+        #expect(try await fixture.database.searchLexicalChunks(matching: "東京 旅行").first?.matchedAllTerms == true)
+        #expect(try await fixture.database.searchLexicalChunks(matching: "москве").count == 1)
+        #expect(try await fixture.database.searchLexicalChunks(matching: "🚀 launch").count == 1)
+        #expect(try await fixture.database.searchLexicalChunks(matching: "🎉").isEmpty)
+        #expect(try await fixture.database.searchLexicalChunks(matching: "party 🎉").count == 1)
+        #expect(try await fixture.database.searchLexicalChunks(matching: "大阪").isEmpty)
+    }
+
+    // MARK: - Built-in ranking fallback
+
+    @Test
+    func searchFallsBackToBuiltInRankingWhenTheFunctionIsNotInstalled() async throws {
+        let fixture = try KeywordIndexFixture(installsLexicalRankFunction: false)
+        try await fixture.index([
+            fixture.document("body", title: "Status", text: "Zephyr came up once in the meeting."),
+            fixture.document("title", title: "Zephyr", text: "Nothing else to report today."),
+            fixture.document("both", title: "Weekly sync", text: "We reviewed the zephyr budget together."),
+            fixture.document("budget", title: "Budget", text: "The budget template."),
+        ])
+
+        let single = try await fixture.database.searchLexicalChunks(matching: "zephyr")
+        let double = try await fixture.database.searchLexicalChunks(matching: "zephyr budget")
+        let scoped = try await fixture.database.searchLexicalChunks(matching: "zephyr", sourceIDs: [UUID()])
+
+        #expect(single.count == 3)
+        #expect(single.first?.chunk.text == "Nothing else to report today.")
+        #expect(single.allSatisfy { $0.scorer == .builtInBM25 && $0.columns == nil && $0.bm25 >= 0 })
+        #expect(single.map(\.bm25) == single.map(\.bm25).sorted(by: >))
+        #expect(double.first?.chunk.text == "We reviewed the zephyr budget together.")
+        #expect(double.map(\.matchedAllTerms) == [true, false, false, false])
+        #expect(scoped.isEmpty)
+        #expect(try await fixture.database.searchDocuments(matching: "zephyr budget").first?.externalID == "both")
+    }
+
+    @Test
+    func matchesNameTheScorerThatProducedThem() async throws {
+        let fixture = try KeywordIndexFixture()
+        try await fixture.index([fixture.document("a", title: "Aurora", text: "Aurora status.")])
+
+        let matches = try await fixture.database.searchLexicalChunks(matching: "aurora")
+
+        #expect(matches.map(\.scorer) == [.bm25f])
+        #expect(matches.first?.columns != nil)
+    }
+
+    @Test
     func emptyScopeAndStopWordOnlyQueriesReturnNothing() async throws {
         let fixture = try KeywordIndexFixture()
         try await fixture.index([fixture.document("a", title: "Aurora", text: "Aurora status.")])
@@ -294,11 +440,12 @@ private struct KeywordIndexFixture {
     let sourceID = UUID()
     let database: NotchBrainDatabase
 
-    init() throws {
+    init(installsLexicalRankFunction: Bool = true) throws {
         database = try NotchBrainDatabase(
             url: FileManager.default.temporaryDirectory
                 .appendingPathComponent("notchbrain-keyword-index-" + UUID().uuidString, isDirectory: true)
-                .appendingPathComponent("macbrain.sqlite")
+                .appendingPathComponent("macbrain.sqlite"),
+            installsLexicalRankFunction: installsLexicalRankFunction
         )
     }
 

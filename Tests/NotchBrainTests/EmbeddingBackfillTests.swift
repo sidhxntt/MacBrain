@@ -1008,14 +1008,14 @@ struct EmbeddingIndexMigrationTests {
         let database = try NotchBrainDatabase(url: databaseURL)
         try await database.migrate()
 
-        // Migrations 14, 15 and 23 all ran, in that order, and left their
+        // Migrations 14, 15, 23 and 24 all ran, in that order, and left their
         // indexes, column, keyword index and table behind.
         #expect(await database.schemaVersion == NotchBrainDatabase.currentSchemaVersion)
-        #expect(NotchBrainDatabase.currentSchemaVersion == 23)
+        #expect(NotchBrainDatabase.currentSchemaVersion == 24)
         let after = try runProcess("/usr/bin/sqlite3", ["-readonly", databaseURL.path, """
             SELECT group_concat(version, ',') FROM (SELECT version FROM schema_migrations WHERE version > 13 ORDER BY applied_at, version);
             """ + addedByLaterMigrations])
-        #expect(after.split(separator: "\n").map(String.init) == ["14,15,23", "6", "1", "3"])
+        #expect(after.split(separator: "\n").map(String.init) == ["14,15,23,24", "6", "1", "3"])
 
         // Keyword search works on the rebuilt index, including by a word form
         // only the new stemming index matches.

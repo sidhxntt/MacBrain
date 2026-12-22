@@ -301,8 +301,10 @@ struct CalendarConnector: SourceConnector {
         let now = now()
         var seenOccurrences = Set<OccurrenceKey>()
         var events: [CalendarEventSnapshot] = []
-        for slice in window.slices(around: now, calendar: calendar) {
+        let slices = window.slices(around: now, calendar: calendar)
+        for (index, slice) in slices.enumerated() {
             try Task.checkCancellation()
+            SyncHeartbeat.beat(SyncProgress(activity: "Reading calendar", completed: index, total: slices.count))
             // An event that spans a slice boundary is returned by both slices.
             for event in store.events(in: slice)
             where seenOccurrences.insert(OccurrenceKey(event)).inserted {

@@ -235,6 +235,8 @@ struct LocalSQLiteRow {
 /// An open database handed to the body of `LocalSQLiteAccess.withDatabase`.
 /// Valid only for the duration of that call.
 struct LocalSQLiteConnection {
+    static let heartbeatRowInterval = 500
+
     fileprivate let handle: OpaquePointer
 
     /// Runs `query` and calls `body` once per result row. SQLite failures are
@@ -248,10 +250,18 @@ struct LocalSQLiteConnection {
         }
         defer { sqlite3_finalize(statement) }
 
+        // A large library is read for minutes. One beat per query and per
+        // page of rows tells the sync watchdog the read is alive.
+        SyncHeartbeat.beat()
+        var rowCount = 0
         let row = LocalSQLiteRow(statement: statement)
         while true {
             switch sqlite3_step(statement) {
             case SQLITE_ROW:
+                rowCount += 1
+                if rowCount.isMultiple(of: Self.heartbeatRowInterval) {
+                    SyncHeartbeat.beat()
+                }
                 try body(row)
             case SQLITE_DONE:
                 return

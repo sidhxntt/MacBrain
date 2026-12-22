@@ -337,6 +337,12 @@ final class SourceLibraryStore: ObservableObject {
                 try await operation()
                 // A manual sync or resume commits a generation too.
                 self.startBackgroundIndexing()
+            } catch is PreviousSyncStillStopping {
+                // Not a problem with the source: its earlier sync is still
+                // unwinding, and the next refresh tries again.
+                if let record = await self.record(id: recordID) {
+                    self.appendActivity(for: record, state: .syncing, detail: Self.previousSyncStillStoppingDetail)
+                }
             } catch {
                 self.alertMessage = error.localizedDescription
                 if let record = await self.record(id: recordID) {
@@ -400,20 +406,45 @@ final class SourceLibraryStore: ObservableObject {
     }
 
     private func startAutomaticRefreshAfterRecovery() async {
-        await coordinator.recoverInterruptedSyncs()
-        guard !Task.isCancelled else { return }
+        // The refresh loop starts before recovery, not after it. Recovery can
+        // run a first index of a large folder for many minutes, and the other
+        // sources' refreshes must not wait for that. The loop's first tick is
+        // one interval away, and the coordinator joins a sync that is already
+        // running instead of starting a second one.
+        await refreshSchedulerInstance().start()
+        // For the same reason recovery runs beside the rest of launch: the
+        // sources it is not touching are resynced and embedded meanwhile.
+        async let recovery: Void = recoverInterruptedSyncsShowingProgress()
         await reload()
         // After an update that changes how documents are split, resync first:
         // embedding chunks that are about to be replaced would be wasted.
         await refreshSourcesWithOutdatedChunks()
+        if !Task.isCancelled {
+            // Launch backfill: embed whatever earlier runs, or the resync above,
+            // left without a current vector. It runs beside the refresh loop
+            // instead of delaying it.
+            startBackgroundIndexing()
+            await retryAuthorizationNeededSources()
+        }
+        await recovery
         guard !Task.isCancelled else { return }
-        // Launch backfill: embed whatever earlier runs, or the resync above,
-        // left without a current vector. It runs beside the refresh loop
-        // instead of delaying it.
+        await reload()
+        // Whatever recovery committed has no vectors yet.
         startBackgroundIndexing()
-        await retryAuthorizationNeededSources()
-        guard !Task.isCancelled else { return }
-        await refreshSchedulerInstance().start()
+    }
+
+    private func recoverInterruptedSyncsShowingProgress() async {
+        // No view action started recovery, so nothing else would reload the
+        // list to show its progress.
+        let progressReload = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled else { return }
+                await self?.reload()
+            }
+        }
+        await coordinator.recoverInterruptedSyncs()
+        progressReload.cancel()
     }
 
     /// After an update that changes how documents are split, resync the
@@ -454,6 +485,11 @@ final class SourceLibraryStore: ObservableObject {
         case .started(let sourceID):
             guard let record = await record(id: sourceID) else { return }
             syncingRecordIDs.insert(sourceID)
+            // Keeps the list's progress line current until this source's
+            // `.succeeded` or `.failed` event removes it from `syncingRecordIDs`.
+            Task { [weak self] in
+                await self?.refreshWhileSyncing(recordID: sourceID)
+            }
             appendActivity(for: record, state: .syncing, detail: "Background refresh started")
             if let index = records.firstIndex(where: { $0.id == sourceID }) {
                 records[index].status = .syncing
@@ -477,6 +513,11 @@ final class SourceLibraryStore: ObservableObject {
                 ? "Authorization required"
                 : "Refresh needs attention"
             appendActivity(for: record, state: .needsAttention, detail: detail)
+        case .stillStoppingPreviousSync(let sourceID):
+            syncingRecordIDs.remove(sourceID)
+            await reload()
+            guard let record = records.first(where: { $0.id == sourceID }) else { return }
+            appendActivity(for: record, state: .syncing, detail: Self.previousSyncStillStoppingDetail)
         case .stopped:
             syncingRecordIDs.removeAll()
             nextAutomaticRefresh = nil
@@ -594,6 +635,8 @@ final class SourceLibraryStore: ObservableObject {
         }
         return "Refresh needs attention"
     }
+
+    static let previousSyncStillStoppingDetail = "Still finishing the previous sync · will try again"
 
     private func appendActivity(
         for record: ConnectorRecord,

@@ -42,6 +42,14 @@ actor LocalSourceRepository {
     /// and health row commit together. Keep that verified snapshot in memory
     /// so questions never queue behind a new generation that is still writing.
     private var verifiedIndexHealthCache: [UUID: ConnectorIndexHealth] = [:]
+    /// Every `source_index_state` row, searchable or not, as the database
+    /// holds it. With the records in `snapshot` it is everything
+    /// `currentSourceRevision()` reads, so the question path never waits on
+    /// the database for it.
+    private var persistedIndexHealth: [UUID: ConnectorIndexHealth] = [:]
+    /// Sources whose next sync must commit through the full verified path
+    /// even if a scan finds nothing changed. See `invalidateIndexFormat(for:)`.
+    private var sourcesRequiringFullCommit = Set<UUID>()
     /// Batched connectors build their next generation in memory and publish it
     /// atomically only when the final batch succeeds. SQLite remains the live,
     /// queryable authority until that commit.
@@ -164,7 +172,8 @@ actor LocalSourceRepository {
         // documents and chunks. Reading those committed rows is sufficient at
         // launch; re-counting every source here can otherwise block the first
         // question behind a large connector refresh.
-        verifiedIndexHealthCache = try await database.allIndexHealth().filter {
+        persistedIndexHealth = try await database.allIndexHealth()
+        verifiedIndexHealthCache = persistedIndexHealth.filter {
             $0.value.isSearchable
         }
 
@@ -574,9 +583,11 @@ actor LocalSourceRepository {
             // Never restore in-memory state after a concurrent remove.
             try ensureSourceHasNotBeenRemoved(record.id)
             verifiedIndexHealthCache[record.id] = health
+            persistedIndexHealth[record.id] = health
         } else {
             transientIndexHealth[record.id] = health
         }
+        sourcesRequiringFullCommit.remove(record.id)
 
         var committedRecord = record
         committedRecord.documentCount = health.documentCount
@@ -626,6 +637,8 @@ actor LocalSourceRepository {
         // Actor reentrancy: a user can remove the source while SQLite commits.
         try ensureSourceHasNotBeenRemoved(record.id)
         verifiedIndexHealthCache[record.id] = health
+        persistedIndexHealth[record.id] = health
+        sourcesRequiringFullCommit.remove(record.id)
 
         var committedRecord = record
         committedRecord.documentCount = health.documentCount
@@ -637,6 +650,81 @@ actor LocalSourceRepository {
         pendingDocumentGenerations[record.id] = nil
         try persist()
         return health
+    }
+
+    /// Records a completed sync that found the source identical to its
+    /// verified generation, without touching that generation's documents.
+    ///
+    /// Only the record and the health row's sync time are written, in one
+    /// transaction. `lastVerifiedAt` keeps the time of the commit that
+    /// verified the index.
+    ///
+    /// Returns nil, and writes nothing, when the caller must commit normally:
+    /// the source has no verified generation in the database, its index
+    /// format was invalidated, or it still holds documents split by another
+    /// chunker version, which only a verified commit re-chunks.
+    func confirmUnchangedSourceGeneration(record: ConnectorRecord) async throws -> ConnectorIndexHealth? {
+        try ensureSourceHasNotBeenRemoved(record.id)
+        guard let database,
+              !sourcesRequiringFullCommit.contains(record.id),
+              var health = await verifiedIndexHealth(for: record.id),
+              try await database.outdatedChunkDocumentCount(sourceID: record.id) == 0 else {
+            return nil
+        }
+        health.lastSuccessfulSync = record.lastSuccessfulSync
+        health.lastError = record.lastError
+        var confirmedRecord = record
+        confirmedRecord.documentCount = health.documentCount
+        try await database.confirmUnchangedSourceGeneration(record: confirmedRecord, health: health)
+        // Actor reentrancy: a user can remove the source while SQLite writes.
+        try ensureSourceHasNotBeenRemoved(record.id)
+        verifiedIndexHealthCache[record.id] = health
+        persistedIndexHealth[record.id] = health
+        if let index = snapshot.records.firstIndex(where: { $0.id == record.id }) {
+            snapshot.records[index] = confirmedRecord
+        } else {
+            snapshot.records.append(confirmedRecord)
+        }
+        try persist()
+        return health
+    }
+
+    /// Whether the source holds documents split by another chunker version.
+    func hasOutdatedChunks(for sourceID: UUID) async -> Bool {
+        guard let database else { return false }
+        return ((try? await database.outdatedChunkDocumentCount(sourceID: sourceID)) ?? 0) > 0
+    }
+
+    /// The one way to say "what is indexed for this source was built by an
+    /// older index format": chunking today, embeddings or extraction later.
+    ///
+    /// The source's fingerprints are cleared, so its next scan reads every
+    /// item again and reports all of them as changed, which is what makes the
+    /// coordinator queue them for embedding and graph extraction again. Until
+    /// that sync commits, the "nothing changed" shortcut is refused.
+    ///
+    /// The verified generation is deliberately kept: search reads its
+    /// eligible sources from it, so the source keeps answering from its
+    /// previous index until the new one is committed.
+    ///
+    /// Call it between syncs of the source, as the coordinator does.
+    func invalidateIndexFormat(for sourceID: UUID) async throws {
+        sourcesRequiringFullCommit.insert(sourceID)
+        try await clearFileFingerprints(for: sourceID)
+    }
+
+    /// Forgets what earlier scans recorded about a source's items, so the next
+    /// scan reads each of them again.
+    func clearFileFingerprints(for sourceID: UUID) async throws {
+        try ensureSourceHasNotBeenRemoved(sourceID)
+        if let index = snapshot.records.firstIndex(where: { $0.id == sourceID }) {
+            snapshot.records[index].configuration.fileFingerprints = [:]
+        }
+        if let database {
+            try await database.clearFileFingerprints(sourceID: sourceID)
+        } else {
+            try persist()
+        }
     }
 
     func allRecords() -> [ConnectorRecord] {
@@ -666,6 +754,20 @@ actor LocalSourceRepository {
         if let database {
             try await database.save(connectorRecord: record)
         }
+    }
+
+    /// Updates the progress line of a syncing source in memory only.
+    ///
+    /// A long scan reports progress several times a second. `save` re-encodes
+    /// the whole record, including every file fingerprint, and queues behind
+    /// the database, so it is the wrong tool for that. Nothing is lost by not
+    /// persisting it: progress is meaningless after a relaunch.
+    func updateSyncProgress(id: UUID, to progress: String?) {
+        guard let index = snapshot.records.firstIndex(where: { $0.id == id }),
+              snapshot.records[index].status == .syncing else {
+            return
+        }
+        snapshot.records[index].syncProgress = progress
     }
 
     func replaceDocuments(for connectorID: UUID, with documents: [ConnectorDocument]) async throws -> Int {
@@ -848,6 +950,8 @@ actor LocalSourceRepository {
         removedRecordIDs.insert(id)
         transientIndexHealth[id] = nil
         verifiedIndexHealthCache[id] = nil
+        persistedIndexHealth[id] = nil
+        sourcesRequiringFullCommit.remove(id)
         pendingDocumentGenerations[id] = nil
         snapshot.records.removeAll { $0.id == id }
         snapshot.documents.removeAll { $0.connectorID == id }
@@ -998,37 +1102,23 @@ actor LocalSourceRepository {
         return snapshot.documents.filter { $0.connectorID == connectorID }.count
     }
 
+    /// Changes whenever what a question may read changes: a source's
+    /// access or status, or the content of a verified generation.
+    ///
+    /// Every question asks for it. Once the database is bootstrapped it is
+    /// computed from state already in memory, a handful of short strings per
+    /// source, so it neither grows with the size of a source nor queues behind
+    /// a commit that is holding the database.
     func currentSourceRevision() async -> String {
+        if database != nil, hasBootstrappedDatabase {
+            return Self.sourceRevision(
+                records: snapshot.records,
+                health: Array(persistedIndexHealth.values)
+            )
+        }
         if let database,
            let state = try? await database.sourceRevisionState() {
-            let accessMaterial = state.records
-                .sorted { $0.id.uuidString < $1.id.uuidString }
-                .map { record in
-                    [
-                        record.id.uuidString,
-                        record.kind.rawValue,
-                        record.status.rawValue,
-                        record.displayName,
-                        record.configuration.initialSyncCompleted.description,
-                    ].joined(separator: "|")
-                }
-                .joined(separator: "\n")
-            let indexMaterial = state.health
-                .sorted { $0.sourceID.uuidString < $1.sourceID.uuidString }
-                .map { health in
-                    [
-                        health.sourceID.uuidString,
-                        health.documentCount.description,
-                        health.chunkCount.description,
-                        health.contentRevision,
-                        health.initialSyncCompleted.description,
-                        health.isSearchable.description,
-                    ].joined(separator: "|")
-                }
-                .joined(separator: "\n")
-            return Self.revisionDigest(
-                "access\n\(accessMaterial)\nverified-index\n\(indexMaterial)"
-            )
+            return Self.sourceRevision(records: state.records, health: state.health)
         }
 
         let accessMaterial = snapshot.records
@@ -1140,6 +1230,40 @@ actor LocalSourceRepository {
                 metadata: $0.metadata
             )
         })
+    }
+
+    private static func sourceRevision(
+        records: [ConnectorRecord],
+        health: [ConnectorIndexHealth]
+    ) -> String {
+        let accessMaterial = records
+            .sorted { $0.id.uuidString < $1.id.uuidString }
+            .map { record in
+                [
+                    record.id.uuidString,
+                    record.kind.rawValue,
+                    record.status.rawValue,
+                    record.displayName,
+                    record.configuration.initialSyncCompleted.description,
+                ].joined(separator: "|")
+            }
+            .joined(separator: "\n")
+        let indexMaterial = health
+            .sorted { $0.sourceID.uuidString < $1.sourceID.uuidString }
+            .map { health in
+                [
+                    health.sourceID.uuidString,
+                    health.documentCount.description,
+                    health.chunkCount.description,
+                    health.contentRevision,
+                    health.initialSyncCompleted.description,
+                    health.isSearchable.description,
+                ].joined(separator: "|")
+            }
+            .joined(separator: "\n")
+        return revisionDigest(
+            "access\n\(accessMaterial)\nverified-index\n\(indexMaterial)"
+        )
     }
 
     private static func revisionDigest(_ material: String) -> String {

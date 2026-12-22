@@ -25,31 +25,73 @@ struct FileBackedSyncResult: Sendable {
 
 protocol FileBackedSourceConnector: SourceConnector {
     func scan(record: ConnectorRecord) async throws -> FileBackedSyncResult
+
+    /// True when the scan's fingerprints name, one per item, every document it
+    /// reports present, so a present document missing from the index means the
+    /// fingerprints are wrong. A connector that lists identifiers with no
+    /// document behind them on purpose (a budgeted scan listing items it has
+    /// not rebuilt yet) or keeps one packed sync state returns false.
+    var fingerprintsListEveryPresentDocument: Bool { get }
+}
+
+extension FileBackedSourceConnector {
+    var fingerprintsListEveryPresentDocument: Bool { false }
 }
 
 protocol AppleScriptExecuting: Sendable {
     func execute(_ source: String) async throws -> String
 }
 
-actor AppleScriptExecutor: AppleScriptExecuting {
+struct AppleScriptExecutor: AppleScriptExecuting {
+    private let runScript: @MainActor @Sendable (String) throws -> String
+
+    init(
+        runScript: @escaping @MainActor @Sendable (String) throws -> String = AppleScriptExecutor.runWithNSAppleScript
+    ) {
+        self.runScript = runScript
+    }
+
+    /// `NSAppleScript` is a main-thread-only class, so the script runs on the
+    /// main actor, one at a time, and the app does not handle events until it
+    /// returns. Callers therefore keep each script short: a connector that
+    /// reads a whole library asks for it a page at a time and lets the main
+    /// run loop turn between pages.
     func execute(_ source: String) async throws -> String {
-        try await MainActor.run {
-            var error: NSDictionary?
-            guard let script = NSAppleScript(source: source) else {
-                throw ConnectorError.failed("NotchBrain could not prepare the local Automation request.")
-            }
-            let result = script.executeAndReturnError(&error)
-            if error != nil {
-                let details =
-                    error?[NSAppleScript.errorMessage] as? String ?? "macOS Automation request failed."
-                let errorNumber = error?[NSAppleScript.errorNumber] as? Int
-                throw Self.connectorError(message: details, errorNumber: errorNumber)
-            }
-            return result.stringValue ?? ""
+        try Task.checkCancellation()
+        let runScript = self.runScript
+        return try await MainActor.run {
+            try runScript(source)
         }
     }
 
-    nonisolated static func connectorError(message: String, errorNumber: Int?) -> ConnectorError {
+    @MainActor
+    static func runWithNSAppleScript(_ source: String) throws -> String {
+        var error: NSDictionary?
+        guard let script = NSAppleScript(source: source) else {
+            throw ConnectorError.failed("NotchBrain could not prepare the local Automation request.")
+        }
+        let result = script.executeAndReturnError(&error)
+        if error != nil {
+            let details =
+                error?[NSAppleScript.errorMessage] as? String ?? "macOS Automation request failed."
+            let errorNumber = error?[NSAppleScript.errorNumber] as? Int
+            throw connectorError(message: details, errorNumber: errorNumber)
+        }
+        return result.stringValue ?? ""
+    }
+
+    static let applicationTimedOutMessage =
+        "The app did not respond to NotchBrain in time. Open it, dismiss any open dialogs, then sync again."
+    static let applicationUnavailableMessage =
+        "The app for this source is not available on this Mac. Make sure it is installed and can be opened, then sync again."
+
+    /// errAETimeout: the app accepted the request but did not answer in time.
+    private static let timeoutErrorNumber = -1712
+    /// procNotFound, connectionInvalid, and the Launch Services "application
+    /// not found" / "could not be launched" codes.
+    private static let applicationUnavailableErrorNumbers: Set<Int> = [-600, -609, -10810, -10814, -10827]
+
+    static func connectorError(message: String, errorNumber: Int?) -> ConnectorError {
         if errorNumber == -1743
             || message == "macOS Automation request failed."
             || message.localizedCaseInsensitiveContains("not authorized")
@@ -59,11 +101,33 @@ actor AppleScriptExecutor: AppleScriptExecuting {
                 "NotchBrain needs Automation permission to read this source. Open System Settings and allow access, then reauthorize."
             )
         }
+        if errorNumber == timeoutErrorNumber {
+            return .failed(applicationTimedOutMessage)
+        }
+        if let errorNumber, applicationUnavailableErrorNumbers.contains(errorNumber) {
+            return .sourceUnavailable(applicationUnavailableMessage)
+        }
         return .failed(message)
     }
 }
 
 struct AppleNotesConnector: SourceConnector {
+    /// Notes read per script. Each script blocks the main thread while it
+    /// runs, so this bounds how long the app is unresponsive at a time.
+    static let pageSize = 25
+    /// Seconds one Apple event of the listing script may take before the
+    /// script gives up, instead of AppleScript's default two minutes on the
+    /// main thread. The listing asks for every note identifier of a folder in
+    /// one event, so it gets longer than a page.
+    static let listingRequestTimeout = 30
+    /// Seconds one Apple event of a page script may take. A page sends a few
+    /// small events per note, so a Notes that has stopped answering holds the
+    /// main thread for at most this long per event.
+    static let pageRequestTimeout = 15
+
+    static let unreadableNotesMessage =
+        "Notes listed its notes but returned none of them. The previous index was kept."
+
     let kind: SourceConnectorKind = .appleNotes
     let scriptExecutor: any AppleScriptExecuting
 
@@ -72,35 +136,108 @@ struct AppleNotesConnector: SourceConnector {
     }
 
     func sync(record: ConnectorRecord) async throws -> [ConnectorDocument] {
-        let selectedAccount = record.configuration.accountName?.trimmedNonEmpty ?? ""
-        let selectedFolder = record.configuration.containerName?.trimmedNonEmpty ?? ""
-        let script = """
-            on scrub(valueText)
-                set AppleScript's text item delimiters to character id 31
-                set valueText to text items of valueText
-                set AppleScript's text item delimiters to " "
-                return valueText as text
-            end scrub
-            tell application "Notes"
-                set outputRows to {}
-                repeat with sourceAccount in every account
-                    if "\(selectedAccount.appleScriptLiteral)" is "" or (name of sourceAccount as text) is "\(selectedAccount.appleScriptLiteral)" then
-                        repeat with sourceFolder in every folder of sourceAccount
-                            if "\(selectedFolder.appleScriptLiteral)" is "" or (name of sourceFolder as text) is "\(selectedFolder.appleScriptLiteral)" then
-                                repeat with sourceNote in every note of sourceFolder
-                                    set rowText to (id of sourceNote as text) & character id 30 & my scrub(name of sourceNote as text) & character id 30 & my scrub(body of sourceNote as text) & character id 30 & (modification date of sourceNote as text) & character id 30 & (name of sourceAccount as text) & character id 30 & (name of sourceFolder as text)
-                                    set end of outputRows to rowText
-                                end repeat
-                            end if
-                        end repeat
-                    end if
-                end repeat
-                set AppleScript's text item delimiters to character id 29
-                return outputRows as text
-            end tell
-            """
-        let output = try await scriptExecutor.execute(script)
-        return try ConnectorRowParser.notes(output, record: record)
+        // One short script lists note identifiers per folder. The notes are
+        // then read by identifier, a page at a time, so the order cannot shift
+        // between pages when a note is edited during the sync.
+        let listing = try await scriptExecutor.execute(Self.listingScript(
+            account: record.configuration.accountName?.trimmedNonEmpty ?? "",
+            folder: record.configuration.containerName?.trimmedNonEmpty ?? ""
+        ))
+        let folders = ConnectorRowParser.noteFolders(listing)
+        let noteCount = folders.reduce(0) { $0 + $1.noteIDs.count }
+
+        var documents: [ConnectorDocument] = []
+        var readCount = 0
+        SyncHeartbeat.beat(SyncProgress(activity: "Reading notes", completed: 0, total: noteCount))
+        for folder in folders {
+            var remaining = folder.noteIDs[...]
+            while !remaining.isEmpty {
+                let page = remaining.prefix(Self.pageSize)
+                remaining = remaining.dropFirst(page.count)
+                try Task.checkCancellation()
+                // Each page is its own hop onto the main actor, so the main
+                // thread is free between pages whether or not this task
+                // yields. Yielding only lets other work on this task's
+                // executor run first; it is not what keeps the UI responsive.
+                await Task.yield()
+                let output = try await scriptExecutor.execute(Self.pageScript(noteIDs: Array(page)))
+                documents += ConnectorRowParser.notes(
+                    output,
+                    record: record,
+                    account: folder.account.trimmedNonEmpty ?? record.configuration.accountName ?? "All accounts",
+                    folder: folder.name.trimmedNonEmpty ?? record.configuration.containerName ?? "All folders"
+                )
+                readCount += page.count
+                SyncHeartbeat.beat(SyncProgress(activity: "Reading notes", completed: readCount, total: noteCount))
+            }
+        }
+        // A note deleted since the listing is skipped by its page. Every note
+        // missing is not a deletion, and committing it would empty the index.
+        guard noteCount == 0 || !documents.isEmpty else {
+            throw ConnectorError.failed(Self.unreadableNotesMessage)
+        }
+        return documents
+    }
+
+    private static let scrubHandler = """
+        on scrub(valueText)
+            set AppleScript's text item delimiters to character id 31
+            set valueText to text items of valueText
+            set AppleScript's text item delimiters to " "
+            return valueText as text
+        end scrub
+        """
+
+    /// Rows of `account, folder, note identifiers`, without any note content.
+    static func listingScript(account: String, folder: String) -> String {
+        """
+        \(scrubHandler)
+        with timeout of \(listingRequestTimeout) seconds
+        tell application "Notes"
+            set outputRows to {}
+            repeat with sourceAccount in every account
+                if "\(account.appleScriptLiteral)" is "" or (name of sourceAccount as text) is "\(account.appleScriptLiteral)" then
+                    repeat with sourceFolder in every folder of sourceAccount
+                        if "\(folder.appleScriptLiteral)" is "" or (name of sourceFolder as text) is "\(folder.appleScriptLiteral)" then
+                            set noteIDs to id of every note of sourceFolder
+                            set accountName to my scrub(name of sourceAccount as text)
+                            set folderName to my scrub(name of sourceFolder as text)
+                            set AppleScript's text item delimiters to character id 31
+                            set end of outputRows to accountName & character id 30 & folderName & character id 30 & (noteIDs as text)
+                        end if
+                    end repeat
+                end if
+            end repeat
+            set AppleScript's text item delimiters to character id 29
+            return outputRows as text
+        end tell
+        end timeout
+        """
+    }
+
+    /// Rows of `identifier, name, body, modification date` for the given notes.
+    static func pageScript(noteIDs: [String]) -> String {
+        let identifiers = noteIDs.map { "\"\($0.appleScriptLiteral)\"" }.joined(separator: ", ")
+        return """
+        \(scrubHandler)
+        with timeout of \(pageRequestTimeout) seconds
+        tell application "Notes"
+            set outputRows to {}
+            repeat with noteID in {\(identifiers)}
+                try
+                    set sourceNote to note id (noteID as text)
+                    set rowText to (noteID as text) & character id 30 & my scrub(name of sourceNote as text) & character id 30 & my scrub(body of sourceNote as text) & character id 30 & (modification date of sourceNote as text)
+                    set end of outputRows to rowText
+                on error errorMessage number errorNumber
+                    -- -1728: the note no longer exists. Anything else is a real failure.
+                    if errorNumber is not -1728 then error errorMessage number errorNumber
+                end try
+            end repeat
+            set AppleScript's text item delimiters to character id 29
+            return outputRows as text
+        end tell
+        end timeout
+        """
     }
 }
 
@@ -219,6 +356,8 @@ struct AppleMailConnector: BatchedSourceConnector {
 
 struct FolderConnector: FileBackedSourceConnector {
     let kind: SourceConnectorKind = .folder
+    /// One fingerprint per file, naming the documents read from it.
+    var fingerprintsListEveryPresentDocument: Bool { true }
 
     func sync(record: ConnectorRecord) async throws -> [ConnectorDocument] {
         try await scan(record: record).changedDocuments
@@ -249,46 +388,187 @@ protocol GitRunning: Sendable {
     func run(arguments: [String], at repositoryURL: URL) async throws -> String
 }
 
-actor GitRunner: GitRunning {
+struct GitRunner: GitRunning {
     private let executableURL: URL
+    /// How long a terminated Git gets to exit before it is killed, and how
+    /// long its output is awaited after it exits.
+    private let terminationGrace: TimeInterval
 
-    init(executableURL: URL = URL(fileURLWithPath: "/usr/bin/git")) {
+    init(
+        executableURL: URL = URL(fileURLWithPath: "/usr/bin/git"),
+        terminationGrace: TimeInterval = 2
+    ) {
         self.executableURL = executableURL
+        self.terminationGrace = terminationGrace
     }
 
-    func run(arguments: [String], at repositoryURL: URL) throws -> String {
-        let process = Process()
+    func run(arguments: [String], at repositoryURL: URL) async throws -> String {
+        try Task.checkCancellation()
+        let execution = GitProcessExecution(
+            executableURL: executableURL,
+            arguments: arguments,
+            repositoryURL: repositoryURL,
+            terminationGrace: terminationGrace,
+            heartbeat: SyncHeartbeat.current
+        )
+        // Waiting for a process blocks its thread, so that happens on a GCD
+        // queue rather than a cooperative-pool thread. Cancelling the sync,
+        // which a watchdog timeout also does, terminates the process.
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    continuation.resume(with: Result { try execution.runToCompletion() })
+                }
+            }
+        } onCancel: {
+            execution.cancel()
+        }
+    }
+
+    static func launchError(_ error: Error) -> ConnectorError {
+        LocalFolderAccess.isPermissionDenied(error)
+            ? .permissionDenied(LocalFolderAccess.permissionMessage)
+            : .sourceUnavailable("Git is unavailable on this Mac.")
+    }
+
+    static func connectorError(forStandardError standardError: String) -> ConnectorError {
+        let message = standardError.trimmingCharacters(in: .whitespacesAndNewlines)
+        // macOS privacy protection (TCC) denies a protected folder with EPERM,
+        // which Git reports with this strerror text.
+        if message.localizedCaseInsensitiveContains("operation not permitted") {
+            return .permissionDenied(LocalFolderAccess.permissionMessage)
+        }
+        return .sourceUnavailable(
+            message.isEmpty
+                ? "This folder is not a readable Git repository."
+                : "This Git repository could not be read.")
+    }
+}
+
+private final class GitProcessExecution: @unchecked Sendable {
+    private let process = Process()
+    private let standardOutput = Pipe()
+    private let standardError = Pipe()
+    private let terminationGrace: TimeInterval
+    private let heartbeat: SyncHeartbeat?
+    /// Guards everything below. `Process.terminate()` raises if the process
+    /// has not launched, so launch and cancellation are ordered here.
+    private let lock = NSLock()
+    private var isLaunched = false
+    private var isCancelled = false
+    private var output = Data()
+    private var errorOutput = Data()
+    /// Signalled once per pipe when that pipe reports end of file. A
+    /// semaphore rather than a group: a pipe held open by a descendant never
+    /// reports it, and a group may not be released while still entered.
+    private let reachedEndOfFile = DispatchSemaphore(value: 0)
+
+    init(
+        executableURL: URL,
+        arguments: [String],
+        repositoryURL: URL,
+        terminationGrace: TimeInterval,
+        heartbeat: SyncHeartbeat?
+    ) {
         process.executableURL = executableURL
         process.arguments = arguments
         process.currentDirectoryURL = repositoryURL
-        let standardOutput = Pipe()
-        let standardError = Pipe()
         process.standardOutput = standardOutput
         process.standardError = standardError
-        do {
-            try process.run()
-        } catch {
-            throw ConnectorError.sourceUnavailable("Git is unavailable on this Mac.")
+        self.terminationGrace = terminationGrace
+        self.heartbeat = heartbeat
+    }
+
+    func cancel() {
+        let shouldTerminate = lock.withLock {
+            isCancelled = true
+            return isLaunched && process.isRunning
+        }
+        guard shouldTerminate else { return }
+        process.terminate()
+        // A process that ignores SIGTERM, or is stuck where it cannot act on
+        // it, must not be able to outlive its sync.
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + terminationGrace) { [self] in
+            if process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+            }
+        }
+    }
+
+    func runToCompletion() throws -> String {
+        // Both pipes are drained as data arrives, by handlers rather than
+        // blocking reads: `git log` exceeds a pipe buffer in an active
+        // repository, and Git blocks once either pipe is full. Nothing here
+        // waits on a pipe indefinitely, because a process Git started can
+        // inherit the pipe and hold it open long after Git itself has exited.
+        drain(standardOutput.fileHandleForReading, beating: true) { [self] in output.append($0) }
+        drain(standardError.fileHandleForReading, beating: false) { [self] in errorOutput.append($0) }
+        defer {
+            // The read ends close when this execution is released. Closing
+            // them here could race a handler that is still reading.
+            standardOutput.fileHandleForReading.readabilityHandler = nil
+            standardError.fileHandleForReading.readabilityHandler = nil
         }
 
-        // `git log` can exceed a pipe buffer in an active repository. Drain it
-        // before waiting, otherwise Git and the connector can wait on each other.
-        let output = String(
-            decoding: standardOutput.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            let error = String(
-                decoding: standardError.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            throw ConnectorError.sourceUnavailable(
-                error.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? "This folder is not a readable Git repository."
-                    : "This Git repository could not be read.")
+        try lock.withLock {
+            if isCancelled { throw CancellationError() }
+            do {
+                try process.run()
+            } catch {
+                throw GitRunner.launchError(error)
+            }
+            isLaunched = true
         }
-        return output
+
+        process.waitUntilExit()
+        // Git has exited, so everything it wrote is already in the pipes and
+        // end of file normally follows at once. The grace only matters when a
+        // descendant still holds a pipe open.
+        let outputDeadline = DispatchTime.now() + terminationGrace
+        var openPipes = 2
+        while openPipes > 0, reachedEndOfFile.wait(timeout: outputDeadline) == .success {
+            openPipes -= 1
+        }
+
+        let (wasCancelled, standardOutputData, standardErrorData) = lock.withLock {
+            (isCancelled, output, errorOutput)
+        }
+        if wasCancelled { throw CancellationError() }
+        guard process.terminationStatus == 0 else {
+            throw GitRunner.connectorError(
+                forStandardError: String(decoding: standardErrorData, as: UTF8.self))
+        }
+        return String(decoding: standardOutputData, as: UTF8.self)
+    }
+
+    private func drain(
+        _ handle: FileHandle,
+        beating: Bool,
+        into append: @escaping @Sendable (Data) -> Void
+    ) {
+        handle.readabilityHandler = { [self] handle in
+            let chunk = handle.availableData
+            guard !chunk.isEmpty else {
+                // End of file. Stop the handler first, so it signals once.
+                handle.readabilityHandler = nil
+                reachedEndOfFile.signal()
+                return
+            }
+            lock.withLock { append(chunk) }
+            if beating { heartbeat?.beat() }
+        }
     }
 }
 
 struct GitRepositoryConnector: FileBackedSourceConnector {
+    /// One fingerprint per tracked file, naming its documents; every commit
+    /// is read again by each scan.
+    var fingerprintsListEveryPresentDocument: Bool { true }
+
+    /// The newest commits indexed per repository. Full history of a long-lived
+    /// repository is unbounded in both runtime and memory.
+    static let maximumCommitCount = 5_000
+
     let kind: SourceConnectorKind = .gitRepository
     let runner: any GitRunning
 
@@ -309,8 +589,8 @@ struct GitRepositoryConnector: FileBackedSourceConnector {
         let range = record.configuration.commitRange?.trimmedNonEmpty ?? "HEAD"
         let logOutput = try await runner.run(
             arguments: [
-                "log", range, "--date=iso-strict", "--format=%x1e%H%x1f%an%x1f%ae%x1f%ad%x1f%s",
-                "--name-only",
+                "log", "--max-count=\(Self.maximumCommitCount)", range, "--date=iso-strict",
+                "--format=%x1e%H%x1f%an%x1f%ae%x1f%ad%x1f%s", "--name-only",
             ], at: repositoryURL)
         let trackedFilesOutput = try await runner.run(
             arguments: ["ls-files", "-z"], at: repositoryURL)
@@ -367,7 +647,30 @@ private func gitExternalID(_ externalID: String) -> String {
 }
 
 private enum ConnectorRowParser {
-    static func notes(_ output: String, record: ConnectorRecord) throws -> [ConnectorDocument] {
+    struct NoteFolder {
+        let account: String
+        let name: String
+        let noteIDs: [String]
+    }
+
+    static func noteFolders(_ output: String) -> [NoteFolder] {
+        output.split(separator: "\u{1D}").compactMap { row in
+            let parts = row.split(separator: "\u{1E}", omittingEmptySubsequences: false).map(String.init)
+            guard parts.count >= 3 else { return nil }
+            return NoteFolder(
+                account: parts[0],
+                name: parts[1],
+                noteIDs: parts[2].split(separator: "\u{1F}").map(String.init)
+            )
+        }
+    }
+
+    static func notes(
+        _ output: String,
+        record: ConnectorRecord,
+        account: String,
+        folder: String
+    ) -> [ConnectorDocument] {
         guard !output.isEmpty else { return [] }
         return output.split(separator: "\u{1D}").compactMap { row in
             let parts = row.split(separator: "\u{1E}", omittingEmptySubsequences: false).map(
@@ -378,11 +681,10 @@ private enum ConnectorRowParser {
                 externalID: parts[0],
                 title: parts[1].isEmpty ? "Untitled note" : parts[1],
                 text: parts[2].strippingHTML,
-                sourceLabel:
-                    "Notes: \(parts.count > 4 ? parts[4] : record.configuration.accountName ?? "All accounts") / \(parts.count > 5 ? parts[5] : record.configuration.containerName ?? "All folders")",
+                sourceLabel: "Notes: \(account) / \(folder)",
                 metadata: [
-                    "account": parts.count > 4 ? parts[4] : record.configuration.accountName ?? "",
-                    "folder": parts.count > 5 ? parts[5] : record.configuration.containerName ?? "",
+                    "account": account,
+                    "folder": folder,
                     "modified": parts.count > 3 ? parts[3] : "",
                 ]
             )

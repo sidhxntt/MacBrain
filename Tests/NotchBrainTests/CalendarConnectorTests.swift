@@ -86,6 +86,23 @@ struct CalendarConnectorTests {
         #expect(requested.allSatisfy { $0.duration <= 366 * 86_400 })
     }
 
+    @Test("Each slice read is reported to the sync watchdog as progress")
+    func beatsOncePerSlice() async throws {
+        let store = FakeCalendarStore(events: [])
+        let recorder = CalendarProgressRecorder()
+        let heartbeat = SyncHeartbeat { progress in
+            if let progress { recorder.record(progress) }
+        }
+
+        _ = try await SyncHeartbeat.$current.withValue(heartbeat) {
+            try await connector(store: store).sync(record: record)
+        }
+
+        #expect(recorder.recorded == (0..<3).map {
+            SyncProgress(activity: "Reading calendar", completed: $0, total: 3)
+        })
+    }
+
     @Test("Events from every slice are indexed and one spanning a slice boundary is indexed once")
     func dedupesAcrossSliceBoundaries() async throws {
         let boundary = CalendarSyncWindow().slices(around: Self.now)[1].start
@@ -516,6 +533,14 @@ struct CalendarConnectorTests {
 
 /// Behaves like `EKEventStore.events(matching:)`: returns every event that
 /// overlaps the requested range, in no particular order.
+private final class CalendarProgressRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [SyncProgress] = []
+
+    var recorded: [SyncProgress] { lock.withLock { values } }
+    func record(_ progress: SyncProgress) { lock.withLock { values.append(progress) } }
+}
+
 private final class FakeCalendarStore: CalendarEventStoreReading, @unchecked Sendable {
     private let lock = NSLock()
     private let calendarCount: Int

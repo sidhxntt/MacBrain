@@ -193,4 +193,22 @@ struct RetrievalGateTrace: Equatable, Sendable {
     /// A "what about …" follow-up whose new words no evidence tied to the
     /// conversation, so it was treated as a new question.
     var topicTieFailed = false
+    /// What let keyword evidence in (`EvidenceAcceptance.Basis.code`):
+    /// "none", "scope", "identifier", "keyword" or "named-person".
+    var basis = "none"
+    /// The stricter meaning tier was allowed (a definite reference to the
+    /// user's life without personal wording).
+    var allowsStrictSemantic = false
+    /// The question was resolved as a follow-up of the conversation.
+    var followUp = false
+    /// The question was judged on its own new words after a topic change.
+    var changedTopic = false
+    /// The question read as a general-knowledge form.
+    var publicForm = false
+    /// The question's wording is about the user ("my", a private attribute,
+    /// a date of the user's own time).
+    var localWording = false
+    /// A lookup about the user's records: with nothing accepted it ends in a
+    /// not-found reply.
+    var asksForUserRecord = false
 }

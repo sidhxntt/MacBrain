@@ -177,6 +177,9 @@ enum ResponseCachePolicy {
         StreamingChatResponder.scopedNoEvidenceMessage,
         StreamingChatResponder.scopedNoEvidenceWhileIndexingMessage,
         StreamingChatResponder.personalQuestionWhileIndexingMessage,
+        // A lookup about the user that nothing matched: the item may be
+        // indexed later.
+        StreamingChatResponder.personalQuestionNotFoundMessage,
         NotFoundSentinel.replyOpening,
         LocalKnowledgeResponder.noSourcesMessage,
         // The raw evidence shown in place of a model answer.

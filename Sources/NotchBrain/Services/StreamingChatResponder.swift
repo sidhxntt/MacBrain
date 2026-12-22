@@ -294,17 +294,28 @@ struct StreamingChatResponder: ChatResponder {
                         fresh = stage.isPersonalOrScoped ? hybrid : policy.keepingKeywordOrCloseChunks(hybrid)
                         if stage.lexicalAcceptance.basis == .namedPerson {
                             // "What did Karan send?": only what names Karan.
-                            fresh = policy.keepingChunksNaming(stage.actorNames, in: fresh)
+                            fresh = policy.keepingChunksNaming(stage.lexicalAcceptance.names, in: fresh)
                         }
                     } else {
                         // Keyword evidence was too weak; meaning alone may
-                        // still activate it for a personal or scoped question.
-                        var semantic = policy.evaluateSemantic(allowed: stage.allowsSemantic, result: hybrid)
-                        fresh = semantic.accepted ? policy.semanticallySupported(hybrid) : .empty
+                        // still activate it for a personal or scoped question,
+                        // or, at a stricter cosine and with a question word in
+                        // the chunk, for a definite reference to the user's life.
+                        var semantic: EvidenceAcceptance
+                        if stage.allowsStrictSemantic {
+                            let strict = policy.evaluateStrictSemantic(prompt: stage.acceptancePrompt, result: hybrid)
+                            semantic = strict.acceptance
+                            fresh = strict.result
+                        } else {
+                            semantic = policy.evaluateSemantic(allowed: stage.allowsSemantic, result: hybrid)
+                            fresh = semantic.accepted ? policy.semanticallySupported(hybrid) : .empty
+                        }
                         // A question about a named person is not answered from
-                        // a chunk that never names them.
-                        if semantic.accepted, stage.scope == nil, !stage.actorNames.isEmpty {
-                            fresh = policy.keepingChunksNaming(stage.actorNames, in: fresh)
+                        // a chunk that never names them, unless the chunk
+                        // holds the rest of what is asked ("the version bump").
+                        let people = stage.personNames.isEmpty ? stage.actorNames : stage.personNames
+                        if semantic.accepted, stage.scope == nil, !people.isEmpty {
+                            fresh = policy.keepingChunksNaming(people, orHoldingTopicOf: stage.acceptancePrompt, in: fresh)
                             if fresh.evidence.isEmpty {
                                 semantic = EvidenceAcceptance(
                                     accepted: false,
@@ -324,14 +335,17 @@ struct StreamingChatResponder: ChatResponder {
                     trace.semanticSearch = hybrid.semanticSearch
                     trace.gate = gate
 
-                    let searchIncomplete = stage.allowsSemantic && !semanticAccepted && hybrid.semanticCoverageIncomplete
-                    if retrieval.evidence.isEmpty, evidenceScope != nil || (searchIncomplete && stage.isLookup) {
-                        // Nothing in the named sources; or a lookup about the
+                    let searchIncomplete = (stage.allowsSemantic || stage.allowsStrictSemantic)
+                        && !semanticAccepted && hybrid.semanticCoverageIncomplete
+                    if retrieval.evidence.isEmpty,
+                       evidenceScope != nil || (searchIncomplete && stage.isLookup) || stage.asksForUserRecord {
+                        // Nothing in the named sources; a lookup about the
                         // user that meaning-based search could not yet check
-                        // everywhere.
+                        // everywhere; or a lookup about the user that nothing
+                        // matched: never answered from general knowledge.
                         let response = evidenceScope != nil
                             ? Self.noEvidenceMessage(semanticIncomplete: hybrid.semanticCoverageIncomplete)
-                            : Self.personalQuestionWhileIndexingMessage
+                            : searchIncomplete ? Self.personalQuestionWhileIndexingMessage : Self.personalQuestionNotFoundMessage
                         continuation.yield(response)
                         trace.emit(terminal: "local-no-evidence", answer: response)
                         continuation.finish()
@@ -445,12 +459,18 @@ struct StreamingChatResponder: ChatResponder {
             overlapPrompt: stage.overlapPrompt,
             changedTopic: stage.changedTopic
         )
+        stage.resolvedFollowUp = stage.followUp != nil
         let form = QuestionForm(stage.acceptancePrompt)
         stage.actorNames = form.actorNames
+        stage.personNames = Array(Set(
+            LocalAnchor(form: form, evidence: stage.lexical.evidence).personNames
+                + (form.isPersonal ? form.actorNames : [])
+        )).sorted()
         if stage.lexicalAcceptance.basis == .namedPerson {
-            stage.lexical = policy.keepingChunksNaming(stage.actorNames, in: stage.lexical)
+            stage.lexical = policy.keepingChunksNaming(stage.lexicalAcceptance.names, in: stage.lexical)
         }
         stage.isPersonalOrScoped = stage.scope != nil || form.isLocalWording
+        stage.isLocalWording = form.isLocalWording
         stage.isLookup = form.isLookup || (form.isQuestionShaped && !stage.lexical.evidence.isEmpty)
         stage.isPublicForm = form.isPublic
         stage.allowsSemantic = policy.allowsSemanticAcceptance(
@@ -459,6 +479,18 @@ struct StreamingChatResponder: ChatResponder {
             lexical: stage.lexical,
             changedTopic: stage.changedTopic
         )
+        stage.allowsStrictSemantic = !stage.allowsSemantic && !stage.lexicalAcceptance.accepted
+            && policy.allowsStrictSemanticAcceptance(
+                prompt: stage.acceptancePrompt,
+                scope: stage.scope,
+                lexical: stage.lexical
+            )
+        // "When is the dentist appointment?", "What did Riya say about the
+        // venue?": a lookup about the user, not "What should I cook for my
+        // kids?" or "Write a birthday message for my mom".
+        stage.asksForUserRecord = stage.scope == nil && !form.isPublic
+            && (stage.allowsSemantic || stage.allowsStrictSemantic)
+            && (form.isLookup || (form.isQuestionShaped && !form.asksForAdvice))
         // "What is COVID-19?": a general question accepted only by its
         // identifier reads only the chunks that hold it, with no enrichment.
         if stage.lexicalAcceptance.basis == .identifier,
@@ -483,6 +515,11 @@ struct StreamingChatResponder: ChatResponder {
     /// is never answered as "nothing relevant".
     static let personalQuestionWhileIndexingMessage =
         "I couldn't find this in your connected sources yet. " + indexStillPreparingNote
+
+    /// The reply when a lookup about the user's own records found nothing
+    /// the gate accepted: it is not answered from general knowledge.
+    static let personalQuestionNotFoundMessage =
+        "I couldn't find this in your connected sources. Try naming the source, a person or a word the item contains."
 
     private static let indexStillPreparingNote =
         "Meaning-based search is still being prepared for some of their items, so asking again once indexing finishes may find more."
@@ -1057,8 +1094,24 @@ private struct RetrievalStage {
     var lexicalAcceptance = EvidenceAcceptance(accepted: false, reason: "no retrieval")
     /// Meaning alone may activate evidence for this question.
     var allowsSemantic = false
+    /// The stricter meaning tier may (`EvidenceAcceptancePolicy
+    /// .allowsStrictSemanticAcceptance`): a definite reference to the
+    /// user's life, no personal wording.
+    var allowsStrictSemantic = false
     /// Names acting in the question ("What did Karan send?").
     var actorNames = [String]()
+    /// People the question asks about: known people it names, and in a
+    /// personal question every capitalised actor. A chunk that names none
+    /// of them does not ground the answer.
+    var personNames = [String]()
+    /// A lookup in the user's own records that is not a general-knowledge
+    /// form: when nothing is accepted it ends in a not-found reply, never
+    /// in a model answer without evidence.
+    var asksForUserRecord = false
+    /// The question is a follow-up resolved against the conversation.
+    var resolvedFollowUp = false
+    /// The question's wording is about the user (`QuestionForm.isLocalWording`).
+    var isLocalWording = false
 
     init(question: String) {
         self.question = question
@@ -1071,15 +1124,22 @@ private struct RetrievalStage {
     /// acceptance by meaning. A general question that keyword search
     /// rejected is never embedded.
     var runsHybrid: Bool {
-        !skipsEnrichment && (lexicalAcceptance.accepted || allowsSemantic)
+        !skipsEnrichment && (lexicalAcceptance.accepted || allowsSemantic || allowsStrictSemantic)
     }
 
     var gateTrace: RetrievalGateTrace {
         var gate = RetrievalGateTrace()
         gate.lexicalAccepted = lexicalAcceptance.accepted
         gate.lexicalReason = lexicalAcceptance.reason
+        gate.basis = lexicalAcceptance.basis.code
         gate.allowsSemantic = allowsSemantic
+        gate.allowsStrictSemantic = allowsStrictSemantic
         gate.topicTieFailed = topicTieFailed
+        gate.followUp = resolvedFollowUp
+        gate.changedTopic = changedTopic
+        gate.publicForm = isPublicForm
+        gate.localWording = isLocalWording
+        gate.asksForUserRecord = asksForUserRecord
         let top = lexical.evidence.first?.signals
         gate.topLexicalScore = top?.lexicalScore
         gate.lexicalScorer = top?.lexicalScorer

@@ -604,7 +604,7 @@ final class EvalScoringTests: XCTestCase {
             "id", "category", "connector", "route", "terminal", "candidateCount", "evidenceCount",
             "latencyMs", "expectedRank", "hitAt6", "hitAt16", "evidenceHit", "citationHit",
             "factsMatched", "leaked", "fallback", "answerCorrect", "answerCorrectModel",
-            "semanticSearch", "semantic",
+            "semanticSearch", "semantic", "gate",
         ]
 
         XCTAssertEqual(questions.map { Set($0.keys) }, [expectedKeys, expectedKeys])
@@ -620,6 +620,34 @@ final class EvalScoringTests: XCTestCase {
         XCTAssertTrue(questions[1]["hitAt6"] is NSNull)
         XCTAssertEqual(questions[1]["leaked"] as? Bool, false)
         XCTAssertTrue(questions[0]["leaked"] is NSNull)
+    }
+
+    func testGateReasonCarriesTheGatesFixedCodesAndScores() throws {
+        var gate = RetrievalGateTrace()
+        gate.lexicalReason = "changed topic is neither personal nor tied to the conversation"
+        gate.basis = "none"
+        gate.topicTieFailed = true
+        gate.followUp = false
+        gate.changedTopic = true
+        gate.allowsSemantic = true
+        gate.semanticAccepted = false
+        gate.semanticReason = "semantic similarity below threshold"
+        gate.topCosine = 0.41
+        gate.asksForUserRecord = true
+
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(EvalGateReason(gate))) as? [String: Any]
+        )
+
+        XCTAssertEqual(Set(object.keys), [
+            "lexicalAccepted", "lexicalReason", "basis", "topicTieFailed", "followUp", "changedTopic",
+            "publicForm", "localWording", "allowsSemantic", "allowsStrictSemantic", "semanticAccepted",
+            "semanticReason", "asksForUserRecord", "topCosine", "topLexicalCoverage", "semanticCoverageIncomplete",
+        ])
+        XCTAssertEqual(object["lexicalReason"] as? String, gate.lexicalReason)
+        XCTAssertEqual(object["topicTieFailed"] as? Bool, true)
+        XCTAssertEqual(object["semanticAccepted"] as? Bool, false)
+        XCTAssertEqual(object["topCosine"] as? Double, 0.41)
     }
 
     // MARK: Helpers

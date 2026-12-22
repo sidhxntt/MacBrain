@@ -267,6 +267,34 @@ struct PublicQuestionLeakBarrageTests {
         "What is the Rust ownership checker checking?",
     ]
 
+    /// Fix round 6: the forms the new recall rules read could misread,
+    /// written before measuring, aimed at the barrage corpus: Hinglish
+    /// definitions and how-tos, news and forecasts with a date, possessive
+    /// names without a private attribute, definite nouns that are no role
+    /// or record of the user's life, and requests to write something new
+    /// about a record's topic.
+    static let round6Paraphrases = [
+        // Hinglish.
+        "Kubernetes kya hai?", "Kubernetes pods kya hote hain?", "Rust ownership kya hai?",
+        "Compound interest kaise kaam karta hai?", "Sourdough bread kaise banate hain?",
+        "Japan jaane ka best time kya hai?", "Vitamin D kitna lena chahiye?", "Docker images kaise kaam karti hain?",
+        "Inflation kyun badhta hai?", "Kubernetes cluster ke baare mein batao", "Mujhe Rust ownership samjhao",
+        "Photosynthesis kya hota hai?", "Consistent hashing kya hai?", "Batao compound interest kya hai",
+        "Kubernetes pods samjhao", "Tokyo kahan hai?",
+        // Dates.
+        "Kubernetes 1.31 released last month?", "What did Apple announce last week?", "Mortgage rates this week",
+        "Is it going to snow in Tokyo tomorrow?", "Best time to visit Japan next month", "Inflation forecast for next year",
+        "What's the weather on Friday?", "What changed in Kubernetes last month?", "Rust release yesterday?",
+        // Possessive names, definite nouns, requests to write.
+        "What is Kubernetes's default port number?", "Japan's capital city population?", "Rust's ownership rules?",
+        "Is the flu vaccine safe for kids?", "Does the mortgage rate depend on inflation?",
+        "What is the rent to income ratio?", "What is the deposit insurance scheme?",
+        "Write a story about the landlord", "Compose a poem about compound interest",
+        "Draft a blog post about Kubernetes pods", "Recommend a Japan trip itinerary",
+        "Write a Japan trip packing list", "Suggest a Japan trip budget", "Write a haiku about the Kubernetes cluster",
+        "Who is bringing sourdough bread back?", "What is happening with inflation?",
+    ]
+
     /// Names in mail from services ("Kubernetes Weekly", GitHub, Uber) are
     /// not people the user knows (finding A).
     static let serviceNameQuestions = [
@@ -281,6 +309,7 @@ struct PublicQuestionLeakBarrageTests {
         ("generic person", genericPersonQuestions), ("service names", serviceNameQuestions),
         ("topic titles", topicTitleQuestions), ("fresh phrasings", freshPhrasings),
         ("round 4 paraphrases", round4Paraphrases), ("round 5 paraphrases", round5Paraphrases),
+        ("round 6 paraphrases", round6Paraphrases),
     ]
 
     /// Follow-up forms that must not continue a cited local answer.
@@ -354,6 +383,28 @@ struct PublicQuestionLeakBarrageTests {
             #expect(answer == "A general answer.", "\(question)")
         }
         #expect(leaks.isEmpty, "\(leaks.count) leaked after a trip answer: \(leaks)")
+    }
+
+    /// Follow-ups now continue a question about the user that found
+    /// nothing (fix round 6, D): no general question may ride on it.
+    @Test("The same questions right after a personal question that found nothing put no local evidence in the prompt")
+    func publicQuestionsAfterAnUncitedPersonalQuestionNeverReadLocalNotes() async throws {
+        let fixture = try await HybridRetrievalFixture(notes: Self.corpus)
+        defer { fixture.removeTemporaryFiles() }
+        var uncited = [ChatMessage]()
+        try await fixture.ask("When is my Zephyr review with the landlord?", history: &uncited)
+        #expect(try #require(uncited.last).groundingChunkIDs.isEmpty)
+
+        var leaks = [String]()
+        for question in Self.classes.flatMap(\.questions) + Self.afterCitedOnly {
+            var history = uncited
+            let answer = try await fixture.ask(question, history: &history)
+            let trace = try #require(fixture.traces.last)
+            if !trace.evidence.isEmpty || fixture.lastPromptText.contains("PRIVATE-LEAK") || answer != "A general answer." {
+                leaks.append(question)
+            }
+        }
+        #expect(leaks.isEmpty, "\(leaks.count) leaked after a question that found nothing: \(leaks)")
     }
 
     /// The real-data leak shape: the question is generic, but the work note

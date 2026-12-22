@@ -48,13 +48,21 @@ struct FollowUpResolver: Sendable {
     static let maximumEarlierQuestionCharacters = 400
 
     /// `nil` when `question` stands on its own, or when the previous answer
-    /// cited no local source.
+    /// cited no local source and the question before it was not about the
+    /// user either.
+    ///
+    /// A question about the user that found nothing ("When is my dentist
+    /// appointment?" → not found) is still continued by its follow-ups
+    /// ("What about next week?", "And Riya's?"): they are searched with its
+    /// words, so they keep its personal wording and its source, and carry no
+    /// chunks. A general question answered without sources ("Who was Ada
+    /// Lovelace?") is not.
     func resolve(question: String, conversation: [ChatMessage]) -> FollowUpContext? {
-        guard let previousAnswer = conversation.last(where: { $0.role == .assistant }),
-              !previousAnswer.groundingSourceIDs.isEmpty else {
-            return nil
-        }
+        guard let previousAnswer = conversation.last(where: { $0.role == .assistant }) else { return nil }
         let asked = conversation.filter { $0.role == .user }.map(\.text)
+        if previousAnswer.groundingSourceIDs.isEmpty {
+            guard let previous = asked.last, Self.asksAboutUser(previous) else { return nil }
+        }
         guard continuesConversation(question, after: asked.last) else { return nil }
 
         // "When is it due?" then "Who approved it?": walk back through the
@@ -93,6 +101,15 @@ struct FollowUpResolver: Sendable {
         )
     }
 
+    /// A question about the user's own material: personal wording, a
+    /// private attribute or a date of the user's time, or a named source,
+    /// and not a general-knowledge form.
+    static func asksAboutUser(_ question: String) -> Bool {
+        let form = QuestionForm(question)
+        guard !form.isPublic else { return false }
+        return form.isLocalWording || form.refersToUserLife || SourceVocabulary().scope(in: question) != nil
+    }
+
     /// Content words of `question` that the earlier questions did not use.
     func newContentTerms(of question: String, after earlierQuestions: [String]) -> [String] {
         let earlier = Set(earlierQuestions.flatMap { SourceVocabulary.normalize($0).tokens })
@@ -103,6 +120,7 @@ struct FollowUpResolver: Sendable {
                 && !Self.requestVerbs.contains(token)
                 && !Self.leadIns.contains(token)
                 && token != "same"
+                && !Self.reflexives.contains(token)
                 && !Self.timeWords.contains(token)
                 && !Self.sourceWords.contains(token)
                 && seen.insert(token).inserted
@@ -359,7 +377,9 @@ struct FollowUpResolver: Sendable {
             // Rust is hard": people in general reporting a claim.
             return !isGenericThey(at: index, in: tokens)
         case "its", "them", "their", "theirs", "he", "him", "his",
-             "she", "her", "hers", "those":
+             "she", "her", "hers", "those",
+             // Hinglish: "uska number kya hai?", "unhone kya bola?".
+             "uska", "uski", "uske", "usko", "usne", "unka", "unki", "unke", "unko", "unhe", "unhone", "iska", "iski", "iske":
             return true
         case "this", "these":
             // "this week" and "this Mac" point at the present, not at the conversation.
@@ -485,6 +505,13 @@ struct FollowUpResolver: Sendable {
         "remember", "forgot", "forget", "learn", "ask", "asked", "unclear", "confused", "curious",
         "figure", "care", "matter", "matters", "decide", "decided", "said", "says", "mentioned",
         "told", "wrote", "remind", "don", "dont", "didn", "doesn", "isn", "wasn", "out", "guess",
+    ]
+
+    /// Say nothing new about the topic: "And the passport itself?", "What
+    /// about them instead?".
+    private static let reflexives: Set<String> = [
+        "itself", "themselves", "himself", "herself", "yourself", "myself", "ourselves",
+        "instead", "though", "either", "anyway", "now",
     ]
 
     /// Words that only hand the turn over; ignored at the start of a question.

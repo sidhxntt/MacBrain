@@ -314,6 +314,13 @@ struct RetrievalConfiguration: Sendable, Equatable {
     /// The top cosine at which meaning alone may activate local evidence for
     /// a personal or source-scoped question (`EvidenceAcceptancePolicy`).
     var semanticAcceptanceThreshold: Double
+    /// The cosine a chunk needs to be accepted by meaning for a question
+    /// that is neither personal nor scoped but refers to something of the
+    /// user's life by a definite noun ("When does the landlord want the
+    /// deposit?"); the chunk must also hold one of the question's distinctive
+    /// words. At the same-fact level of the fixtures (0.82 same fact, 0.70
+    /// paraphrase), so a paraphrase of a broad topic never passes.
+    var strictSemanticAcceptanceThreshold: Double
     /// Evidence is "sufficient" (not low confidence) when a selected chunk
     /// reaches this cosine, or when keyword search matched it strongly
     /// (`confidentLexicalCoverage`).
@@ -337,7 +344,8 @@ struct RetrievalConfiguration: Sendable, Equatable {
     /// `HybridRelevanceGateTests` (cosines: same fact 0.82, paraphrase 0.70,
     /// same broad topic 0.50, unrelated 0.15). Acceptance (0.60) sits between
     /// paraphrase and broad topic; the candidate floor (0.45) just below broad
-    /// topic; "confident" (0.72) just above paraphrase. They are to be
+    /// topic; "confident" (0.72) just above paraphrase; the strict tier
+    /// (0.75) between paraphrase and same fact. They are to be
     /// re-tuned from the real-data eval, which records the top cosine per
     /// question (`RetrievalGateTrace`).
     init(
@@ -347,6 +355,7 @@ struct RetrievalConfiguration: Sendable, Equatable {
         fusionRankConstant: Double = 60,
         semanticCandidateFloor: Double = 0.45,
         semanticAcceptanceThreshold: Double = 0.60,
+        strictSemanticAcceptanceThreshold: Double = 0.75,
         confidentSemanticSimilarity: Double = 0.72,
         confidentLexicalCoverage: Double = 0.6,
         nearDuplicateContainment: Double = 0.8,
@@ -357,6 +366,7 @@ struct RetrievalConfiguration: Sendable, Equatable {
         self.maximumEvidencePerDocument = maximumEvidencePerDocument
         self.fusionRankConstant = fusionRankConstant
         self.semanticCandidateFloor = semanticCandidateFloor
+        self.strictSemanticAcceptanceThreshold = strictSemanticAcceptanceThreshold
         self.semanticAcceptanceThreshold = semanticAcceptanceThreshold
         self.confidentSemanticSimilarity = confidentSemanticSimilarity
         self.confidentLexicalCoverage = confidentLexicalCoverage

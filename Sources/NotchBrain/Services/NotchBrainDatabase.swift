@@ -26,7 +26,7 @@ struct DatabaseSourceRevisionState: Sendable {
 }
 
 actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
-    static let currentSchemaVersion = 28
+    static let currentSchemaVersion = 29
 
     private let logger = Logger(subsystem: "com.macbrain.app", category: "connector-index")
     private let connection: SQLiteConnection
@@ -2493,6 +2493,12 @@ private let migrations: [DatabaseMigration] = [
     // 26 and 27 are reserved for lanes that merge later).
     DatabaseMigration(version: 28, statements: [
         "ALTER TABLE messages ADD COLUMN grounding_chunk_ids BLOB NOT NULL DEFAULT X'5B5D'"
+    ]),
+    // Every cached answer was written by the pipeline before the answer-
+    // accuracy changes, without a date in its prompt; none may be replayed.
+    // `ResponseCacheKey.pipelineVersion` keeps them from matching anyway.
+    DatabaseMigration(version: 29, statements: [
+        "DELETE FROM response_cache"
     ])
 ]
 

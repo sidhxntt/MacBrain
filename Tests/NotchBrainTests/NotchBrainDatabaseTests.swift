@@ -416,7 +416,7 @@ final class NotchBrainDatabaseTests: XCTestCase {
         XCTAssertEqual(sqlite3_open_v2(url.path, &connection, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
         for statement in [
             "ALTER TABLE messages DROP COLUMN grounding_chunk_ids",
-            "DELETE FROM schema_migrations WHERE version = 28",
+            "DELETE FROM schema_migrations WHERE version >= 28",
             "PRAGMA user_version = 25",
         ] {
             XCTAssertEqual(sqlite3_exec(connection, statement, nil, nil, nil), SQLITE_OK, statement)
@@ -428,7 +428,11 @@ final class NotchBrainDatabaseTests: XCTestCase {
         let restored = try await upgraded.messages(conversationID: conversation.id)
 
         let version = await upgraded.schemaVersion
-        XCTAssertEqual(version, 28, "The runner applies a migration numbered past a gap (26 and 27).")
+        XCTAssertEqual(
+            version,
+            NotchBrainDatabase.currentSchemaVersion,
+            "The runner applies a migration numbered past a gap (26 and 27)."
+        )
         XCTAssertEqual(restored.map(\.groundingSourceIDs), [["S1"]])
         XCTAssertEqual(restored.map(\.groundingChunkIDs), [[]])
 

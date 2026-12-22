@@ -258,7 +258,7 @@ final class ResponseCachingResponderTests: XCTestCase {
         XCTAssertEqual(callCount, 2)
     }
 
-    func testCitedChunkIDsParticipateInConversationCacheKey() async throws {
+    func testFollowUpThatCarriesCitedChunksOverIsNeverCached() async throws {
         let upstream = CountingStreamingResponder(response: "Contextual answer")
         let responder = ResponseCachingResponder(
             upstream: upstream,
@@ -281,7 +281,11 @@ final class ResponseCachingResponderTests: XCTestCase {
         _ = try await collect(responder.stream(to: "When?", conversation: [grounded([UUID()])]))
         let callCount = await upstream.callCount()
 
-        XCTAssertEqual(callCount, 2, "A follow-up retrieves the cited chunks, so they are part of the key.")
+        XCTAssertEqual(
+            callCount,
+            3,
+            "A follow-up retrieves the cited chunks and earlier questions, more than the key holds, so it is answered afresh."
+        )
     }
 
     func testAnswerBuiltFromAttachedContextIsNeverCached() async throws {

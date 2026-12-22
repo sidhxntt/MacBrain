@@ -194,7 +194,7 @@ final class NotFoundReplyTests: XCTestCase {
     }
 
     func testSignalNeverReachesTheCacheOrTheNextTurnsHistory() async throws {
-        let fixture = try await makeFixture(answers: ["NOT_IN_SOURCES", "He quoted 480 dollars. [S1]"])
+        let fixture = try await makeFixture(answers: ["NOT_IN_SOURCES", "NOT_IN_SOURCES", "He quoted 480 dollars. [S1]"])
         let cache = RecordingResponseCache()
         let cached = ResponseCachingResponder(
             upstream: fixture.responder,
@@ -210,9 +210,9 @@ final class NotFoundReplyTests: XCTestCase {
         for try await token in cached.stream(ChatRequest(question: question)) { second.append(token) }
 
         let stored = await cache.stored
-        XCTAssertEqual(stored, [first])
-        XCTAssertEqual(second, first, "The repeat is served from the cache.")
-        XCTAssertEqual(fixture.provider.chatCallCount, 1)
+        XCTAssertEqual(stored, [], "A \"not found\" reply is never kept for replay.")
+        XCTAssertEqual(second, first, "The repeat is answered afresh, with the same fixed reply.")
+        XCTAssertEqual(fixture.provider.chatCallCount, 2)
         XCTAssertFalse(first.contains(NotFoundSentinel.token))
 
         // The stored assistant message, as `ChatStore` keeps it.

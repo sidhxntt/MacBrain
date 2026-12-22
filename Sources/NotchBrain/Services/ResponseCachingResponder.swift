@@ -13,11 +13,27 @@ protocol ResponseCaching: Sendable {
 }
 
 struct ResponseCacheKey: Sendable, Hashable {
+    /// The version of everything between the question and the answer that
+    /// the rest of the key does not capture: planning, retrieval, evidence
+    /// selection, the prompt and model options, the answer checks.
+    ///
+    /// Bump it in every change to retrieval or prompting, so no answer the
+    /// old pipeline wrote is ever replayed. Keys written before the version
+    /// existed (it starts at 2; 1 was the unversioned key) hash material
+    /// without it, so none of them can match a key built now.
+    static let pipelineVersion = 2
+
     let value: String
     let model: String
     let sourceRevision: String
 
-    init(prompt: String, conversation: [ChatMessage], model: String, sourceRevision: String) {
+    init(
+        prompt: String,
+        conversation: [ChatMessage],
+        model: String,
+        sourceRevision: String,
+        pipelineVersion: Int = Self.pipelineVersion
+    ) {
         self.model = model
         self.sourceRevision = sourceRevision
         let history = conversation.suffix(8).map { message in
@@ -26,7 +42,9 @@ struct ResponseCacheKey: Sendable, Hashable {
             let chunks = message.groundingChunkIDs.map(\.uuidString).joined(separator: ",")
             return "\(message.role.rawValue):\(Self.normalize(message.text)):grounding=\(grounding):chunks=\(chunks)"
         }.joined(separator: "\n")
-        let material = [model, sourceRevision, history, Self.normalize(prompt)].joined(separator: "\n---\n")
+        let material = [
+            "pipeline=\(pipelineVersion)", model, sourceRevision, history, Self.normalize(prompt)
+        ].joined(separator: "\n---\n")
         value = Self.digest(material)
     }
 
@@ -125,9 +143,15 @@ struct ResponseCachingResponder: ChatResponder {
                     records: [],
                     conversation: conversation
                 )
-                // An answer built from attached context (clipboard, selected
-                // text) is never read from or written to the cache.
-                guard request.attachedContext.isEmpty, Self.isCacheable(plan, prompt: prompt) else {
+                // The same follow-up test retrieval uses: a follow-up is
+                // searched with earlier questions and carries chunks over.
+                let isFollowUp = queryPlanner.followUp(prompt: prompt, conversation: conversation) != nil
+                guard ResponseCachePolicy.mayUseCache(
+                    question: prompt,
+                    attachedContext: request.attachedContext,
+                    plan: plan,
+                    isFollowUp: isFollowUp
+                ) else {
                     await Self.forward(upstream.stream(request), to: continuation)
                     return
                 }
@@ -141,7 +165,9 @@ struct ResponseCachingResponder: ChatResponder {
                     sourceRevision: revision
                 )
 
-                if let cached = await cache.response(for: key) {
+                // A stored answer the current rules would refuse is not
+                // replayed either.
+                if let cached = await cache.response(for: key), ResponseCachePolicy.mayStore(cached) {
                     continuation.yield(cached)
                     continuation.finish()
                     return
@@ -154,7 +180,7 @@ struct ResponseCachingResponder: ChatResponder {
                         response.append(token)
                         continuation.yield(token)
                     }
-                    if Self.isReusable(response) {
+                    if ResponseCachePolicy.mayStore(response) {
                         await cache.store(response, for: key)
                     }
                     continuation.finish()
@@ -183,28 +209,5 @@ struct ResponseCachingResponder: ChatResponder {
         } catch {
             continuation.finish(throwing: error)
         }
-    }
-
-    private static func isCacheable(_ plan: LocalQueryPlan, prompt: String) -> Bool {
-        if LocalFileReadTool.isFileContentRequest(prompt) { return false }
-        switch plan {
-        case .system, .restricted, .connectorCapability, .connector:
-            return false
-        case .evidenceSearch, .casual:
-            return true
-        }
-    }
-
-    private static func isReusable(_ response: String) -> Bool {
-        let normalized = response.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !normalized.isEmpty else { return false }
-        let transientMarkers = [
-            "i couldn't complete that local response",
-            "i couldn't find matching material",
-            "i found relevant local material, but i couldn't verify",
-            "didn't respond in time",
-            "check ollama in settings"
-        ]
-        return !transientMarkers.contains { normalized.contains($0) }
     }
 }

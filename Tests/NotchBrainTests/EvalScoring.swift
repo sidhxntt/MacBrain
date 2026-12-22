@@ -119,13 +119,16 @@ struct EvalQuestionScore: Codable, Equatable, Sendable {
     /// Why the relevance gate let local evidence in or kept it out: fixed
     /// reason codes and scores, no text. `nil` when no retrieval stage ran.
     var gate: EvalGateReason? = nil
+    /// How many of the model answer's cited sentences their blocks back,
+    /// counts only. `nil` when no cited model answer was checked.
+    var citationSupport: EvalCitationSupport? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, category, connector, route, terminal, candidateCount, evidenceCount
         case latencyMilliseconds = "latencyMs"
         case expectedRank, hitAt6, hitAt16, evidenceHit, citationHit, factsMatched, leaked
         case fallback, answerCorrect, answerCorrectModel
-        case semanticSearch, semantic, gate
+        case semanticSearch, semantic, gate, citationSupport
     }
 
     /// Writes every key; a metric that does not apply is an explicit `null`.
@@ -152,6 +155,64 @@ struct EvalQuestionScore: Codable, Equatable, Sendable {
         try container.encode(semanticSearch, forKey: .semanticSearch)
         try container.encode(semantic, forKey: .semantic)
         try container.encode(gate, forKey: .gate)
+        try container.encode(citationSupport, forKey: .citationSupport)
+    }
+}
+
+/// `CitationSupportTrace` as the results file writes it: numbers, flags and
+/// claim-kind codes, never a claim.
+struct EvalCitationSupport: Codable, Equatable, Sendable {
+    /// Cited sentences of the model's first answer.
+    let citedSentences: Int
+    /// Of those, the ones whose every claim their blocks hold.
+    let supportedSentences: Int
+    /// `supportedSentences / citedSentences`; `nil` with no cited sentence.
+    let supportedRate: Double?
+    /// `CitationSupportCheck.ClaimKind` codes of the first answer's
+    /// unsupported claims.
+    let unsupportedKinds: [String]
+    let unknownCitationIDs: Int
+    /// A corrective request was sent.
+    let retried: Bool
+    /// The corrected answer's supported rate; `nil` when no retry ran or it
+    /// cited nothing.
+    let retrySupportedRate: Double?
+    /// The answer shown was checked and supported.
+    let finalSupported: Bool
+
+    init(_ trace: CitationSupportTrace) {
+        citedSentences = trace.first.citedSentences
+        supportedSentences = trace.first.supportedSentences
+        supportedRate = Self.rate(trace.first)
+        unsupportedKinds = trace.first.unsupportedKinds
+        unknownCitationIDs = trace.first.unknownCitationIDs
+        retried = trace.retried
+        retrySupportedRate = trace.retry.flatMap(Self.rate)
+        finalSupported = trace.finalSupported
+    }
+
+    /// The first answer was fully supported.
+    var firstSupported: Bool { citedSentences > 0 && supportedSentences == citedSentences && unknownCitationIDs == 0 }
+
+    private static func rate(_ attempt: CitationSupportTrace.Attempt) -> Double? {
+        attempt.citedSentences == 0 ? nil : Double(attempt.supportedSentences) / Double(attempt.citedSentences)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case citedSentences, supportedSentences, supportedRate, unsupportedKinds, unknownCitationIDs
+        case retried, retrySupportedRate, finalSupported
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(citedSentences, forKey: .citedSentences)
+        try container.encode(supportedSentences, forKey: .supportedSentences)
+        try container.encode(supportedRate, forKey: .supportedRate)
+        try container.encode(unsupportedKinds, forKey: .unsupportedKinds)
+        try container.encode(unknownCitationIDs, forKey: .unknownCitationIDs)
+        try container.encode(retried, forKey: .retried)
+        try container.encode(retrySupportedRate, forKey: .retrySupportedRate)
+        try container.encode(finalSupported, forKey: .finalSupported)
     }
 }
 
@@ -382,7 +443,8 @@ enum EvalScoring {
             // Every vector match is fused into the ranked candidates, so a
             // match means vector search contributed a candidate.
             semantic: trace?.semanticSearch.map { $0.matchCount > 0 },
-            gate: trace?.gate.map(EvalGateReason.init)
+            gate: trace?.gate.map(EvalGateReason.init),
+            citationSupport: trace?.citationSupport.map(EvalCitationSupport.init)
         )
     }
 

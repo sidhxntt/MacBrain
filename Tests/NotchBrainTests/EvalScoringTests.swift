@@ -558,17 +558,17 @@ final class EvalScoringTests: XCTestCase {
 
         XCTAssertEqual(EvalReportRenderer.fileStem(generatedAt: generatedAt, revision: "abc1234"), "20261220-090507-abc1234")
         XCTAssertEqual(table, """
-        | Group | n | hit@6 | hit@16 | MRR | Evidence hit | Answer correct | Answer correct (model) | Fallback | Leak failures | Semantic |
-        |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-        | overall | 2 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 2/2 (100%) | 2/2 (100%) | 0 | 0 | – |
-        | (none) | 1 | – | – | – | – | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – |
-        | appleNotes | 1 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – |
+        | Group | n | hit@6 | hit@16 | MRR | Evidence hit | Answer correct | Answer correct (model) | Fallback | Leak failures | Semantic | Citation supported |
+        |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+        | overall | 2 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 2/2 (100%) | 2/2 (100%) | 0 | 0 | – | – |
+        | (none) | 1 | – | – | – | – | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – | – |
+        | appleNotes | 1 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – | – |
         """)
         XCTAssertEqual(categoryTable, """
-        | Group | n | hit@6 | hit@16 | MRR | Evidence hit | Answer correct | Answer correct (model) | Fallback | Leak failures | Semantic |
-        |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-        | lookup | 1 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – |
-        | public | 1 | – | – | – | – | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – |
+        | Group | n | hit@6 | hit@16 | MRR | Evidence hit | Answer correct | Answer correct (model) | Fallback | Leak failures | Semantic | Citation supported |
+        |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+        | lookup | 1 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – | – |
+        | public | 1 | – | – | – | – | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – | – |
         """)
         XCTAssertTrue(markdown.hasPrefix("# NotchBrain eval 20261220-090507-abc1234\n"))
         XCTAssertTrue(markdown.contains("- Questions skipped: 3 (invalid 1, unfilled 2)"))
@@ -604,7 +604,7 @@ final class EvalScoringTests: XCTestCase {
             "id", "category", "connector", "route", "terminal", "candidateCount", "evidenceCount",
             "latencyMs", "expectedRank", "hitAt6", "hitAt16", "evidenceHit", "citationHit",
             "factsMatched", "leaked", "fallback", "answerCorrect", "answerCorrectModel",
-            "semanticSearch", "semantic", "gate",
+            "semanticSearch", "semantic", "gate", "citationSupport",
         ]
 
         XCTAssertEqual(questions.map { Set($0.keys) }, [expectedKeys, expectedKeys])
@@ -667,6 +667,37 @@ final class EvalScoringTests: XCTestCase {
         XCTAssertEqual(object["intent"] as? String, "personal")
         XCTAssertEqual(object["intentLatencyMs"] as? Int, 312)
         XCTAssertEqual(object["intentDecision"] as? String, "classifier")
+    }
+
+    func testCitationSupportIsReportedAsCountsRatesAndKindCodes() throws {
+        let trace = CitationSupportTrace(
+            first: .init(citedSentences: 4, supportedSentences: 3, unsupportedClaims: 2, unsupportedKinds: ["name", "number"]),
+            retry: .init(citedSentences: 2, supportedSentences: 2),
+            retried: true
+        )
+        let support = EvalCitationSupport(trace)
+
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(support)) as? [String: Any]
+        )
+        XCTAssertEqual(Set(object.keys), [
+            "citedSentences", "supportedSentences", "supportedRate", "unsupportedKinds", "unknownCitationIDs",
+            "retried", "retrySupportedRate", "finalSupported",
+        ])
+        XCTAssertEqual(object["supportedRate"] as? Double, 0.75)
+        XCTAssertEqual(object["unsupportedKinds"] as? [String], ["name", "number"])
+        XCTAssertEqual(object["retrySupportedRate"] as? Double, 1)
+        XCTAssertEqual(object["finalSupported"] as? Bool, true)
+        XCTAssertFalse(support.firstSupported)
+
+        let unchecked = score("notes-owner", connector: "appleNotes", rank: 1, evidence: true, correct: true)
+        var checked = unchecked
+        checked.citationSupport = EvalCitationSupport(CitationSupportTrace(first: .init(citedSentences: 2, supportedSentences: 2)))
+        var failed = unchecked
+        failed.citationSupport = support
+        let row = EvalSummaryRow(group: "overall", scores: [unchecked, checked, failed])
+        XCTAssertEqual(row.citationSupported, EvalRatio(hits: 1, total: 2))
+        XCTAssertEqual(row.citationSupportedFinal, EvalRatio(hits: 2, total: 2))
     }
 
     // MARK: Helpers

@@ -216,6 +216,7 @@ per category. Both are also printed to the test log.
 | Fallback | Answers that are raw evidence excerpts instead of a model answer (terminal `citation-fallback` or `lexical-fallback`). |
 | Leak failures | Public questions that failed the leak check. |
 | Semantic | Questions where vector search contributed at least one retrieval candidate, out of the questions for which a semantic (vector) step ran. `0/n` means vector search ran but found nothing — on a migrated copy without `embed`, usually because no vectors exist. |
+| Citation supported | Model answers whose every cited sentence was backed by the source blocks it cites the first time (`CitationSupportCheck`: its numbers, dates, email addresses, identifiers, addresses and names appear in them), out of the questions whose cited model answer was checked. `citationSupportedFinal` in the JSON counts the answer shown, after the one corrective request. |
 
 Which questions a column counts:
 
@@ -248,6 +249,7 @@ when a metric does not apply):
 | `fallback`, `answerCorrect`, `answerCorrectModel` | As above. |
 | `semanticSearch` | What the semantic step of the last retrieval stage covered, counts only: `matches` (vector candidates), `searched` (sources scored), `pending` (sources still loading when the search stopped waiting), `skipped` (sources over the vector memory cap), `failed` (the question could not be embedded or searched). `null` when no semantic step ran. |
 | `semantic` | `matches` > 0; `null` when no semantic step ran. |
+| `citationSupport` | The citation support check of the model's answer, numbers and codes only: `citedSentences` and `supportedSentences` of the first answer, `supportedRate` (their ratio), `unsupportedKinds` (`number`, `date`, `email`, `identifier`, `url`, `name`), `unknownCitationIDs` (cited IDs no block has), `retried` (a corrective request was sent), `retrySupportedRate`, and `finalSupported` (the answer shown was checked and backed). `null` when no cited model answer was checked. |
 
 The JSON also holds `summary` (overall and per connector), `categorySummary`,
 `skipped` (question ID to reason), and `preparation`:

@@ -84,6 +84,10 @@ struct RetrievalTrace: Equatable, Sendable {
     /// Why the relevance gate let local evidence in or kept it out, with the
     /// raw scores it judged (no text). `nil` when no retrieval stage ran.
     let gate: RetrievalGateTrace?
+    /// Whether the cited sentences of the model's answer were backed by the
+    /// blocks they cite, counts only. `nil` when no cited model answer was
+    /// checked.
+    let citationSupport: CitationSupportTrace?
 
     /// - Parameters:
     ///   - rankedCandidates: `nil` when no retrieval stage ran.
@@ -100,10 +104,12 @@ struct RetrievalTrace: Equatable, Sendable {
         documents: [RetrievalTraceEvidence] = [],
         semanticSearch: VectorSearchSummary? = nil,
         gate: RetrievalGateTrace? = nil,
+        citationSupport: CitationSupportTrace? = nil,
         terminal: String,
         answer: String
     ) {
         self.gate = gate
+        self.citationSupport = citationSupport
         self.plan = plan
         self.route = route
         self.retrievalRan = rankedCandidates != nil
@@ -151,7 +157,8 @@ struct RetrievalTraceRecorder: Sendable {
         terminal: String,
         answer: String,
         evidence: [RetrievalEvidence] = [],
-        documents: @autoclosure () -> [RetrievalTraceEvidence] = []
+        documents: @autoclosure () -> [RetrievalTraceEvidence] = [],
+        citationSupport: CitationSupportTrace? = nil
     ) {
         guard let sink else { return }
         sink(RetrievalTrace(
@@ -163,10 +170,66 @@ struct RetrievalTraceRecorder: Sendable {
             documents: documents(),
             semanticSearch: semanticSearch,
             gate: gate,
+            citationSupport: citationSupport,
             terminal: terminal,
             answer: answer
         ))
     }
+}
+
+/// The citation support check of one answer (`CitationSupportCheck`):
+/// counts and claim kinds, never the claims themselves.
+struct CitationSupportTrace: Equatable, Sendable {
+    struct Attempt: Equatable, Sendable {
+        let citedSentences: Int
+        let supportedSentences: Int
+        let unsupportedClaims: Int
+        let unknownCitationIDs: Int
+        /// `CitationSupportCheck.ClaimKind` raw values of the unsupported
+        /// claims, sorted, each once.
+        let unsupportedKinds: [String]
+
+        init(_ result: CitationSupportCheck.Result) {
+            citedSentences = result.citedSentences
+            supportedSentences = result.supportedSentences
+            unsupportedClaims = result.unsupported.count
+            unknownCitationIDs = result.unknownCitationIDs.count
+            unsupportedKinds = Set(result.unsupported.map(\.kind.rawValue)).sorted()
+        }
+
+        init(
+            citedSentences: Int,
+            supportedSentences: Int,
+            unsupportedClaims: Int = 0,
+            unknownCitationIDs: Int = 0,
+            unsupportedKinds: [String] = []
+        ) {
+            self.citedSentences = citedSentences
+            self.supportedSentences = supportedSentences
+            self.unsupportedClaims = unsupportedClaims
+            self.unknownCitationIDs = unknownCitationIDs
+            self.unsupportedKinds = unsupportedKinds
+        }
+
+        var isSupported: Bool { unsupportedClaims == 0 && unknownCitationIDs == 0 }
+    }
+
+    /// The model's first answer.
+    let first: Attempt
+    /// The answer to the corrective request, when the first failed and the
+    /// second came back cited; `nil` when no retry ran or it cited nothing.
+    var retry: Attempt?
+    /// A corrective request was sent.
+    var retried: Bool
+
+    init(first: Attempt, retry: Attempt? = nil, retried: Bool = false) {
+        self.first = first
+        self.retry = retry
+        self.retried = retried
+    }
+
+    /// The answer shown was checked and supported.
+    var finalSupported: Bool { (retry ?? (retried ? nil : first))?.isSupported ?? false }
 }
 
 /// The relevance gate's inputs and outcome for one question, scores and fixed

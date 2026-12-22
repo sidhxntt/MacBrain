@@ -407,7 +407,7 @@ struct ResponseCachePolicyTests {
         #expect(fixture.traces.all.map(\.terminal) == ["local-no-evidence", "local-no-evidence"])
         // The fixture's notes have no vectors yet (their first backfill), so
         // the reply says meaning-based search is still being prepared.
-        #expect(first == StreamingChatResponder.scopedNoEvidenceWhileIndexingMessage)
+        #expect(first == StreamingChatResponder.noEvidenceMessage(scope: [.appleNotes], semanticIncomplete: true))
         #expect(await cache.writes == 0)
     }
 

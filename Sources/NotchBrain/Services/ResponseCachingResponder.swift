@@ -40,7 +40,10 @@ struct ResponseCacheKey: Sendable, Hashable {
     /// 3: folder sources embed a ranked, budgeted subset (Task C4).
     /// 4: structured questions are answered by typed operations (Task 10).
     /// 5: the relevance gate asks the intent check first (Task 8).
-    static let pipelineVersion = 5
+    /// 6: cited sentences are checked against their blocks and retried once,
+    ///    history loses its citation markers, scoped no-evidence replies name
+    ///    their sources (Task 11).
+    static let pipelineVersion = 6
 
     let value: String
     let model: String

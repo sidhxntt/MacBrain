@@ -370,7 +370,8 @@ struct PromptAssembly: Sendable, Equatable {
     let estimatedTokens: Int
 }
 
-private extension ChatMessage {
+extension ChatMessage {
+    /// The same message, keeping its identity and grounding, with other text.
     func replacingText(with text: String) -> ChatMessage {
         ChatMessage(
             id: id,

@@ -1,0 +1,501 @@
+import XCTest
+@testable import NotchBrain
+
+final class CitationSupportCheckTests: XCTestCase {
+    private let utc = TimeZone(identifier: "UTC")!
+    /// 2026-12-23 10:00 UTC.
+    private let now = Date(timeIntervalSince1970: 1_798_020_000)
+
+    private var checker: CitationSupportCheck {
+        let now = now
+        return CitationSupportCheck(timeZone: utc, now: { now })
+    }
+
+    private func evidence(
+        _ id: String,
+        title: String = "Plumber quote",
+        type: SourceConnectorKind = .appleNotes,
+        date: Date? = nil,
+        metadata: [String: String] = [:],
+        _ excerpt: String
+    ) -> RetrievalEvidence {
+        RetrievalEvidence(
+            citationID: id, chunkID: UUID(), sourceTitle: title, sourceType: type.rawValue,
+            sourcePath: "note-\(id)", sourceDate: date, excerpt: excerpt, startOffset: 0,
+            endOffset: excerpt.count, pageNumber: nil, score: 1, metadata: metadata
+        )
+    }
+
+    private func unsupported(_ answer: String, _ evidence: [RetrievalEvidence]) -> [String] {
+        checker.check(answer, evidence: evidence).unsupported.map(\.text)
+    }
+
+    // MARK: Numbers
+
+    func testNumbersMustAppearInTheCitedBlockAfterNormalisation() {
+        let quote = [evidence("S1", "Harbor Plumbing quoted 1200 dollars, 480.00 for parts, on invoice total 007.")]
+
+        XCTAssertEqual(unsupported("Harbor Plumbing quoted 1,200 dollars [S1].", quote), [])
+        XCTAssertEqual(unsupported("Parts cost $480 [S1].", quote), [])
+        XCTAssertEqual(unsupported("The total was 7 [S1].", quote), [])
+        XCTAssertEqual(unsupported("Harbor Plumbing quoted 1,250 dollars [S1].", quote), ["1,250"])
+        XCTAssertEqual(unsupported("Parts cost 48 dollars [S1].", quote), ["48"])
+    }
+
+    func testNumberWordsAndClockTimesInTheBlockSupportDigits() {
+        let visit = [evidence("S1", title: "Plumber visit", "Harbor Plumbing comes Thursday at nine in the morning; the call is at 17:00.")]
+
+        XCTAssertEqual(unsupported("Harbor Plumbing comes on Thursday at 9 AM [S1].", visit), [])
+        XCTAssertEqual(unsupported("The call is at 5pm [S1].", visit), [])
+        XCTAssertEqual(unsupported("The call is at 5:00 [S1].", visit), [])
+        XCTAssertEqual(unsupported("Harbor Plumbing comes at 10 AM [S1].", visit), ["10"])
+    }
+
+    // MARK: Dates
+
+    func testDatesMatchAcrossFormats() {
+        let booking = [evidence("S1", title: "Venue booking", "The hall is booked for 2026-12-23.")]
+
+        for answer in [
+            "The hall is booked for 23 December [S1].",
+            "The hall is booked for December 23rd, 2026 [S1].",
+            "The hall is booked for 23/12/2026 [S1].",
+            "The hall is booked for Dec 23 [S1].",
+        ] {
+            XCTAssertEqual(unsupported(answer, booking), [], answer)
+        }
+        XCTAssertEqual(unsupported("The hall is booked for 24 December [S1].", booking), ["24 December"])
+        XCTAssertEqual(
+            unsupported("The hall is booked for 23 December 2025 [S1].", booking),
+            ["23 December 2025"],
+            "A year the answer gives must be the block's."
+        )
+    }
+
+    func testTheBlockHeaderDatesAndRelativeDaysSupportADate() throws {
+        let sent = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-18T09:14:00Z"))
+        let mail = [evidence("S1", title: "Deposit", type: .appleMail, date: sent, "Please pay the deposit.")]
+        XCTAssertEqual(unsupported("The landlord asked on 18 December [S1].", mail), [], "The header's item date.")
+
+        let reminder = [evidence("S1", title: "Dentist", "Dentist appointment tomorrow at 4.")]
+        XCTAssertEqual(
+            unsupported("The dentist appointment is on 24 December at 4 [S1].", reminder), [],
+            "A relative day in the block is the day it names today."
+        )
+    }
+
+    // MARK: Names
+
+    func testCapitalisedNamesMustAppearIgnoringCaseAndPossessives() {
+        let venue = [evidence("S1", title: "Venue", "riya booked the hall; Karan pays the deposit.")]
+
+        XCTAssertEqual(unsupported("The hall was booked by Riya [S1].", venue), [])
+        XCTAssertEqual(unsupported("The deposit is Karan's to pay [S1].", venue), [])
+        XCTAssertEqual(unsupported("The hall was booked by Arjun [S1].", venue), ["Arjun"])
+        XCTAssertEqual(
+            unsupported("Arjun booked the hall [S1].", venue), [],
+            "A sentence's first word says nothing by its capital."
+        )
+        XCTAssertEqual(
+            unsupported("On Thursday, the hall in Apple Notes was booked [S1].", venue), [],
+            "Weekdays, months and source names are common words."
+        )
+        XCTAssertEqual(unsupported("- **Booked by:** Arjun [S1]", venue), [], "A label's value opens a clause.")
+    }
+
+    // MARK: Addresses and identifiers
+
+    func testEmailsURLsAndIdentifiersAreNormalised() {
+        let ticket = [evidence(
+            "S1", title: "Release ticket",
+            "Ticket ORBIT 731 ships version 1.2.3. Contact Nila.Quill@Example.com or see https://status.example.com/orbit/ and the notes in plan.md."
+        )]
+
+        XCTAssertEqual(unsupported("The ticket is ORBIT-731 [S1].", ticket), [])
+        XCTAssertEqual(unsupported("It ships v1.2.3 [S1].", ticket), [])
+        XCTAssertEqual(unsupported("Write to nila.quill@example.com [S1].", ticket), [])
+        XCTAssertEqual(unsupported("See www.status.example.com/orbit [S1].", ticket), [])
+        XCTAssertEqual(unsupported("See https://status.example.com/orbit/ [S1].", ticket), [])
+        XCTAssertEqual(unsupported("The plan is in plan.md [S1].", ticket), [])
+
+        XCTAssertEqual(unsupported("The ticket is ORBIT-732 [S1].", ticket), ["ORBIT-732"])
+        XCTAssertEqual(unsupported("It ships v1.2.4 [S1].", ticket), ["v1.2.4"])
+        XCTAssertEqual(unsupported("Write to nila@example.com [S1].", ticket), ["nila@example.com"])
+        XCTAssertEqual(unsupported("See https://status.example.org [S1].", ticket), ["https://status.example.org"])
+        XCTAssertEqual(unsupported("Order #4521 is open [S1].", ticket), ["#4521"])
+    }
+
+    // MARK: Sentences and citations
+
+    func testEachSentenceIsCheckedAgainstTheBlocksItCites() {
+        let blocks = [
+            evidence("S1", title: "Quote", "Harbor Plumbing quoted 480 dollars."),
+            evidence("S2", title: "Visit", "The visit is on Thursday."),
+        ]
+
+        XCTAssertEqual(unsupported("Harbor Plumbing quoted 480 dollars [S1]. The visit is on Thursday [S2].", blocks), [])
+        XCTAssertEqual(
+            unsupported("Harbor Plumbing quoted 480 dollars [S2].", blocks), ["480", "Plumbing"],
+            "A claim is checked against the block its sentence cites, not every block."
+        )
+        XCTAssertEqual(unsupported("It costs 480 dollars and comes on Thursday [S1][S2].", blocks), [])
+        XCTAssertEqual(
+            unsupported("Harbor Plumbing quoted 480 dollars. [S1] The visit is on Thursday. [S2]", blocks), [],
+            "A citation after the full stop belongs to the sentence before it."
+        )
+        XCTAssertEqual(
+            unsupported("Some 900 people might come. Harbor Plumbing quoted 480 dollars [S1].", blocks), [],
+            "A sentence without a citation is not checked here."
+        )
+        XCTAssertEqual(unsupported("- Quote: 480 dollars [S1]\n- Visit: Friday 9 [S2]", blocks), ["9"])
+    }
+
+    func testFalseCitationShapesAreUnsupported() {
+        let blocks = [evidence("S1", "Harbor Plumbing quoted 480 dollars.")]
+
+        let quarter = checker.check("Harbor Plumbing quoted 480 dollars [Q3].", evidence: blocks)
+        XCTAssertEqual(quarter.unknownCitationIDs, ["Q3"])
+        XCTAssertFalse(quarter.isSupported)
+        XCTAssertEqual(quarter.supportedSentences, 0)
+
+        let beyond = checker.check("It was 480 dollars [S1]. The visit is Friday [S9].", evidence: blocks)
+        XCTAssertEqual(beyond.unknownCitationIDs, ["S9"])
+        XCTAssertEqual(beyond.citedSentences, 2)
+        XCTAssertEqual(beyond.supportedSentences, 1)
+
+        let supported = checker.check("It was 480 dollars [S1].", evidence: blocks)
+        XCTAssertTrue(supported.isSupported)
+        XCTAssertEqual(supported.citedSentences, 1)
+        XCTAssertEqual(supported.supportedSentences, 1)
+    }
+
+    func testCorrectionNamesTheUnsupportedClaimsAndValidIDsButNoBlockText() {
+        let blocks = [evidence("S1", "Harbor Plumbing quoted 480 dollars to repair the kitchen sink.")]
+        let result = checker.check("Arjun from Harbor Plumbing quoted 520 dollars [S1]. It is due Friday [Q3].", evidence: blocks)
+
+        let correction = CitationSupportCheck.correction(for: result, citationIDs: ["S1", "S2"])
+
+        XCTAssertTrue(correction.contains("\"520\""), correction)
+        XCTAssertTrue(correction.contains("[Q3]"), correction)
+        XCTAssertTrue(correction.contains("the source blocks are [S1], [S2]"), correction)
+        XCTAssertTrue(correction.contains(NotFoundSentinel.token))
+        XCTAssertFalse(correction.contains("kitchen sink"), "The correction carries nothing of the blocks.")
+    }
+
+    func testStaleMarkersAreRemovedFromHistoryText() {
+        XCTAssertEqual(
+            CitationValidator.removingCitationMarkers(
+                from: "He quoted 480 dollars [S1]. The visit is Thursday [S2][S3].\n\n### Sources\n- [S1](file:///tmp/q.md) [folder] Quote\n- [S2] [appleNotes] Visit"
+            ),
+            "He quoted 480 dollars. The visit is Thursday.\n\n### Sources\n- [folder] Quote\n- [appleNotes] Visit"
+        )
+    }
+}
+
+final class CitationSupportResponderTests: XCTestCase {
+    private var directory: URL?
+
+    override func tearDown() {
+        if let directory { try? FileManager.default.removeItem(at: directory) }
+        super.tearDown()
+    }
+
+    private let question = "What did Harbor Plumbing charge for the kitchen sink?"
+
+    func testSupportedAnswerIsShownAfterOneRequest() async throws {
+        let fixture = try await makeFixture(answers: ["Harbor Plumbing quoted 480 dollars for the kitchen sink [S1]."])
+
+        let answer = try await fixture.ask(question)
+
+        let trace = try XCTUnwrap(fixture.traces.last)
+        XCTAssertEqual(trace.terminal, "ready")
+        XCTAssertTrue(answer.hasPrefix("Harbor Plumbing quoted 480 dollars for the kitchen sink [S1].\n\n### Sources\n"))
+        XCTAssertEqual(fixture.provider.chatCallCount, 1)
+        let support = try XCTUnwrap(trace.citationSupport)
+        XCTAssertFalse(support.retried)
+        XCTAssertEqual(support.first.citedSentences, 1)
+        XCTAssertEqual(support.first.supportedSentences, 1)
+        XCTAssertTrue(support.finalSupported)
+    }
+
+    func testUnsupportedAnswerIsAskedAgainOnceWithACorrection() async throws {
+        let fixture = try await makeFixture(answers: [
+            "Harbor Plumbing quoted 520 dollars for the kitchen sink [S1].",
+            "Harbor Plumbing quoted 480 dollars for the kitchen sink [S1].",
+        ])
+
+        let answer = try await fixture.ask(question)
+
+        let trace = try XCTUnwrap(fixture.traces.last)
+        XCTAssertEqual(trace.terminal, "ready")
+        XCTAssertTrue(answer.hasPrefix("Harbor Plumbing quoted 480 dollars"))
+        XCTAssertFalse(answer.contains("520"))
+        XCTAssertEqual(fixture.provider.chatCallCount, 2)
+
+        let first = try XCTUnwrap(fixture.provider.calls.first)
+        let retry = try XCTUnwrap(fixture.provider.calls.last)
+        XCTAssertEqual(retry.first, first.first, "The same source blocks.")
+        let correction = try XCTUnwrap(retry.last?.content)
+        XCTAssertTrue(correction.hasPrefix(question), "The question, then the correction.")
+        XCTAssertTrue(correction.contains("Your previous reply stated \"520\""), correction)
+
+        let support = try XCTUnwrap(trace.citationSupport)
+        XCTAssertTrue(support.retried)
+        XCTAssertEqual(support.first.unsupportedClaims, 1)
+        XCTAssertEqual(support.first.unsupportedKinds, ["number"])
+        XCTAssertEqual(support.retry?.isSupported, true)
+        XCTAssertTrue(support.finalSupported)
+    }
+
+    func testAnswerUnsupportedTwiceFallsBackToTheEvidence() async throws {
+        let fixture = try await makeFixture(answers: [
+            "Harbor Plumbing quoted 520 dollars [S1].",
+            "The quote from Arjun was 480 dollars [S1].",
+            "Never asked for.",
+        ])
+
+        let answer = try await fixture.ask(question)
+
+        let trace = try XCTUnwrap(fixture.traces.last)
+        XCTAssertEqual(trace.terminal, "citation-fallback")
+        XCTAssertTrue(answer.hasPrefix(StreamingChatResponder.evidenceFallbackOpening))
+        XCTAssertFalse(answer.contains("520"))
+        XCTAssertFalse(answer.contains("Arjun"))
+        XCTAssertEqual(fixture.provider.chatCallCount, 2, "One corrective request, no more.")
+        let support = try XCTUnwrap(trace.citationSupport)
+        XCTAssertEqual(support.retry?.unsupportedKinds, ["name"])
+        XCTAssertFalse(support.finalSupported)
+    }
+
+    func testAnInventedCitationIDIsCorrectedWithTheValidOnes() async throws {
+        let fixture = try await makeFixture(answers: [
+            "Harbor Plumbing quoted 480 dollars [Q3].",
+            "Harbor Plumbing quoted 480 dollars [S1].",
+        ])
+
+        let answer = try await fixture.ask(question)
+
+        XCTAssertEqual(fixture.traces.last?.terminal, "ready")
+        XCTAssertTrue(answer.hasPrefix("Harbor Plumbing quoted 480 dollars [S1]."))
+        let correction = try XCTUnwrap(fixture.provider.calls.last?.last?.content)
+        XCTAssertTrue(correction.contains("cited [Q3], which is not the ID of any source block; the source blocks are [S1]"), correction)
+        XCTAssertEqual(fixture.traces.last?.citationSupport?.first.unknownCitationIDs, 1)
+    }
+
+    func testAnUncitedAnswerIsNotRetried() async throws {
+        let fixture = try await makeFixture(answers: ["Harbor Plumbing quoted 480 dollars.", "Never asked for."])
+
+        let answer = try await fixture.ask(question)
+
+        XCTAssertEqual(fixture.traces.last?.terminal, "citation-fallback")
+        XCTAssertTrue(answer.hasPrefix(StreamingChatResponder.evidenceFallbackOpening))
+        XCTAssertEqual(fixture.provider.chatCallCount, 1)
+        XCTAssertNil(fixture.traces.last?.citationSupport)
+    }
+
+    func testCorrectionMaySayNotFound() async throws {
+        let fixture = try await makeFixture(answers: ["Harbor Plumbing quoted 520 dollars [S1].", "NOT_IN_SOURCES"])
+
+        let answer = try await fixture.ask(question)
+
+        XCTAssertEqual(fixture.traces.last?.terminal, "local-not-found")
+        XCTAssertTrue(answer.hasPrefix(NotFoundSentinel.replyOpening))
+    }
+
+    func testStaleCitationMarkersInHistoryNeverReachTheModel() async throws {
+        let fixture = try await makeFixture(answers: ["Harbor Plumbing quoted 480 dollars for the kitchen sink [S1]."])
+        let earlier = "The visit is on Thursday at nine [S3].\n\n### Sources\n- [S3] [appleNotes] Plumber visit\n\n"
+        let history = [
+            ChatMessage(role: .user, text: "When is the Harbor Plumbing visit?"),
+            ChatMessage(role: .assistant, text: earlier),
+        ]
+
+        _ = try await fixture.ask(question, history: history)
+
+        let sent = fixture.provider.lastMessages.dropFirst().filter { $0.role == .assistant }
+        XCTAssertEqual(sent.map(\.content), ["The visit is on Thursday at nine.\n\n### Sources\n- [appleNotes] Plumber visit\n\n"])
+        XCTAssertFalse(fixture.provider.lastMessages.dropFirst().contains { $0.content.contains("[S3]") })
+    }
+
+    // MARK: No-evidence reply (handoff 9.2)
+
+    func testScopedQuestionWithNoEvidenceNamesItsSourceWithoutTheModelAndIsNeverCached() async throws {
+        let fixture = try await makeFixture(answers: ["Never asked for."])
+        let cache = SupportRecordingCache()
+        let cached = ResponseCachingResponder(
+            upstream: fixture.responder,
+            cache: cache,
+            sourceRevisionProvider: fixture.repository,
+            selectedModel: { "qwen3:8b" }
+        )
+        let scoped = "Search my notes for the gutter cleaning invoice from Brightside"
+
+        var answer = ""
+        for try await token in cached.stream(ChatRequest(question: scoped)) { answer.append(token) }
+
+        XCTAssertEqual(fixture.traces.last?.plan, .evidenceSearch(scope: [.appleNotes]))
+        XCTAssertEqual(fixture.traces.last?.terminal, "local-no-evidence")
+        XCTAssertTrue(answer.hasPrefix("I couldn't find matching material in Apple Notes."), answer)
+        XCTAssertEqual(fixture.provider.chatCallCount, 0)
+        let stored = await cache.stored
+        XCTAssertEqual(stored, [])
+    }
+
+    func testPersonalLookupWithNoEvidenceIsAnsweredWithoutTheModel() async throws {
+        let fixture = try await makeFixture(answers: ["Never asked for."])
+
+        let answer = try await fixture.ask("What did my landlord say about the gutter cleaning invoice?")
+
+        XCTAssertEqual(fixture.traces.last?.terminal, "local-no-evidence")
+        XCTAssertTrue(
+            [StreamingChatResponder.personalQuestionNotFoundMessage, StreamingChatResponder.personalQuestionWhileIndexingMessage]
+                .contains(answer),
+            answer
+        )
+        XCTAssertEqual(fixture.provider.chatCallCount, 0)
+        XCTAssertFalse(ResponseCachePolicy.mayStore(answer))
+    }
+
+    func testPublicQuestionStillReachesTheModel() async throws {
+        let fixture = try await makeFixture(answers: ["Paris is the capital of France."])
+
+        let answer = try await fixture.ask("What is the capital of France?")
+
+        XCTAssertEqual(answer, "Paris is the capital of France.")
+        XCTAssertEqual(fixture.provider.chatCallCount, 1)
+    }
+
+    func testEveryScopedReplyFormIsRefusedByTheCache() {
+        for scope: Set<SourceConnectorKind> in [[.appleNotes], [.appleMail, .calendar], [.appleNotes, .appleMail, .calendar, .reminders]] {
+            for incomplete in [false, true] {
+                let reply = StreamingChatResponder.noEvidenceMessage(scope: scope, semanticIncomplete: incomplete)
+                XCTAssertFalse(ResponseCachePolicy.mayStore(reply), reply)
+            }
+        }
+        XCTAssertEqual(
+            StreamingChatResponder.noEvidenceMessage(scope: [.appleNotes, .appleMail, .calendar, .reminders], semanticIncomplete: false),
+            StreamingChatResponder.scopedNoEvidenceMessage
+        )
+        XCTAssertEqual(
+            StreamingChatResponder.noEvidenceMessage(scope: [.appleMail, .calendar], semanticIncomplete: false),
+            "I couldn't find matching material in Apple Calendar or Apple Mail."
+        )
+    }
+
+    private func makeFixture(answers: [String]) async throws -> SupportFixture {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("notchbrain-citation-support-" + UUID().uuidString, isDirectory: true)
+        self.directory = directory
+        return try await SupportFixture(directory: directory, answers: answers)
+    }
+}
+
+private struct SupportFixture {
+    let repository: LocalSourceRepository
+    let provider: SupportProbeProvider
+    let responder: StreamingChatResponder
+    let traces = EvalTraceBox()
+    let grounding = AnswerGroundingRecorder()
+
+    init(directory: URL, answers: [String]) async throws {
+        let database = try NotchBrainDatabase(url: directory.appendingPathComponent("macbrain.sqlite"))
+        let repository = LocalSourceRepository(
+            fileURL: directory.appendingPathComponent("local-sources.json"),
+            database: database
+        )
+        try await repository.bootstrap()
+        let notes = ConnectorRecord(
+            kind: .appleNotes,
+            displayName: "Home",
+            configuration: .init(initialSyncCompleted: true),
+            status: .ready,
+            lastSuccessfulSync: .now
+        )
+        _ = try await repository.commitSourceGeneration(record: notes, documents: [
+            Self.document(notes, "Plumber quote", "Dev from Harbor Plumbing quoted 480 dollars to repair the kitchen sink."),
+            Self.document(notes, "Plumber visit", "Harbor Plumbing is booked for Thursday at nine in the morning."),
+        ])
+        let provider = SupportProbeProvider(answers: answers)
+        let traces = traces
+        self.repository = repository
+        self.provider = provider
+        responder = StreamingChatResponder(
+            provider: provider,
+            repository: repository,
+            selectedModel: { "qwen3:8b" },
+            fallback: LocalMockChatResponder(),
+            retrievalTrace: { traces.record($0) }
+        )
+    }
+
+    func ask(_ question: String, history: [ChatMessage] = []) async throws -> String {
+        var answer = ""
+        for try await token in responder.stream(ChatRequest(
+            question: question,
+            conversation: history,
+            grounding: grounding
+        )) {
+            answer.append(token)
+        }
+        return answer
+    }
+
+    private static func document(_ record: ConnectorRecord, _ title: String, _ text: String) -> ConnectorDocument {
+        ConnectorDocument(
+            connectorID: record.id,
+            externalID: title.lowercased().replacingOccurrences(of: " ", with: "-"),
+            title: title,
+            text: text,
+            sourceLabel: record.displayName
+        )
+    }
+}
+
+private final class SupportProbeProvider: InferenceProvider, @unchecked Sendable {
+    private let lock = NSLock()
+    private var answers: [String]
+    private var chatCalls = [[InferenceChatMessage]]()
+
+    init(answers: [String]) {
+        self.answers = answers
+    }
+
+    var calls: [[InferenceChatMessage]] { lock.withLock { chatCalls } }
+    var lastMessages: [InferenceChatMessage] { lock.withLock { chatCalls.last ?? [] } }
+    var chatCallCount: Int { lock.withLock { chatCalls.count } }
+
+    func status() async -> InferenceProviderStatus {
+        .ready(models: [.init(name: "qwen3:8b", size: nil, parameterSize: "8B", quantization: "Q4_K_M")])
+    }
+
+    func streamChat(model: String, messages: [InferenceChatMessage]) -> AsyncThrowingStream<String, Error> {
+        let answer = lock.withLock {
+            chatCalls.append(messages)
+            return answers.isEmpty ? "" : answers.removeFirst()
+        }
+        return AsyncThrowingStream { continuation in
+            continuation.yield(answer)
+            continuation.finish()
+        }
+    }
+
+    func embeddings(model: String, input: [String]) async throws -> [InferenceEmbedding] {
+        input.map { _ in InferenceEmbedding(values: [1, 0]) }
+    }
+
+    func pull(model: String) -> AsyncThrowingStream<OllamaPullProgress, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+}
+
+private actor SupportRecordingCache: ResponseCaching {
+    private var responses = [ResponseCacheKey: CachedResponse]()
+    private(set) var stored = [String]()
+
+    func response(for key: ResponseCacheKey) async -> CachedResponse? { responses[key] }
+
+    func store(_ response: CachedResponse, for key: ResponseCacheKey) async {
+        responses[key] = response
+        stored.append(response.text)
+    }
+}

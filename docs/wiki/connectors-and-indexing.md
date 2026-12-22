@@ -43,7 +43,7 @@ The source list distinguishes "scan succeeded, no items" from a failure.
 
 A developer folder is mostly output nobody asks about. `FolderIndexingRules` leaves out, by name and size while listing: dependency, build, and tool-cache directories (`node_modules`, `.venv`, `__pycache__`, `target`, `.next`, `.cache`, and others); `out/` and `generated/` next to a build marker; lock files; minified bundles, `*.map`, and chunk files; data dumps (`*.csv`, `*.jsonl`, `*.sqlite*`, `*.db` and similar above 256 KiB, `*.json` above 512 KiB); code files above 1 MB and documents (Markdown, text, PDF) above 10 MB; extensionless files that do not sniff as text; and linked Git worktrees verifiably duplicating a repository the scan also reads (the "Index duplicate Git worktrees" setting includes them). By content, when a file is read: minified files (most bytes in lines over 1,000 characters), and chunks past 200 per code file or 1,000 per document. Folder sources share an embedding budget of 150,000 chunks, filled in priority order; the rest stay keyword-searchable, and the source shows how far its semantic index reaches.
 
-<!-- NUMBERS:folder-index-size -->
+Measured: in synthetic tests the size rules cut a large folder from 575,927 to 137,990 chunks and peak memory from 1,095 MB to 350 MB (Task C4). On the user's code folder, about 53,000 files and an estimated 561,000 chunks under the earlier rules became 15,878 files and 109,683 chunks after the relaunch, all embedded within the 150,000-chunk budget (`relaunch-20261223`).
 
 ## Exclusions and limits
 

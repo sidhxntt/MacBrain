@@ -8,7 +8,7 @@ NotchBrain uses Ollama only through `127.0.0.1`. It never needs a hosted AI acco
 
 Answers are built from local evidence through hybrid retrieval (BM25F keyword search and 256-dimension Matryoshka vectors fused by reciprocal rank fusion), a local intent check in front of the relevance gate, typed connector queries for date, person, and status questions, and a citation support check. [Architecture](./architecture.md) describes the pipeline and [Local-first RAG architecture](./local-first-rag-architecture.md#notchbrain-as-one-implementation) walks through it. Accuracy is measured on the user's own data with `make eval` and `make eval-prepared`; the questions file `eval/questions.local.json`, results, and snapshots are gitignored and stay on the Mac. See [eval/README.md](../eval/README.md) and [Beta metrics](./beta-metrics.md#real-data-answer-accuracy).
 
-<!-- NUMBERS:eval-overall -->
+Measured on 55 real-data questions (silver ground truth written by Claude from the user's own data with the user's authorisation), qwen3:8b with nomic-embed-text, same pre-relaunch snapshot: answer correct 28/55 (51%) at the baseline (`BASELINE-7eab9bb`) and 43/55 (78%) at the final head (`FINALsnap-f56698e`); hit@6 25/32 → 32/35, hit@16 27/32 → 33/35, MRR 0.75 → 0.90, evidence hit 26/35 → 32/35; 0 leak failures in both. The first run on the relaunched real index (`FINALrelaunch-f56698e`, 21/55) is not a valid accuracy figure, because the Code folder source indexed the eval files themselves; see [the final report](plans/2026-12-20-answer-accuracy-report.md).
 
 This is the self-contained source of truth for NotchBrain, a native macOS, local-first AI memory and work assistant with a system-wide edge sidebar.
 

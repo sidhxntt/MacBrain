@@ -472,8 +472,9 @@ The MVP is successful if a user can:
 
 Answer accuracy is tracked on the user's own questions with `make eval` (hit@6, hit@16, MRR, evidence hit, answer correctness, and leak failures for general questions), and the relevance gate on a held-out question set the implementation was never tuned against (general-question leak rate at most 5%, personal-question recall at least 0.75).
 
-<!-- NUMBERS:eval-overall -->
-<!-- NUMBERS:heldout-gate -->
+Measured on 55 real-data questions (silver ground truth written by Claude from the user's own data with the user's authorisation), qwen3:8b with nomic-embed-text, same pre-relaunch snapshot: answer correct 28/55 (51%) at the baseline (`BASELINE-7eab9bb`) and 43/55 (78%) at the final head (`FINALsnap-f56698e`); hit@6 25/32 → 32/35, hit@16 27/32 → 33/35, MRR 0.75 → 0.90, evidence hit 26/35 → 32/35; 0 leak failures in both. The first run on the relaunched real index (`FINALrelaunch-f56698e`, 21/55) is not a valid accuracy figure, because the Code folder source indexed the eval files themselves; see [the final report](plans/2026-12-20-answer-accuracy-report.md).
+
+Held-out v3 (`heldout-v3-final`: 300 synthetic questions, never fed back, measured once at f56698e with real nomic-embed-text vectors): general-question leaks 5/130 (3.8%), generic-"I" leaks 1/20, personal recall 103/120 (0.86). Both targets are met. The earlier v2 set (measured 3 times, aggregate feedback only) gave 4/130 leaks and 100/120 recall at 8c6a441, the Task 8 merge.
 
 The decisive product test is:
 

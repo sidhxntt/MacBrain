@@ -16,7 +16,7 @@ A local chat-model request labels each evidence-search question PERSONAL or GENE
 
 While meaning-based search is still being prepared for some items, a personal question with nothing accepted says so instead of "not found". The retrieval trace records the label, its latency, and whether the classifier, the fallback, or the rules decided.
 
-<!-- NUMBERS:heldout-gate -->
+Held-out v3 (`heldout-v3-final`: 300 synthetic questions, never fed back, measured once at f56698e with real nomic-embed-text vectors): general-question leaks 5/130 (3.8%), generic-"I" leaks 1/20, personal recall 103/120 (0.86). Both targets are met. The earlier v2 set (measured 3 times, aggregate feedback only) gave 4/130 leaks and 100/120 recall at 8c6a441, the Task 8 merge.
 
 ## Typed connector queries
 

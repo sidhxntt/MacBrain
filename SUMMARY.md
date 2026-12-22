@@ -257,4 +257,4 @@ own index against a gitignored questions file (`eval/questions.local.json`)
 and writes counts and metrics only, never answers or titles. See
 [eval/README.md](eval/README.md).
 
-<!-- NUMBERS:eval-overall -->
+Measured on 55 real-data questions (silver ground truth written by Claude from the user's own data with the user's authorisation), qwen3:8b with nomic-embed-text, same pre-relaunch snapshot: answer correct 28/55 (51%) at the baseline (`BASELINE-7eab9bb`) and 43/55 (78%) at the final head (`FINALsnap-f56698e`); hit@6 25/32 → 32/35, hit@16 27/32 → 33/35, MRR 0.75 → 0.90, evidence hit 26/35 → 32/35; 0 leak failures in both. The first run on the relaunched real index (`FINALrelaunch-f56698e`, 21/55) is not a valid accuracy figure, because the Code folder source indexed the eval files themselves; see [the final report](docs/plans/2026-12-20-answer-accuracy-report.md).

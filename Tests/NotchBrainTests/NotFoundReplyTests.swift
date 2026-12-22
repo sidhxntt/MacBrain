@@ -354,13 +354,13 @@ private final class NotFoundProbeProvider: InferenceProvider, @unchecked Sendabl
 }
 
 private actor RecordingResponseCache: ResponseCaching {
-    private var responses = [ResponseCacheKey: String]()
+    private var responses = [ResponseCacheKey: CachedResponse]()
     private(set) var stored = [String]()
 
-    func response(for key: ResponseCacheKey) async -> String? { responses[key] }
+    func response(for key: ResponseCacheKey) async -> CachedResponse? { responses[key] }
 
-    func store(_ response: String, for key: ResponseCacheKey) async {
+    func store(_ response: CachedResponse, for key: ResponseCacheKey) async {
         responses[key] = response
-        stored.append(response)
+        stored.append(response.text)
     }
 }

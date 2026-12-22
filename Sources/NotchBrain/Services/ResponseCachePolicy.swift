@@ -35,21 +35,44 @@ enum ResponseCachePolicy {
     /// Whether the answer to `question` depends on the current date or time:
     /// replayed on a later day it would be wrong ("what's due tomorrow?").
     ///
-    /// A word list for now: a question that names a relative day, week, month
-    /// or year, a weekday, or asks for what is upcoming, due, recent or
-    /// newest. A false positive ("due to the delay") only costs a cache miss.
+    /// A word list for now. A question depends on the date when it
+    /// - names a relative day, a weekday or a month (not "may"), or asks
+    ///   for what is upcoming, due, recent, latest or newest, or since or
+    ///   until when;
+    /// - says "next" or "last" before any word ("next meeting", even "next
+    ///   steps");
+    /// - says this, past or coming before a unit of time or an event, with
+    ///   or without a count ("this week", "past 2 weeks", "coming few days");
+    /// - says "in" before a count and a unit of time ("in 3 days").
+    ///
+    /// A false positive ("due to the delay") only costs a cache miss. An
+    /// answer that is date-relative although the question is not ("when is
+    /// the dentist?" → "tomorrow") is kept from a later day by the local day
+    /// in `ResponseCacheKey`.
+    ///
     /// This is the one place the cache decides it; switch it to the date
     /// phrase resolver once that exists, keeping the false-positive bias.
     static func dependsOnCurrentDate(_ question: String) -> Bool {
         let words = question.lowercased()
             .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
             .map(String.init)
-        if words.contains(where: dateWords.contains) { return true }
-        for (word, next) in zip(words, words.dropFirst())
-        where relativeModifiers.contains(word) && relativeUnits.contains(next) {
-            return true
+        for (index, word) in words.enumerated() {
+            if dateWords.contains(word) { return true }
+            let next = words.dropFirst(index + 1)
+            if openEndedModifiers.contains(word), !next.isEmpty { return true }
+            // An optional count between the modifier and the unit.
+            let unit = next.first.map(isCount) == true ? next.dropFirst().first : next.first
+            if relativeModifiers.contains(word), let unit, relativeUnits.contains(unit) { return true }
+            if word == "in", next.first.map(isCount) == true,
+               let unit = next.dropFirst().first, timeUnits.contains(unit) {
+                return true
+            }
         }
         return false
+    }
+
+    private static func isCount(_ word: String) -> Bool {
+        word.allSatisfy(\.isNumber) || countWords.contains(word)
     }
 
     /// Whether a connector operation's result depends on the current date:
@@ -74,9 +97,9 @@ enum ResponseCachePolicy {
     /// was cut off in, or a transient failure message. An answer that ended
     /// in an error never reaches this check: the stream threw.
     ///
-    /// Recognised by the fixed texts those terminals produce;
-    /// `ResponseCachePolicyTests` drives each terminal through
-    /// `StreamingChatResponder`, so a changed text fails a test.
+    /// Recognised by the fixed texts those terminals produce, referenced
+    /// from where they are defined; `ResponseCachePolicyTests` also drives
+    /// each terminal through `StreamingChatResponder`.
     static func mayStore(_ answer: String) -> Bool {
         let normalized = answer.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalized.isEmpty else { return false }
@@ -102,40 +125,54 @@ enum ResponseCachePolicy {
 
     private static let dateWords: Set<String> = [
         "today", "todays", "tonight", "tomorrow", "tomorrows", "yesterday", "yesterdays",
-        "now", "currently", "soon", "ago", "upcoming", "due", "overdue",
-        "recent", "recently", "latest", "newest", "weekend",
+        "now", "currently", "soon", "ago", "lately", "since", "until", "till",
+        "upcoming", "due", "overdue", "recent", "recently", "latest", "newest", "weekend",
         "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
         "mondays", "tuesdays", "wednesdays", "thursdays", "fridays", "saturdays", "sundays",
+        // Not "may": it is far more often the verb.
+        "january", "february", "march", "april", "june", "july",
+        "august", "september", "october", "november", "december",
     ]
 
-    /// "this week", "next event", "last month", "past year", …
-    private static let relativeModifiers: Set<String> = ["this", "next", "last", "past", "coming"]
+    /// "next …" and "last …" before any word.
+    private static let openEndedModifiers: Set<String> = ["next", "last"]
 
-    private static let relativeUnits: Set<String> = [
-        "day", "days", "week", "weeks", "month", "months", "year", "years",
-        "morning", "afternoon", "evening", "night",
+    /// "this week", "past 2 weeks", "coming few days", …
+    private static let relativeModifiers: Set<String> = ["this", "past", "coming"]
+
+    private static let timeUnits: Set<String> = [
+        "minute", "minutes", "hour", "hours", "day", "days", "week", "weeks",
+        "month", "months", "year", "years",
+    ]
+
+    private static let relativeUnits: Set<String> = timeUnits.union([
+        "morning", "afternoon", "evening", "night", "weekend",
         "event", "events", "meeting", "meetings", "appointment", "appointments",
         "reminder", "reminders", "deadline", "deadlines", "call", "trip", "flight",
+    ])
+
+    private static let countWords: Set<String> = [
+        "a", "an", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        "eleven", "twelve", "few", "couple", "several",
     ]
 
-    /// Lowercased texts of the answers `mayStore(_:)` refuses.
+    /// Lowercased texts of the answers `mayStore(_:)` refuses, taken from
+    /// the constants that produce them.
+    ///
+    /// TODO: replace with the typed terminal outcome once Task 8 has merged
+    /// (Task 4 review, fix round 1, finding 2).
     private static let unreusableMarkers: [String] = [
-        // Ollama or the model unavailable, or too slow.
-        "i couldn't complete that local response",
-        "check ollama in settings",
-        "didn't respond in time",
+        // Ollama or the model unavailable.
+        StreamingChatResponder.providerUnavailableMessage,
         // Nothing found: a scoped search with no evidence, the model's
         // "not found" reply, no sources at all.
-        "i couldn't find matching material",
-        "i couldn't find the answer to that in",
-        "i don't have matching local source material",
+        StreamingChatResponder.scopedNoEvidenceMessage,
+        NotFoundSentinel.replyOpening,
+        LocalKnowledgeResponder.noSourcesMessage,
         // The raw evidence shown in place of a model answer.
-        "here is the matching local evidence:",
-        "i found matching local evidence:",
-        "i found relevant local material, but i couldn't verify",
+        StreamingChatResponder.evidenceFallbackOpening,
+        LocalKnowledgeResponder.evidenceOpening,
         // An answer the model stopped at its length limit.
-        StreamingChatResponder.cutAnswerNote
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-    ]
+        StreamingChatResponder.cutAnswerNote,
+    ].map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
 }

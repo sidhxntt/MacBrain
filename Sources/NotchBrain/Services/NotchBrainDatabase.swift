@@ -1377,30 +1377,33 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
         ).map(StoredMessage.init(row:))
     }
 
-    func cachedResponse(for key: String) throws -> String? {
+    func cachedResponse(for key: String) throws -> CachedResponse? {
         try ensureMigrated()
         guard let row = try connection.row(
-            "SELECT response FROM response_cache WHERE cache_key = ?",
+            "SELECT response, cited_chunk_ids FROM response_cache WHERE cache_key = ?",
             [.text(key)]
         ) else { return nil }
         try connection.execute(
             "UPDATE response_cache SET accessed_at = ? WHERE cache_key = ?",
             [.double(Date.now.timeIntervalSince1970), .text(key)]
         )
-        return try row.text("response")
+        let chunkIDs = (try? JSONDecoder().decode([String].self, from: row.data("cited_chunk_ids"))) ?? []
+        return CachedResponse(text: try row.text("response"), citedChunkIDs: chunkIDs.compactMap(UUID.init(uuidString:)))
     }
 
-    func saveCachedResponse(_ response: String, key: String, model: String, sourceRevision: String) throws {
+    func saveCachedResponse(_ response: CachedResponse, key: String, model: String, sourceRevision: String) throws {
         try ensureMigrated()
         let now = Date.now.timeIntervalSince1970
+        let chunkIDs = try JSONEncoder().encode(response.citedChunkIDs.map(\.uuidString))
         try connection.execute(
             """
-            INSERT INTO response_cache(cache_key, response, model, source_revision, created_at, accessed_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO response_cache(cache_key, response, model, source_revision, created_at, accessed_at, cited_chunk_ids)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(cache_key) DO UPDATE SET response = excluded.response, model = excluded.model,
-                source_revision = excluded.source_revision, accessed_at = excluded.accessed_at
+                source_revision = excluded.source_revision, accessed_at = excluded.accessed_at,
+                cited_chunk_ids = excluded.cited_chunk_ids
             """,
-            [.text(key), .text(response), .text(model), .text(sourceRevision), .double(now), .double(now)]
+            [.text(key), .text(response.text), .text(model), .text(sourceRevision), .double(now), .double(now), .blob(chunkIDs)]
         )
         try connection.execute(
             "DELETE FROM response_cache WHERE cache_key NOT IN (SELECT cache_key FROM response_cache ORDER BY accessed_at DESC LIMIT 500)"
@@ -2245,6 +2248,16 @@ private struct DatabaseMigration {
 
 /// Fills an empty `chunks_fts` from the stored chunks and their documents,
 /// with the same columns a newly indexed chunk gets.
+/// Migration 29's column, added only when missing: a file whose schema
+/// version was set back by hand may already have it.
+private func addResponseCacheChunkIDs(_ connection: SQLiteConnection) throws {
+    let existing = try connection.integer(
+        "SELECT COUNT(*) FROM pragma_table_info('response_cache') WHERE name = 'cited_chunk_ids'"
+    )
+    guard existing == 0 else { return }
+    try connection.execute("ALTER TABLE response_cache ADD COLUMN cited_chunk_ids BLOB NOT NULL DEFAULT X'5B5D'")
+}
+
 private func rebuildChunkSearchIndex(_ connection: SQLiteConnection) throws {
     var lastRowID = 0
     while true {
@@ -2497,9 +2510,13 @@ private let migrations: [DatabaseMigration] = [
     // Every cached answer was written by the pipeline before the answer-
     // accuracy changes, without a date in its prompt; none may be replayed.
     // `ResponseCacheKey.pipelineVersion` keeps them from matching anyway.
-    DatabaseMigration(version: 29, statements: [
-        "DELETE FROM response_cache"
-    ])
+    // A cached answer now keeps the index chunks it cites (a JSON array of
+    // chunk IDs), so a replay grounds a follow-up like a fresh answer.
+    DatabaseMigration(
+        version: 29,
+        statements: ["DELETE FROM response_cache"],
+        afterStatements: addResponseCacheChunkIDs
+    )
 ]
 
 private enum SQLiteValue {

@@ -29,6 +29,17 @@ struct ResponseCachePolicyTests {
         "Plans for the weekend",
         "What do I have tonight?",
         "Today's agenda",
+        "Emails from the last 7 days",
+        "What changed in the past 2 weeks?",
+        "Anything within the next 3 days?",
+        "What happens in two weeks?",
+        "What did I note since the launch?",
+        "Which tasks are open until the release?",
+        "What have I been reading lately?",
+        "Trips in March",
+        "What are the next steps in the launch plan?",
+        "List the last items in the packing list",
+        "Plans for the coming few days",
     ])
     func dateDependentQuestionIsRecognised(_ question: String) {
         #expect(ResponseCachePolicy.dependsOnCurrentDate(question))
@@ -39,10 +50,11 @@ struct ResponseCachePolicyTests {
         "Summarize the plan",
         "Who knows the wifi password policy?",
         "What is Kubernetes?",
-        "What are the next steps in the launch plan?",
         "What did Harbor Plumbing quote for the kitchen sink?",
         "Explain black holes",
-        "List the last items in the packing list",
+        "May I see the roadmap?",
+        "What did the team decide in the meeting?",
+        "How many notes do I have in three folders?",
     ])
     func questionWithoutRelativeDateIsNot(_ question: String) {
         #expect(!ResponseCachePolicy.dependsOnCurrentDate(question))
@@ -85,15 +97,25 @@ struct ResponseCachePolicyTests {
         "",
         "   \n",
         "I couldn't complete that local response because Ollama or the selected model is unavailable. Check Ollama in Settings, then try again.",
-        "The local model didn't respond in time.",
-        "I couldn't find matching material in the selected connected sources.",
-        "I couldn't find the answer to that in Apple Notes.\n\n### Closest matches\n- [S1] Plumber quote",
-        "I don't have matching local source material yet. Add a selected Note folder.",
-        "Here is the matching local evidence:\n\n- [S1] Plumber quote: 480 dollars\n\n### Sources\n- [S1]",
-        "I found matching local evidence:\n\n• [S1] Plumber quote",
+        StreamingChatResponder.providerUnavailableMessage,
+        StreamingChatResponder.scopedNoEvidenceMessage,
+        NotFoundSentinel.reply(evidence: [], scope: [.appleNotes]),
+        LocalKnowledgeResponder.noSourcesMessage,
+        StreamingChatResponder.evidenceFallbackOpening + "\n\n- [S1] Plumber quote: 480 dollars\n\n### Sources\n- [S1]",
+        LocalKnowledgeResponder.evidenceOpening + "\n\n• [S1] Plumber quote",
         "Harbor Plumbing quoted 480 dollars [S1]." + StreamingChatResponder.cutAnswerNote,
     ])
     func unreusableAnswerIsNeverStored(_ answer: String) {
+        #expect(!ResponseCachePolicy.mayStore(answer))
+    }
+
+    @Test(arguments: [
+        "I couldn't complete that local response because Ollama or the selected model is unavailable. Check Ollama in Settings, then try again.",
+        "I couldn't find matching material in the selected connected sources.",
+        "I couldn't find the answer to that in Apple Notes.\n\n### Closest matches\n- [S1] Plumber quote",
+        "Here is the matching local evidence:\n\n- [S1] Plumber quote",
+    ])
+    func unreusableAnswerAsTheUserSeesItIsNeverStored(_ answer: String) {
         #expect(!ResponseCachePolicy.mayStore(answer))
     }
 
@@ -105,18 +127,34 @@ struct ResponseCachePolicyTests {
 
     // MARK: Key
 
+    private static let berlin = TimeZone(identifier: "Europe/Berlin")!
+    /// 2026-12-22 10:00 in Berlin.
+    private static let morning = Date(timeIntervalSince1970: 1_797_930_000)
+
+    private static func key(
+        _ prompt: String = "Summarize the plan",
+        conversation: [ChatMessage] = [],
+        embeddingIndex: String = "nomic-embed-text",
+        at date: Date = morning,
+        in timeZone: TimeZone = berlin,
+        pipelineVersion: Int = ResponseCacheKey.pipelineVersion
+    ) -> ResponseCacheKey {
+        ResponseCacheKey(
+            prompt: prompt,
+            conversation: conversation,
+            model: "qwen3:8b",
+            embeddingIndex: embeddingIndex,
+            sourceRevision: "r1",
+            currentDate: date,
+            timeZone: timeZone,
+            pipelineVersion: pipelineVersion
+        )
+    }
+
     @Test
     func pipelineVersionIsPartOfTheKey() {
-        let current = ResponseCacheKey(prompt: "Summarize the plan", conversation: [], model: "qwen3:8b", sourceRevision: "r1")
-        let next = ResponseCacheKey(
-            prompt: "Summarize the plan",
-            conversation: [],
-            model: "qwen3:8b",
-            sourceRevision: "r1",
-            pipelineVersion: ResponseCacheKey.pipelineVersion + 1
-        )
-        #expect(current != next)
-        #expect(current == ResponseCacheKey(prompt: " summarize  the PLAN ", conversation: [], model: "qwen3:8b", sourceRevision: "r1"))
+        #expect(Self.key() != Self.key(pipelineVersion: ResponseCacheKey.pipelineVersion + 1))
+        #expect(Self.key() == Self.key(" summarize  the PLAN "))
     }
 
     @Test
@@ -124,20 +162,39 @@ struct ResponseCachePolicyTests {
         // The key material as builds before the pipeline version hashed it.
         let unversioned = ["qwen3:8b", "r1", "", "summarize the plan"].joined(separator: "\n---\n")
         let oldValue = SHA256.hash(data: Data(unversioned.utf8)).map { String(format: "%02x", $0) }.joined()
-        let key = ResponseCacheKey(prompt: "Summarize the plan", conversation: [], model: "qwen3:8b", sourceRevision: "r1")
         #expect(ResponseCacheKey.pipelineVersion >= 2)
-        #expect(key.value != oldValue)
+        #expect(Self.key().value != oldValue)
+    }
+
+    @Test
+    func keyHoldsTheLocalDayAndTimeZone() {
+        let evening = Self.morning.addingTimeInterval(12 * 3_600) // 22:00 the same day
+        let nextMorning = Self.morning.addingTimeInterval(24 * 3_600)
+        #expect(Self.key() == Self.key(at: evening), "The same local day shares answers.")
+        #expect(Self.key() != Self.key(at: nextMorning), "The next local day does not.")
+        // 10:00 in Berlin is the same instant as 09:00 in London: same
+        // date, another zone.
+        #expect(Self.key() != Self.key(in: TimeZone(identifier: "Europe/London")!))
+        // 23:30 in Berlin is already the next day in Tokyo.
+        let lateEvening = Self.morning.addingTimeInterval(13.5 * 3_600)
+        #expect(Self.key(at: lateEvening) != Self.key(at: lateEvening, in: TimeZone(identifier: "Asia/Tokyo")!))
+    }
+
+    @Test
+    func embeddingIndexIsPartOfTheKey() {
+        #expect(Self.key() != Self.key(embeddingIndex: EmbeddingIndex.currentIdentifier(embeddingModel: "nomic-embed-text")))
+        #expect(
+            Self.key(embeddingIndex: EmbeddingIndex.currentIdentifier(embeddingModel: "nomic-embed-text"))
+                != Self.key(embeddingIndex: EmbeddingIndex.currentIdentifier(embeddingModel: "mxbai-embed-large"))
+        )
     }
 
     @Test
     func citedChunkIDsAreKeyMaterial() {
         func key(_ chunkIDs: [UUID]) -> ResponseCacheKey {
-            ResponseCacheKey(
-                prompt: "When?",
-                conversation: [ChatMessage(role: .assistant, text: "Friday [S1]", groundingSourceIDs: ["S1"], groundingChunkIDs: chunkIDs)],
-                model: "qwen3:8b",
-                sourceRevision: "r1"
-            )
+            Self.key("When?", conversation: [
+                ChatMessage(role: .assistant, text: "Friday [S1]", groundingSourceIDs: ["S1"], groundingChunkIDs: chunkIDs)
+            ])
         }
         let chunk = UUID()
         #expect(key([chunk]) == key([chunk]))
@@ -210,14 +267,71 @@ struct ResponseCachePolicyTests {
     func storedAnswerTheRulesRefuseIsNotReplayed() async throws {
         let upstream = ScriptedResponder(answers: ["Fresh answer"])
         let cache = CountingResponseCache()
-        let key = ResponseCacheKey(prompt: "Summarize the plan", conversation: [], model: "qwen3:8b", sourceRevision: "sources-v1")
-        await cache.store("Here is the matching local evidence:\n\n- [S1] Plan", for: key)
-        let responder = Self.cached(upstream, cache: cache)
+        let clock = TestClock(Self.morning)
+        let key = ResponseCacheKey(
+            prompt: "Summarize the plan",
+            conversation: [],
+            model: "qwen3:8b",
+            embeddingIndex: EmbeddingIndex.currentIdentifier(embeddingModel: Self.embeddingModel),
+            sourceRevision: "sources-v1",
+            currentDate: Self.morning,
+            timeZone: Self.berlin
+        )
+        await cache.store(CachedResponse(text: StreamingChatResponder.evidenceFallbackOpening + "\n\n- [S1] Plan"), for: key)
+        let responder = Self.cached(upstream, cache: cache, clock: clock)
 
         let answer = try await Self.collect(responder.stream(ChatRequest(question: "Summarize the plan")))
 
         #expect(answer == "Fresh answer")
         #expect(await upstream.callCount == 1)
+        #expect(await cache.writes == 2, "The seeded row, then the fresh answer.")
+    }
+
+    @Test
+    func sameQuestionOnTheNextLocalDayIsAnsweredAfresh() async throws {
+        let upstream = ScriptedResponder(answers: ["Tomorrow (Wednesday).", "Today.", "Today."])
+        let cache = CountingResponseCache()
+        let clock = TestClock(Self.morning)
+        let responder = Self.cached(upstream, cache: cache, clock: clock)
+        let question = "When is the dentist appointment?"
+        #expect(!ResponseCachePolicy.dependsOnCurrentDate(question))
+
+        let first = try await Self.collect(responder.stream(ChatRequest(question: question)))
+        clock.advance(by: 6 * 3_600)
+        let laterThatDay = try await Self.collect(responder.stream(ChatRequest(question: question)))
+        clock.advance(by: 12 * 3_600)
+        let nextDay = try await Self.collect(responder.stream(ChatRequest(question: question)))
+
+        #expect(first == "Tomorrow (Wednesday).")
+        #expect(laterThatDay == first, "Replayed the same local day.")
+        #expect(nextDay == "Today.", "Answered afresh the next local day.")
+        #expect(await upstream.callCount == 2)
+    }
+
+    @Test
+    func replayedAnswerHandsBackTheChunksItCites() async throws {
+        let answer = PipelineFixture.Answer(text: "Harbor Plumbing quoted 480 dollars for the kitchen sink [S1].")
+        let fixture = try await PipelineFixture(answers: [answer, answer])
+        defer { fixture.remove() }
+        let responder = Self.cached(fixture.responder, cache: CountingResponseCache(), revisions: fixture.repository)
+
+        // Asked first without a recorder: the cache still keeps the chunks.
+        let first = try await Self.collect(responder.stream(ChatRequest(question: PipelineFixture.question)))
+        let replayGrounding = AnswerGroundingRecorder()
+        let replayed = try await Self.collect(responder.stream(ChatRequest(
+            question: PipelineFixture.question,
+            grounding: replayGrounding
+        )))
+        let freshGrounding = AnswerGroundingRecorder()
+        _ = try await Self.collect(fixture.responder.stream(ChatRequest(
+            question: PipelineFixture.question,
+            grounding: freshGrounding
+        )))
+
+        #expect(replayed == first)
+        #expect(fixture.provider.chatCallCount == 2, "The replay made no model call; the direct ask did.")
+        #expect(!replayGrounding.chunkIDs.isEmpty)
+        #expect(replayGrounding.chunkIDs == freshGrounding.chunkIDs)
     }
 
     // MARK: Real pipeline terminals
@@ -265,6 +379,40 @@ struct ResponseCachePolicyTests {
         #expect(await cache.writes == 1)
     }
 
+    @Test
+    func scopedQuestionWithNoEvidenceFromTheRealPipelineIsNeverStored() async throws {
+        let fixture = try await PipelineFixture(answers: [])
+        defer { fixture.remove() }
+        let cache = CountingResponseCache()
+        let responder = Self.cached(fixture.responder, cache: cache, revisions: fixture.repository)
+        let question = "What did the roofer say about the gutters in Apple Notes?"
+
+        let first = try await Self.collect(responder.stream(ChatRequest(question: question)))
+        _ = try await Self.collect(responder.stream(ChatRequest(question: question)))
+
+        #expect(fixture.traces.all.map(\.terminal) == ["local-no-evidence", "local-no-evidence"])
+        #expect(first == StreamingChatResponder.scopedNoEvidenceMessage)
+        #expect(await cache.writes == 0)
+    }
+
+    @Test
+    func providerUnavailableAndLexicalFallbackFromTheRealPipelineAreNeverStored() async throws {
+        let fixture = try await PipelineFixture(answers: [], providerIsReady: false)
+        defer { fixture.remove() }
+        let cache = CountingResponseCache()
+        let responder = Self.cached(fixture.responder, cache: cache, revisions: fixture.repository)
+
+        for question in ["Explain how black holes form", PipelineFixture.question] {
+            _ = try await Self.collect(responder.stream(ChatRequest(question: question)))
+            _ = try await Self.collect(responder.stream(ChatRequest(question: question)))
+        }
+
+        #expect(fixture.traces.all.map(\.terminal) == [
+            "provider-unavailable", "provider-unavailable", "lexical-fallback", "lexical-fallback",
+        ])
+        #expect(await cache.writes == 0)
+    }
+
     // MARK: Migration
 
     @Test
@@ -289,31 +437,45 @@ struct ResponseCachePolicyTests {
         )
         #expect(try RawSQLite.integer("PRAGMA user_version", at: url) == 28)
         #expect(try RawSQLite.integer("SELECT COUNT(*) FROM response_cache", at: url) == 2)
+        #expect(try RawSQLite.integer("SELECT COUNT(*) FROM pragma_table_info('response_cache') WHERE name = 'cited_chunk_ids'", at: url) == 0)
 
         let upgraded = try NotchBrainDatabase(url: url)
         try await upgraded.migrate()
 
         #expect(await upgraded.schemaVersion == 29)
         #expect(try RawSQLite.integer("SELECT COUNT(*) FROM response_cache", at: url) == 0)
+        #expect(try RawSQLite.integer("SELECT COUNT(*) FROM pragma_table_info('response_cache') WHERE name = 'cited_chunk_ids'", at: url) == 1)
         #expect(try RawSQLite.integer("SELECT COUNT(*) FROM conversations", at: url) == 1, "Only the cache is cleared.")
         #expect(try await upgraded.cachedResponse(for: "old-key-1") == nil)
 
-        try await upgraded.saveCachedResponse("New answer", key: "new-key", model: "qwen3:8b", sourceRevision: "r1")
-        #expect(try await upgraded.cachedResponse(for: "new-key") == "New answer")
+        let chunkIDs = [UUID()]
+        try await upgraded.saveCachedResponse(
+            CachedResponse(text: "New answer", citedChunkIDs: chunkIDs),
+            key: "new-key",
+            model: "qwen3:8b",
+            sourceRevision: "r1"
+        )
+        #expect(try await upgraded.cachedResponse(for: "new-key") == CachedResponse(text: "New answer", citedChunkIDs: chunkIDs))
     }
 
     // MARK: Helpers
 
+    private static let embeddingModel = "nomic-embed-text"
+
     private static func cached(
         _ upstream: any ChatResponder,
         cache: any ResponseCaching,
-        revisions: any SourceRevisionProviding = FixedRevision()
+        revisions: any SourceRevisionProviding = FixedRevision(),
+        clock: TestClock = TestClock(morning)
     ) -> ResponseCachingResponder {
         ResponseCachingResponder(
             upstream: upstream,
             cache: cache,
             sourceRevisionProvider: revisions,
-            selectedModel: { "qwen3:8b" }
+            selectedModel: { "qwen3:8b" },
+            selectedEmbeddingModel: { embeddingModel },
+            now: { clock.now },
+            timeZone: { berlin }
         )
     }
 
@@ -324,21 +486,34 @@ struct ResponseCachePolicyTests {
     }
 }
 
+private final class TestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Date
+
+    init(_ start: Date) { current = start }
+
+    var now: Date { lock.withLock { current } }
+
+    func advance(by seconds: TimeInterval) {
+        lock.withLock { current = current.addingTimeInterval(seconds) }
+    }
+}
+
 private struct FixedRevision: SourceRevisionProviding {
     func currentSourceRevision() async -> String { "sources-v1" }
 }
 
 private actor CountingResponseCache: ResponseCaching {
-    private var responses = [ResponseCacheKey: String]()
+    private var responses = [ResponseCacheKey: CachedResponse]()
     private(set) var reads = 0
     private(set) var writes = 0
 
-    func response(for key: ResponseCacheKey) -> String? {
+    func response(for key: ResponseCacheKey) -> CachedResponse? {
         reads += 1
         return responses[key]
     }
 
-    func store(_ response: String, for key: ResponseCacheKey) {
+    func store(_ response: CachedResponse, for key: ResponseCacheKey) {
         writes += 1
         responses[key] = response
     }
@@ -397,7 +572,7 @@ private struct PipelineFixture {
     let responder: StreamingChatResponder
     let traces = TraceBox()
 
-    init(answers: [Answer]) async throws {
+    init(answers: [Answer], providerIsReady: Bool = true) async throws {
         directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("notchbrain-cache-pipeline-" + UUID().uuidString, isDirectory: true)
         let database = try NotchBrainDatabase(url: directory.appendingPathComponent("macbrain.sqlite"))
@@ -425,7 +600,7 @@ private struct PipelineFixture {
                 sourceLabel: notes.displayName
             )
         })
-        provider = ScriptedModelProvider(answers: answers)
+        provider = ScriptedModelProvider(answers: answers, isReady: providerIsReady)
         let traces = traces
         responder = StreamingChatResponder(
             provider: provider,
@@ -456,15 +631,19 @@ private final class ScriptedModelProvider: InferenceProvider, @unchecked Sendabl
     private let lock = NSLock()
     private var answers: [PipelineFixture.Answer]
     private var calls = 0
+    private let isReady: Bool
 
-    init(answers: [PipelineFixture.Answer]) {
+    init(answers: [PipelineFixture.Answer], isReady: Bool) {
         self.answers = answers
+        self.isReady = isReady
     }
 
     var chatCallCount: Int { lock.withLock { calls } }
 
     func status() async -> InferenceProviderStatus {
-        .ready(models: [.init(name: "qwen3:8b", size: nil, parameterSize: "8B", quantization: "Q4_K_M")])
+        isReady
+            ? .ready(models: [.init(name: "qwen3:8b", size: nil, parameterSize: "8B", quantization: "Q4_K_M")])
+            : .unavailable("Ollama is not running.")
     }
 
     func streamChat(model: String, messages: [InferenceChatMessage]) -> AsyncThrowingStream<String, Error> {

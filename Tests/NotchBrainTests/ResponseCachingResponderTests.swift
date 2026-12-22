@@ -438,14 +438,18 @@ final class ResponseCachingResponderTests: XCTestCase {
             prompt: "What did we decide?",
             conversation: [],
             model: "qwen3:8b",
-            sourceRevision: "sources-v1"
+            embeddingIndex: "nomic-embed-text",
+            sourceRevision: "sources-v1",
+            currentDate: Date(timeIntervalSince1970: 2_000_000_000),
+            timeZone: TimeZone(identifier: "Europe/Berlin")!
         )
+        let chunkIDs = [UUID(), UUID()]
         let firstCache = LocalResponseCache(database: try NotchBrainDatabase(url: databaseURL))
-        await firstCache.store("Persisted local answer", for: key)
+        await firstCache.store(CachedResponse(text: "Persisted local answer", citedChunkIDs: chunkIDs), for: key)
 
         let reopenedCache = LocalResponseCache(database: try NotchBrainDatabase(url: databaseURL))
         let cached = await reopenedCache.response(for: key)
-        XCTAssertEqual(cached, "Persisted local answer")
+        XCTAssertEqual(cached, CachedResponse(text: "Persisted local answer", citedChunkIDs: chunkIDs))
     }
 
     private func collect(_ stream: AsyncThrowingStream<String, Error>) async throws -> [String] {
@@ -497,16 +501,16 @@ private actor RequestRecordingResponder: ChatResponder {
 }
 
 private actor RecordingResponseCache: ResponseCaching {
-    private var responses: [ResponseCacheKey: String] = [:]
+    private var responses: [ResponseCacheKey: CachedResponse] = [:]
     private(set) var reads = 0
     private(set) var writes = 0
 
-    func response(for key: ResponseCacheKey) -> String? {
+    func response(for key: ResponseCacheKey) -> CachedResponse? {
         reads += 1
         return responses[key]
     }
 
-    func store(_ response: String, for key: ResponseCacheKey) {
+    func store(_ response: CachedResponse, for key: ResponseCacheKey) {
         writes += 1
         responses[key] = response
     }

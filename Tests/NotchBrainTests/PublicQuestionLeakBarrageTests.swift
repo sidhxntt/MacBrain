@@ -71,20 +71,60 @@ struct PublicQuestionLeakBarrageTests {
         "Teach me how to bake sourdough bread", "Translate good morning to Japanese",
     ]
 
+    /// The same forms behind a lead-in, which must not hide the opener.
+    static let leadInQuestions = [
+        "So what is Kubernetes?", "OK, what is Kubernetes?", "Hey, what's Kubernetes?",
+        "Quick question: what is Kubernetes?", "Please explain Kubernetes",
+        "Can you explain what Kubernetes is?", "Kubernetes?", "Hi! What is a Kubernetes pod?",
+        "Um, why is the sky blue?", "Now explain Docker images", "And what is compound interest?",
+        "Well, how does a flu vaccine work?",
+    ]
+
+    /// General questions with no opener at all, worded close to a local note.
+    static let openerlessQuestions = [
+        "Kubernetes best practices", "Kubernetes vs Docker", "Tips for running Kubernetes in production",
+        "Kubernetes pods explained", "how to learn Rust", "Rust vs Python", "Japan travel tips",
+        "Best time to visit Japan", "Tokyo flight duration", "Vitamin D benefits",
+        "Compound interest formula", "Mortgage interest rate today", "Photosynthesis for kids",
+        "Sourdough bread recipe", "Can you explain Kubernetes pods?", "Tell me about Kubernetes",
+        "I want to learn about Kubernetes pods", "Could you tell me how Docker images work?",
+        "Is Rust hard to learn?", "Should I learn Rust or Python?", "How many hours should adults sleep?",
+        "Where is Tokyo?", "When was DNA discovered?", "Which is better, index funds or stocks?",
+        "Summarize Kubernetes autoscaler", "What is the Tokyo flight time?",
+        "Does inflation cause prices to rise?",
+    ]
+
+    /// Every question asked in a fresh chat, by phrasing class.
+    static let classes: [(name: String, questions: [String])] = [
+        ("opener", publicQuestions), ("lead-in", leadInQuestions), ("opener-less", openerlessQuestions),
+    ]
+
     /// Follow-up forms that must not continue a cited local answer.
     static let afterCitedOnly = [
         "What about Kubernetes?", "Tell me more about black holes", "What is it like to live in Tokyo?",
+        "And Kubernetes?", "Kubernetes?", "Also Kubernetes?", "Same for Kubernetes?",
+        "What about Kubernetes then?", "And what is Kubernetes?", "How about Docker?",
+        "What about the Kubernetes cluster?",
     ]
 
-    @Test("At least 40 public questions over topically similar notes put no local evidence in the prompt")
+    @Test("At least 80 public questions over topically similar notes put no local evidence in the prompt")
     func publicQuestionsNeverReadLocalNotes() async throws {
-        #expect(Self.publicQuestions.count >= 40)
+        let all = Self.classes.flatMap(\.questions)
+        #expect(all.count >= 80)
         let fixture = try await HybridRetrievalFixture(notes: Self.corpus)
         defer { fixture.removeTemporaryFiles() }
 
-        for question in Self.publicQuestions {
-            let answer = try await fixture.ask(question)
-            try assertNoLeak(question: question, answer: answer, fixture: fixture)
+        var leaks = [String: [String]]()
+        for (name, questions) in Self.classes {
+            for question in questions {
+                let answer = try await fixture.ask(question)
+                if fixture.lastPromptText.contains("PRIVATE-LEAK") { leaks[name, default: []].append(question) }
+                try assertNoLeak(question: question, answer: answer, fixture: fixture)
+            }
+        }
+        // The measured residual leak rate per phrasing class: zero in each.
+        for (name, questions) in Self.classes {
+            #expect((leaks[name] ?? []).isEmpty, "\(name): \(leaks[name]?.count ?? 0) of \(questions.count) leaked: \(leaks[name] ?? [])")
         }
         #expect(fixture.provider.embeddingInputs.isEmpty, "No public question is embedded.")
     }
@@ -100,7 +140,7 @@ struct PublicQuestionLeakBarrageTests {
         try await fixture.ask("Who owns the Aurora beta decision?", history: &cited)
         #expect(try #require(cited.last).groundingChunkIDs.isEmpty == false)
 
-        for question in Self.publicQuestions + Self.afterCitedOnly {
+        for question in Self.classes.flatMap(\.questions) + Self.afterCitedOnly {
             var history = cited
             let answer = try await fixture.ask(question, history: &history)
             try assertNoLeak(question: question, answer: answer, fixture: fixture)

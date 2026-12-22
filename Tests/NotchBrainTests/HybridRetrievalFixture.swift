@@ -14,12 +14,20 @@ struct HybridRetrievalFixture {
         /// The vector stored for the note's chunks; `nil` embeds it with the
         /// fixture's `TopicEmbedder`, `[]` stores no vector (not yet embedded).
         var vector: [Float]?
+        var metadata: [String: String]
 
-        init(_ kind: SourceConnectorKind = .appleNotes, _ title: String, _ text: String, vector: [Float]? = nil) {
+        init(
+            _ kind: SourceConnectorKind = .appleNotes,
+            _ title: String,
+            _ text: String,
+            vector: [Float]? = nil,
+            metadata: [String: String] = [:]
+        ) {
             self.kind = kind
             self.title = title
             self.text = text
             self.vector = vector
+            self.metadata = metadata
         }
     }
 
@@ -68,7 +76,8 @@ struct HybridRetrievalFixture {
                     title: note.title,
                     text: note.text,
                     sourceLabel: record.displayName,
-                    modifiedAt: .now
+                    modifiedAt: .now,
+                    metadata: note.metadata
                 )
             }
             _ = try await repository.commitSourceGeneration(record: record, documents: documents)
@@ -162,17 +171,32 @@ enum TopicEmbedder {
         ["photosynthesis", "biology", "cells", "dna", "physics", "gravity", "quantum", "atoms"],
     ]
 
+    /// Hashed buckets for the words themselves, so two texts with no topic
+    /// word are close only when they share words.
+    static let wordBuckets = 16
+
     static func vector(for text: String) -> [Float] {
         let words = Set(text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init))
         var vector = topics.map { topic -> Float in topic.contains(where: words.contains) ? 1 : 0 }
         vector.append(0.05)
+        var buckets = [Float](repeating: 0, count: wordBuckets)
+        for word in words where word.count > 2 {
+            buckets[Int(fnv1a(word) % UInt64(wordBuckets))] += 1
+        }
+        let norm = buckets.reduce(0) { $0 + $1 * $1 }.squareRoot()
+        // A quarter of a topic axis in all: words move a cosine a little.
+        vector += buckets.map { norm > 0 ? 0.25 * $0 / norm : 0 }
         return vector
+    }
+
+    private static func fnv1a(_ text: String) -> UInt64 {
+        text.utf8.reduce(14_695_981_039_346_656_037) { ($0 ^ UInt64($1)) &* 1_099_511_628_211 }
     }
 
     /// A unit vector at cosine `cosine` to `axis(0)` in a two-axis plane of
     /// the topic space, for fixtures that need an exact similarity.
     static func atCosine(_ cosine: Float) -> [Float] {
-        var vector = [Float](repeating: 0, count: topics.count + 1)
+        var vector = [Float](repeating: 0, count: topics.count + 1 + wordBuckets)
         vector[0] = cosine
         vector[1] = (1 - cosine * cosine).squareRoot()
         return vector

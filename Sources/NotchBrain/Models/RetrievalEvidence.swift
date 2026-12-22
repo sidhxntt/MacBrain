@@ -57,6 +57,42 @@ struct RetrievalEvidence: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+extension RetrievalEvidence {
+    private enum CodingKeys: String, CodingKey {
+        case citationID, chunkID, sourceTitle, sourceType, sourcePath, sourceDate, excerpt
+        case startOffset, endOffset, pageNumber, score, sourceURL, metadata, signals
+    }
+
+    /// Evidence encoded before `signals` existed decodes with no signals.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            citationID: try container.decode(String.self, forKey: .citationID),
+            chunkID: try container.decode(UUID.self, forKey: .chunkID),
+            sourceTitle: try container.decode(String.self, forKey: .sourceTitle),
+            sourceType: try container.decode(String.self, forKey: .sourceType),
+            sourcePath: try container.decode(String.self, forKey: .sourcePath),
+            sourceDate: try container.decodeIfPresent(Date.self, forKey: .sourceDate),
+            excerpt: try container.decode(String.self, forKey: .excerpt),
+            startOffset: try container.decode(Int.self, forKey: .startOffset),
+            endOffset: try container.decode(Int.self, forKey: .endOffset),
+            pageNumber: try container.decodeIfPresent(Int.self, forKey: .pageNumber),
+            score: try container.decode(Double.self, forKey: .score),
+            sourceURL: try container.decodeIfPresent(URL.self, forKey: .sourceURL),
+            metadata: try container.decodeIfPresent([String: String].self, forKey: .metadata) ?? [:],
+            signals: try container.decodeIfPresent(RetrievalSignals.self, forKey: .signals) ?? .none
+        )
+    }
+}
+
+/// One keyword search's raw matches: the question's list and the focus list.
+struct KeywordMatches: Equatable, Sendable {
+    let query: String
+    let focusQuery: String?
+    let matches: [LexicalChunkMatch]
+    let focus: [LexicalChunkMatch]
+}
+
 extension LexicalScorer: Codable {}
 
 /// The raw relevance scores of one retrieved chunk. Scores from different
@@ -71,6 +107,10 @@ struct RetrievalSignals: Codable, Equatable, Sendable {
     /// terms (0...1). `nil` when unknown (the `bm25()` fallback).
     var lexicalCoverage: Double?
     var matchedAllTerms = false
+    /// A query term matched the title or metadata column.
+    var titleOrMetadataMatched = false
+    /// Significant terms of the keyword query (`LexicalChunkMatch.queryTermCount`).
+    var queryTermCount: Int?
     /// Raw cosine similarity to the question (-1...1), or `nil` when vector
     /// search did not return the chunk.
     var cosineSimilarity: Double?
@@ -96,6 +136,9 @@ struct EvidenceSearchResult: Equatable, Sendable {
     /// in-scope chunks have no vector yet (`EmbeddingCoverage`). Without a
     /// semantic match this means "not known", never "nothing relevant".
     var semanticCoverageIncomplete = false
+    /// The raw keyword lists behind this result, so a later hybrid search of
+    /// the same question does not run them again.
+    var keywordMatches: KeywordMatches?
 
     static let empty = Self(evidence: [], isLowConfidence: true)
 
@@ -206,6 +249,7 @@ struct EvidenceSearchResult: Equatable, Sendable {
         )
         result.topCosine = topCosine
         result.semanticCoverageIncomplete = semanticCoverageIncomplete
+        result.keywordMatches = keywordMatches
         return result
     }
 

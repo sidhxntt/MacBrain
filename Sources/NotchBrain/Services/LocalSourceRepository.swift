@@ -42,6 +42,9 @@ actor LocalSourceRepository {
     /// and health row commit together. Keep that verified snapshot in memory
     /// so questions never queue behind a new generation that is still writing.
     private var verifiedIndexHealthCache: [UUID: ConnectorIndexHealth] = [:]
+    /// Sources found to have a vector for every live chunk, per index
+    /// identifier and source revision (`hasSourcesMissingVectors`).
+    private var fullyEmbeddedSources: [String: Set<UUID>] = [:]
     /// Every `source_index_state` row, searchable or not, as the database
     /// holds it. With the records in `snapshot` it is everything
     /// `currentSourceRevision()` reads, so the question path never waits on
@@ -1013,22 +1016,36 @@ actor LocalSourceRepository {
         limit: Int = PromptBudgetPolicy.standard.maximumEvidenceItems,
         sourceKinds: Set<SourceConnectorKind>? = nil,
         focusQuery: String? = nil,
-        reportsCoverage: Bool = false
+        reportsCoverage: Bool = false,
+        keywordMatches: KeywordMatches? = nil
     ) async -> EvidenceSearchResult {
         let sourceIDs = await eligibleSourceIDs(sourceKinds: sourceKinds)
         guard !sourceIDs.isEmpty else { return .empty }
         if let database {
-            return (try? await HybridEvidenceRetriever(
-                database: database,
-                provider: provider,
-                embeddingModel: embeddingModel
-            ).search(
-                query,
-                limit: limit,
-                sourceIDs: sourceIDs,
-                focusQuery: focusQuery,
-                reportsCoverage: reportsCoverage
-            )) ?? .empty
+            let identifier = EmbeddingIndex.currentIdentifier(embeddingModel: embeddingModel)
+            do {
+                return try await HybridEvidenceRetriever(
+                    database: database,
+                    provider: provider,
+                    embeddingModel: embeddingModel
+                ).search(
+                    query,
+                    limit: limit,
+                    sourceIDs: sourceIDs,
+                    focusQuery: focusQuery,
+                    reportsCoverage: reportsCoverage,
+                    keywordMatches: keywordMatches,
+                    missingVectors: { [self] scope in
+                        try await self.hasSourcesMissingVectors(scope ?? sourceIDs, indexIdentifier: identifier)
+                    }
+                )
+            } catch {
+                // A failed search says nothing about what is indexed.
+                var failed = EvidenceSearchResult.empty
+                failed.semanticSearch = .failed
+                failed.semanticCoverageIncomplete = true
+                return failed
+            }
         }
 
         let documents = await search(query, limit: max(limit, snapshot.documents.count))
@@ -1054,6 +1071,21 @@ actor LocalSourceRepository {
             )
         }
         return EvidenceSearchResult(evidence: evidence, isLowConfidence: evidence.isEmpty)
+    }
+
+    /// Whether some source in `sourceIDs` has a live chunk without a vector
+    /// for `indexIdentifier`. A source found fully embedded is remembered
+    /// until the source revision changes (only new content can open a gap
+    /// again); a gap is always looked up afresh, since the backfill closes it.
+    func hasSourcesMissingVectors(_ sourceIDs: Set<UUID>, indexIdentifier: String) async throws -> Bool {
+        guard let database else { return false }
+        let key = indexIdentifier + "|" + (await currentSourceRevision())
+        let known = fullyEmbeddedSources[key] ?? []
+        let unknown = sourceIDs.subtracting(known)
+        guard !unknown.isEmpty else { return false }
+        let missing = try await database.sourceIDsMissingVectors(indexIdentifier: indexIdentifier, sourceIDs: unknown)
+        fullyEmbeddedSources = [key: known.union(unknown.subtracting(missing))]
+        return !missing.isEmpty
     }
 
     /// Returns exact lexical candidates without waiting for Ollama or querying

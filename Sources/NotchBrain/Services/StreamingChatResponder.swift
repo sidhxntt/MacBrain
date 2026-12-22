@@ -253,6 +253,7 @@ struct StreamingChatResponder: ChatResponder {
                         stage.retrievalQuery,
                         focusQuery: stage.focusQuery,
                         reportsCoverage: !stage.lexicalAcceptance.accepted,
+                        keywordMatches: stage.lexical.keywordMatches,
                         repository: repository,
                         provider: provider,
                         embeddingModel: await selectedEmbeddingModel(),
@@ -264,16 +265,16 @@ struct StreamingChatResponder: ChatResponder {
                     var gate = stage.gateTrace
                     gate.topCosine = hybrid.topCosine
                     gate.semanticCoverageIncomplete = hybrid.semanticCoverageIncomplete
+                    var semanticAccepted = false
                     if stage.lexicalAcceptance.accepted {
-                        fresh = hybrid
+                        // A question about the user may take in what meaning
+                        // found; any other only what is close in meaning.
+                        fresh = stage.isPersonalOrScoped ? hybrid : policy.keepingKeywordOrCloseChunks(hybrid)
                     } else {
                         // Keyword evidence was too weak; meaning alone may
                         // still activate it for a personal or scoped question.
-                        let semantic = policy.evaluateSemantic(
-                            prompt: stage.retrievalQuery,
-                            scope: evidenceScope,
-                            result: hybrid
-                        )
+                        let semantic = policy.evaluateSemantic(allowed: stage.allowsSemantic, result: hybrid)
+                        semanticAccepted = semantic.accepted
                         gate.semanticReason = semantic.reason
                         gate.semanticAccepted = semantic.accepted
                         fresh = semantic.accepted ? policy.semanticallySupported(hybrid) : .empty
@@ -286,10 +287,14 @@ struct StreamingChatResponder: ChatResponder {
                     trace.semanticSearch = hybrid.semanticSearch
                     trace.gate = gate
 
-                    if evidenceScope != nil, retrieval.evidence.isEmpty {
-                        let response = Self.noEvidenceMessage(
-                            semanticIncomplete: hybrid.semanticCoverageIncomplete
-                        )
+                    if retrieval.evidence.isEmpty, evidenceScope != nil || (stage.allowsSemantic
+                        && !semanticAccepted && hybrid.semanticCoverageIncomplete) {
+                        // Nothing in the named sources; or a question about
+                        // the user that meaning-based search could not yet
+                        // check everywhere.
+                        let response = evidenceScope != nil
+                            ? Self.noEvidenceMessage(semanticIncomplete: hybrid.semanticCoverageIncomplete)
+                            : Self.personalQuestionWhileIndexingMessage
                         continuation.yield(response)
                         trace.emit(terminal: "local-no-evidence", answer: response)
                         continuation.finish()
@@ -380,8 +385,9 @@ struct StreamingChatResponder: ChatResponder {
             stage.scope = nil
             stage.focusQuery = nil
             stage.retrievalQuery = prompt
-            stage.acceptancePrompt = followUp.newContentTerms.joined(separator: " ")
-            stage.requiresSupportingTerm = true
+            stage.acceptancePrompt = prompt
+            stage.overlapPrompt = followUp.newContentTerms.joined(separator: " ")
+            stage.changedTopic = true
             stage.lexical = await Self.retrieveLexicalEvidence(
                 prompt,
                 repository: repository,
@@ -394,9 +400,25 @@ struct StreamingChatResponder: ChatResponder {
             prompt: stage.acceptancePrompt,
             scope: stage.scope,
             lexical: stage.lexical,
-            requiresSupportingTerm: stage.requiresSupportingTerm
+            overlapPrompt: stage.overlapPrompt,
+            changedTopic: stage.changedTopic
         )
-        stage.allowsSemantic = policy.allowsSemanticAcceptance(prompt: stage.retrievalQuery, scope: stage.scope)
+        let form = QuestionForm(stage.acceptancePrompt)
+        stage.isPersonalOrScoped = stage.scope != nil || form.isLocalWording
+        stage.isPublicForm = form.isPublic
+        stage.allowsSemantic = policy.allowsSemanticAcceptance(
+            prompt: stage.acceptancePrompt,
+            scope: stage.scope,
+            lexical: stage.lexical,
+            changedTopic: stage.changedTopic
+        )
+        // "What is COVID-19?": a general question accepted only by its
+        // identifier reads only the chunks that hold it, with no enrichment.
+        if stage.lexicalAcceptance.basis == .identifier,
+           policy.isGeneralQuestionNamingNothingLocal(prompt: stage.acceptancePrompt, lexical: stage.lexical) {
+            stage.lexical = policy.chunksHoldingIdentifier(prompt: stage.acceptancePrompt, in: stage.lexical)
+            stage.skipsEnrichment = true
+        }
         return stage
     }
 
@@ -404,8 +426,17 @@ struct StreamingChatResponder: ChatResponder {
     static func noEvidenceMessage(semanticIncomplete: Bool) -> String {
         let base = "I couldn't find matching material in the selected connected sources."
         guard semanticIncomplete else { return base }
-        return base + " Meaning-based search is still being prepared for some of their items, so asking again once indexing finishes may find more."
+        return base + " " + indexStillPreparingNote
     }
+
+    /// The reply when a question about the user found nothing while
+    /// meaning-based search could not yet see every item: "not indexed yet"
+    /// is never answered as "nothing relevant".
+    static let personalQuestionWhileIndexingMessage =
+        "I couldn't find this in your connected sources yet. " + indexStillPreparingNote
+
+    private static let indexStillPreparingNote =
+        "Meaning-based search is still being prepared for some of their items, so asking again once indexing finishes may find more."
 
     private static func planName(_ plan: LocalQueryPlan) -> String {
         switch plan {
@@ -741,6 +772,7 @@ struct StreamingChatResponder: ChatResponder {
         _ query: String,
         focusQuery: String?,
         reportsCoverage: Bool,
+        keywordMatches: KeywordMatches?,
         repository: LocalSourceRepository,
         provider: any InferenceProvider,
         embeddingModel: String,
@@ -759,7 +791,8 @@ struct StreamingChatResponder: ChatResponder {
                 embeddingModel: embeddingModel,
                 sourceKinds: sourceKinds,
                 focusQuery: focusQuery,
-                reportsCoverage: reportsCoverage
+                reportsCoverage: reportsCoverage,
+                keywordMatches: keywordMatches
             )
             guard enriched.evidence.isEmpty, !lexicalFallback.evidence.isEmpty else { return enriched }
             var fallback = lexicalFallback
@@ -940,8 +973,17 @@ private struct RetrievalStage {
     var acceptancePrompt: String
     /// A follow-up's new words, searched as their own weighted list.
     var focusQuery: String?
-    var requiresSupportingTerm = false
+    /// The words the keyword overlap is judged on, when not
+    /// `acceptancePrompt`: a changed topic's own new words.
+    var overlapPrompt: String?
+    /// A "what about …" follow-up no evidence tied to the conversation.
+    var changedTopic = false
     var topicTieFailed = false
+    /// Scoped, or worded about the user ("my", "the wifi password").
+    var isPersonalOrScoped = false
+    var isPublicForm = false
+    /// Accepted by identifier in a general-knowledge question: no hybrid.
+    var skipsEnrichment = false
     var lexical = EvidenceSearchResult.empty
     var carriedOver = EvidenceSearchResult.empty
     var lexicalAcceptance = EvidenceAcceptance(accepted: false, reason: "no retrieval")
@@ -959,7 +1001,7 @@ private struct RetrievalStage {
     /// acceptance by meaning. A general question that keyword search
     /// rejected is never embedded.
     var runsHybrid: Bool {
-        lexicalAcceptance.accepted || allowsSemantic
+        !skipsEnrichment && (lexicalAcceptance.accepted || allowsSemantic)
     }
 
     var gateTrace: RetrievalGateTrace {

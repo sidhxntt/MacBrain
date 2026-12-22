@@ -1573,6 +1573,27 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
         )
     }
 
+    /// The sources among `sourceIDs` with at least one live chunk that has no
+    /// vector for `indexIdentifier`: meaning-based search cannot see all of
+    /// them. One existence probe per source, so it stops at the first gap.
+    func sourceIDsMissingVectors(indexIdentifier: String, sourceIDs: Set<UUID>) throws -> Set<UUID> {
+        try ensureMigrated()
+        var missing = Set<UUID>()
+        for sourceID in sourceIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
+            let rows = try connection.rows(
+                """
+                SELECT 1 AS gap FROM chunks c
+                LEFT JOIN embeddings e ON e.chunk_id = c.id AND e.index_identifier = ?
+                WHERE c.source_id = ? AND e.chunk_id IS NULL AND \(Self.liveChunkPredicate)
+                LIMIT 1
+                """,
+                [.text(indexIdentifier), .text(sourceID.uuidString)]
+            )
+            if !rows.isEmpty { missing.insert(sourceID) }
+        }
+        return missing
+    }
+
     /// Live chunks and how many of them have a vector for `indexIdentifier`,
     /// per source. A vector stored under any other identifier is stale and
     /// counts as missing. Runs entirely on covering indexes (migration 14).

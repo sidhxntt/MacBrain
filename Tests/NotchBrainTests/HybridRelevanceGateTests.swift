@@ -119,11 +119,17 @@ struct HybridRelevanceGateTests {
         #expect(ids.contains(original.id) != ids.contains(reply.id), "Only one copy is kept.")
         #expect(ids.contains(other.id))
         #expect(result.rankedCandidates.count == 3, "The trace still ranks every candidate.")
-        #expect(HybridEvidenceRetriever.isNearDuplicate(
+        #expect(HybridEvidenceRetriever.isContained(
             HybridEvidenceRetriever.shingles(of: body),
-            HybridEvidenceRetriever.shingles(of: "Thanks. > " + body),
+            in: HybridEvidenceRetriever.shingles(of: "Thanks. > " + body),
             threshold: 0.8
         ))
+        let longer = "Thanks. > " + body + " Also, the venue changed to the third floor and lunch is at noon for everyone attending."
+        #expect(!HybridEvidenceRetriever.isContained(
+            HybridEvidenceRetriever.shingles(of: longer),
+            in: HybridEvidenceRetriever.shingles(of: body),
+            threshold: 0.8
+        ), "A reply that adds a paragraph of its own is not a copy of the message it quotes.")
     }
 
     @Test("A follow-up's new words, searched on their own, rank above the earlier question's words")
@@ -164,7 +170,9 @@ struct HybridRelevanceGateTests {
         ("When is my dentist appointment?", true),
         ("What did I write about the boiler?", true),
         ("Have we paid the invoice?", true),
-        ("What did Sam tell me?", false),
+        ("What did Sam tell me?", true),
+        ("Tell me about Kubernetes", false),
+        ("Teach me recursion", false),
         ("What has Sam told me about the lease?", true),
         ("Do I have a meeting tomorrow?", true),
         ("Do I have to pay tax on crypto?", false),
@@ -217,8 +225,8 @@ struct HybridRelevanceGateTests {
         let together = EvidenceSearchResult(evidence: [
             evidence("Living room", "The sofa and the lamp are blue."),
         ], isLowConfidence: false)
-        #expect(!policy.evaluate(prompt: "Did the sofa and lamp ship?", scope: nil, lexical: spread).accepted)
-        #expect(policy.evaluate(prompt: "Did the sofa and lamp ship?", scope: nil, lexical: together).accepted)
+        #expect(!policy.evaluate(prompt: "Did my sofa and lamp ship?", scope: nil, lexical: spread).accepted)
+        #expect(policy.evaluate(prompt: "Did my sofa and lamp ship?", scope: nil, lexical: together).accepted)
     }
 
     @Test("One long word alone activates local evidence only for a personal question or a title")
@@ -234,7 +242,7 @@ struct HybridRelevanceGateTests {
         )
         #expect(!policy.evaluate(prompt: "How much vitamin should adults take?", scope: nil, lexical: health).accepted)
         #expect(policy.evaluate(prompt: "How much vitamin did my doctor prescribe?", scope: nil, lexical: health).accepted)
-        #expect(policy.evaluate(prompt: "Vitamin schedule?", scope: nil, lexical: titled).accepted)
+        #expect(policy.evaluate(prompt: "When does the vitamin plan start?", scope: nil, lexical: titled).accepted)
     }
 
     @Test("A follow-up's new word is tied by a chunk that also holds the conversation's words")
@@ -269,6 +277,12 @@ struct HybridRelevanceGateTests {
         #expect(resolver.resolve(question: "How about next week?", conversation: conversation)?.shiftsTopic == false)
         #expect(resolver.resolve(question: "What about in my notes?", conversation: conversation)?.shiftsTopic == false)
         #expect(resolver.resolve(question: "When is he coming?", conversation: conversation)?.shiftsTopic == false)
+        // Bare phrases ask the same about something else: tied by evidence or treated as new.
+        for fragment in ["And Kubernetes?", "Also the bathroom?", "Same for Docker?", "Kubernetes?"] {
+            #expect(resolver.resolve(question: fragment, conversation: conversation)?.shiftsTopic == true, "\(fragment)")
+        }
+        #expect(resolver.resolve(question: "Tomorrow?", conversation: conversation)?.shiftsTopic == false)
+        #expect(resolver.resolve(question: "And what is Kubernetes?", conversation: conversation) == nil)
     }
 
     // MARK: Fixtures

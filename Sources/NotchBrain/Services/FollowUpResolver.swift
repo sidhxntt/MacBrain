@@ -102,17 +102,39 @@ struct FollowUpResolver: Sendable {
                 && !earlier.contains(token)
                 && !Self.requestVerbs.contains(token)
                 && !Self.leadIns.contains(token)
+                && token != "same"
                 && !Self.timeWords.contains(token)
                 && !Self.sourceWords.contains(token)
                 && seen.insert(token).inserted
         }
     }
 
-    /// "What about …", "How about …".
+    /// "What about …", "How about …", "Same for …", and bare phrases ("And
+    /// Kubernetes?", "Docker images?").
     private func opensWithTopicShift(_ question: String) -> Bool {
-        let tokens = SourceVocabulary.normalize(question).tokens.drop(while: Self.leadIns.contains)
+        let all = SourceVocabulary.normalize(question).tokens
+        let tokens = all.drop(while: Self.leadIns.contains)
         let text = tokens.joined(separator: " ")
         return Self.topicShiftOpeners.contains { text.hasPrefix($0 + " ") }
+            || Self.isFragmentFollowUp(all)
+    }
+
+    /// A phrase of content words only: at most three after "and"/"also"/
+    /// "same for", at most two on its own.
+    static func isFragmentFollowUp(_ allTokens: [String]) -> Bool {
+        var tokens = allTokens[...]
+        var joined = false
+        if tokens.starts(with: ["same", "for"]) {
+            tokens = tokens.dropFirst(2)
+            joined = true
+        }
+        while let first = tokens.first, leadIns.contains(first) {
+            if ["and", "also", "plus"].contains(first) { joined = true }
+            tokens = tokens.dropFirst()
+        }
+        guard !tokens.isEmpty, tokens.count <= (joined ? 3 : 2) else { return false }
+        return tokens.allSatisfy { isContentWord($0) && !requestVerbs.contains($0) || $0 == "the" }
+            && tokens.contains(where: isContentWord)
     }
 
     /// Whether `question` reads as a continuation, judged by its wording alone.
@@ -132,6 +154,9 @@ struct FollowUpResolver: Sendable {
         let hasIdentifier = EvidenceAcceptancePolicy().containsDistinctiveIdentifier(in: question)
         if wording.isGeneralKnowledgeQuestion(hasIdentifier: hasIdentifier) { return false }
         if wording.opensLikeContinuation { return true }
+        // "And Kubernetes?", "Also the bathroom?", "Same for Riya?", "Docker
+        // images?": a bare phrase after an answer asks the same about it.
+        if Self.isFragmentFollowUp(prompt.tokens) { return true }
         // "When?", "How much?", "Why not?": nothing here can be searched for.
         if tokens.allSatisfy(Self.functionWords.contains) { return true }
 

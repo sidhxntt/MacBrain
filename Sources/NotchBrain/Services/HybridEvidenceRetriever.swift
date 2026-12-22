@@ -43,17 +43,29 @@ actor HybridEvidenceRetriever {
         limit: Int = PromptBudgetPolicy.standard.maximumEvidenceItems,
         sourceIDs: Set<UUID>? = nil,
         focusQuery: String? = nil,
-        reportsCoverage: Bool = false
+        reportsCoverage: Bool = false,
+        keywordMatches: KeywordMatches? = nil,
+        missingVectors: (@Sendable (Set<UUID>?) async throws -> Bool)? = nil
     ) async throws -> EvidenceSearchResult {
         let normalized = query.normalizedRetrievalQuery
         guard !normalized.isEmpty, sourceIDs?.isEmpty != true else { return .empty }
         let candidateLimit = max(limit, configuration.candidateLimit)
-        let lexical = try await database.searchLexicalChunks(
-            matching: normalized,
-            limit: candidateLimit,
-            sourceIDs: sourceIDs
-        )
-        let focus = try await focusMatches(focusQuery, limit: candidateLimit, sourceIDs: sourceIDs)
+        let lexical: [LexicalChunkMatch]
+        let focus: [LexicalChunkMatch]
+        if let keywordMatches, keywordMatches.query == query, keywordMatches.focusQuery == focusQuery {
+            // The keyword stage already ran this search; its matches are
+            // re-checked against the sources allowed now.
+            let allowed = { (match: LexicalChunkMatch) in sourceIDs?.contains(match.chunk.sourceID) ?? true }
+            lexical = keywordMatches.matches.filter(allowed)
+            focus = keywordMatches.focus.filter(allowed)
+        } else {
+            lexical = try await database.searchLexicalChunks(
+                matching: normalized,
+                limit: candidateLimit,
+                sourceIDs: sourceIDs
+            )
+            focus = try await focusMatches(focusQuery, limit: candidateLimit, sourceIDs: sourceIDs)
+        }
         let semanticSearch: VectorSearchResult
         do {
             guard let provider else { throw LexicalOnlySearchError() }
@@ -97,7 +109,16 @@ actor HybridEvidenceRetriever {
         result.semanticCoverageIncomplete = !semanticSearch.summary.isComplete
         if reportsCoverage, !result.semanticCoverageIncomplete,
            (result.topCosine ?? -1) < configuration.semanticAcceptanceThreshold {
-            result.semanticCoverageIncomplete = try await hasChunksWithoutVectors(in: sourceIDs)
+            do {
+                if let missingVectors {
+                    result.semanticCoverageIncomplete = try await missingVectors(sourceIDs)
+                } else {
+                    result.semanticCoverageIncomplete = try await hasChunksWithoutVectors(in: sourceIDs)
+                }
+            } catch {
+                // Unknown coverage is never "complete, nothing found".
+                result.semanticCoverageIncomplete = true
+            }
         }
         return result
     }
@@ -123,7 +144,9 @@ actor HybridEvidenceRetriever {
         var fusion = Fusion(rankConstant: configuration.fusionRankConstant)
         try await add(lexical, weight: 1, to: &fusion)
         try await add(focus, weight: Self.focusListWeight, to: &fusion, recordsSignals: false)
-        return makeResult(from: fusion, limit: limit)
+        var result = makeResult(from: fusion, limit: limit)
+        result.keywordMatches = KeywordMatches(query: query, focusQuery: focusQuery, matches: lexical, focus: focus)
+        return result
     }
 
     /// Evidence for specific chunks, in the order given, so a follow-up can be
@@ -164,12 +187,11 @@ actor HybridEvidenceRetriever {
     /// Whether any chunk in scope has no vector under the current identifier
     /// (never embedded, or the backfill has not reached it yet).
     private func hasChunksWithoutVectors(in sourceIDs: Set<UUID>?) async throws -> Bool {
-        let coverage = try await database.embeddingCoverage(
-            indexIdentifier: EmbeddingIndex.currentIdentifier(embeddingModel: embeddingModel)
-        )
-        return coverage.contains { sourceID, coverage in
-            (sourceIDs?.contains(sourceID) ?? true) && coverage.missingChunkCount > 0
+        let identifier = EmbeddingIndex.currentIdentifier(embeddingModel: embeddingModel)
+        if let sourceIDs {
+            return try await !database.sourceIDsMissingVectors(indexIdentifier: identifier, sourceIDs: sourceIDs).isEmpty
         }
+        return try await database.embeddingCoverage(indexIdentifier: identifier).values.contains { $0.missingChunkCount > 0 }
     }
 
     /// Adds one keyword list. The focus list (`recordsSignals: false`) only
@@ -187,6 +209,10 @@ actor HybridEvidenceRetriever {
                 signals.lexicalScore = max(signals.lexicalScore ?? 0, match.bm25)
                 signals.lexicalScorer = match.scorer
                 signals.matchedAllTerms = signals.matchedAllTerms || match.matchedAllTerms
+                signals.queryTermCount = match.queryTermCount
+                if let columns = match.columns, columns.titleTerms + columns.metaTerms > 0 {
+                    signals.titleOrMetadataMatched = true
+                }
                 if let columns = match.columns, match.queryTermCount > 0 {
                     let coverage = Double(columns.matchedTerms) / Double(match.queryTermCount)
                     signals.lexicalCoverage = max(signals.lexicalCoverage ?? 0, coverage)
@@ -200,7 +226,7 @@ actor HybridEvidenceRetriever {
     private func makeResult(from fusion: Fusion, limit: Int) -> EvidenceSearchResult {
         let ranked = fusion.ranked
         var selected = [Candidate]()
-        var shingles = [UUID: Set<Int>]()
+        var represented = [(documentID: UUID, shingles: Set<Int>)]()
         for candidate in ranked where selected.count < limit {
             // The cap is per document, not per connected source: one
             // mailbox or notes account may fill every slot, one long
@@ -213,17 +239,15 @@ actor HybridEvidenceRetriever {
             guard currentCharacters + excerpt(of: candidate.chunk).count <= configuration.contextCharacterBudget else { continue }
             // A quoted mail thread repeats the message it answers: the copy
             // in another document gives its slot to something new.
+            // A copy of a copy is a copy too: dropped duplicates stay on the
+            // list the next candidates are compared with.
             let own = Self.shingles(of: candidate.chunk.text)
-            let isDuplicate = selected.contains { other in
-                other.chunk.documentID != candidate.chunk.documentID
-                    && Self.isNearDuplicate(
-                        own,
-                        shingles[other.chunk.id] ?? [],
-                        threshold: configuration.nearDuplicateContainment
-                    )
+            let isDuplicate = represented.contains { other in
+                other.documentID != candidate.chunk.documentID
+                    && Self.isContained(own, in: other.shingles, threshold: configuration.nearDuplicateContainment)
             }
+            represented.append((candidate.chunk.documentID, own))
             guard !isDuplicate else { continue }
-            shingles[candidate.chunk.id] = own
             selected.append(candidate)
         }
 
@@ -299,15 +323,14 @@ actor HybridEvidenceRetriever {
         return result
     }
 
-    /// True when at least `threshold` of the smaller set's shingles are in
-    /// the other one: the shorter text is (almost) contained in the longer.
-    static func isNearDuplicate(_ lhs: Set<Int>, _ rhs: Set<Int>, threshold: Double) -> Bool {
-        let smaller = lhs.count <= rhs.count ? lhs : rhs
-        let larger = lhs.count <= rhs.count ? rhs : lhs
+    /// True when at least `threshold` of `candidate`'s shingles are in
+    /// `other`: the candidate says (almost) nothing the other does not. A
+    /// longer reply that quotes a shorter message is not contained in it.
+    static func isContained(_ candidate: Set<Int>, in other: Set<Int>, threshold: Double) -> Bool {
         // Very short texts (a subject line) are left alone.
-        guard smaller.count >= 4 else { return false }
-        let shared = smaller.reduce(0) { $0 + (larger.contains($1) ? 1 : 0) }
-        return Double(shared) / Double(smaller.count) >= threshold
+        guard candidate.count >= 4 else { return false }
+        let shared = candidate.reduce(0) { $0 + (other.contains($1) ? 1 : 0) }
+        return Double(shared) / Double(candidate.count) >= threshold
     }
 }
 

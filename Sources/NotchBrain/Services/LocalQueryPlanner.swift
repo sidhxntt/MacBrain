@@ -193,11 +193,13 @@ struct LocalQueryPlanner: Sendable {
     }
 
     private func isPublicSourceConcept(_ prompt: NormalizedSourcePrompt) -> Bool {
+        // "So what is …", "Can you explain …": lead-ins do not hide the form.
+        let stripped = QuestionForm.strippingLeadIns(prompt.tokens).joined(separator: " ") + " "
         let publicPrefix = [
             "what is ", "what are ", "who is ", "who are ", "how does", "how do",
             "explain", "define", "teach me", "write code",
             "what s ", "whats ", "what re ", "who s ", "why is ", "why are ", "why does ", "why do ",
-        ].contains { prompt.text.hasPrefix($0) }
+        ].contains { stripped.hasPrefix($0) }
         guard publicPrefix else { return false }
         return !prompt.containsAnyPhrase([
             "my", "our", "connected", "local", "indexed", "this repo", "this file",

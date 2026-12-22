@@ -80,6 +80,9 @@ struct PersonalRoutingTests {
         "Who is the CEO of Apple?", "Why is Kubernetes so popular?", "Best time to visit Japan in spring?",
         "Tokyo flight length", "What is the Kubernetes cluster?", "What's a Kubernetes pod?", "Why do people use Docker?", "Explain Rust ownership",
         "What is the capital of Japan?",
+        // "Me" after a request verb is the assistant's (re-review 3, B).
+        "Find me the best time to visit Japan", "Can you write me a haiku about photosynthesis?",
+        "Recommend me a good Kubernetes book", "Suggest me some Japan visa tips",
     ])
     func generalQuestionsStayGeneral(question: String) async throws {
         let fixture = try await HybridRetrievalFixture(notes: Self.corpus)
@@ -323,5 +326,98 @@ struct PersonalRoutingTests {
         )
         #expect(try await database.sourceIDsMissingVectors(indexIdentifier: identifier, sourceIDs: [source.id]).isEmpty,
                 "A chunk the model could not embed is set aside, not pending.")
+    }
+
+    // MARK: Fix round 3
+
+    @Test("'Me' after a request to the assistant is not the user's record", arguments: [
+        "Recommend me a good sourdough bread recipe", "Find me the best time to visit Japan",
+        "Suggest me some Rust ownership examples", "Can you write me a haiku about photosynthesis?",
+        "Make me a study plan", "Could you get me a list of tips?", "Tell me about Kubernetes",
+        "What can you tell me about Rust?", "Will it make me sleepy?", "Send me a summary of Kubernetes",
+    ])
+    func meInARequestIsNotPersonal(question: String) {
+        #expect(!EvidenceAcceptancePolicy.isPersonal(EvidenceAcceptancePolicy.canonicalTokens(question)))
+    }
+
+    @Test("'Me' on the receiving end of a record is personal", arguments: [
+        "Did Riya recommend me a place?", "Has Karan paid us?", "Riya told me the venue is booked",
+        "Does Karan owe me money?", "What did they send me?", "Who texted me last night?",
+        "Remind me what Riya said", "Will Riya call me back?",
+    ])
+    func meAsARecordObjectIsPersonal(question: String) {
+        #expect(EvidenceAcceptancePolicy.isPersonal(EvidenceAcceptancePolicy.canonicalTokens(question)))
+    }
+
+    @Test("A record named in a general-knowledge form still reads its note", arguments: [
+        ("What is the packing list?", "PRIV-PACK"), ("Explain the lasagna recipe", "PRIV-LAS"),
+        ("Tell me about the book club note", "PRIV-BOOK"), ("What's on the packing list?", "PRIV-PACK"),
+        ("What is the reminder about the bank?", "PRIV-BANK"),
+    ])
+    func recordNamedInAPublicForm(question: String, marker: String) async throws {
+        let fixture = try await HybridRetrievalFixture(notes: Self.recordCorpus)
+        defer { fixture.removeTemporaryFiles() }
+
+        try await fixture.ask(question)
+
+        #expect(fixture.lastPromptText.contains(marker), "\(question): \(fixture.traces.last?.gate?.lexicalReason ?? "")")
+    }
+
+    @Test("A definition that repeats a topic note's title is general", arguments: [
+        "What is Rust ownership?", "Explain Kubernetes pods", "What are Kubernetes pods?",
+        "What is sourdough bread?", "Define compound interest", "What's compound interest?",
+        "Tell me about Rust ownership", "What is the Kubernetes cluster?", "what is the kubernetes cluster",
+        "Is Rust ownership hard?", "Kubernetes cluster setup guide",
+    ])
+    func definitionRepeatingATopicTitleIsGeneral(question: String) async throws {
+        let fixture = try await HybridRetrievalFixture(notes: [
+            .init(.appleNotes, "Rust ownership", "Rust ownership: one owner per value. PRIV-T1"),
+            .init(.appleNotes, "Kubernetes pods", "Kubernetes pods restart nightly. PRIV-T2"),
+            .init(.appleNotes, "Sourdough bread", "Sourdough bread starter fed twice a day. PRIV-T3"),
+            .init(.appleNotes, "Compound interest", "Compound interest on savings, monthly. PRIV-T4"),
+            .init(.appleNotes, "Kubernetes cluster", "Kubernetes cluster has three nodes. PRIV-T5"),
+        ])
+        defer { fixture.removeTemporaryFiles() }
+
+        let answer = try await fixture.ask(question)
+
+        #expect(try #require(fixture.traces.last).evidence.isEmpty, "\(question)")
+        #expect(!fixture.lastPromptText.contains("PRIV-"), "\(question)")
+        #expect(answer == "A general answer.")
+    }
+
+    @Test("A personal question about a named person reads the chunk that names them, not another contact")
+    func namedPersonIsGroundedOnTheChunkNamingThem() async throws {
+        let notes = Self.corpus.map { note -> Note in
+            // Karan appears only in the body: no sender metadata.
+            note.title == "Invoice 2231" ? Note(.appleMail, note.title, note.text) : note
+        }
+        let fixture = try await HybridRetrievalFixture(notes: notes)
+        defer { fixture.removeTemporaryFiles() }
+
+        try await fixture.ask("What did Karan send?")
+
+        let titles = try #require(fixture.traces.last).evidence.map(\.item.documentTitle)
+        #expect(titles.contains("Invoice 2231"), "\(titles)")
+        #expect(!titles.contains("Riya Sharma"), "\(titles)")
+        #expect(!fixture.lastPromptText.contains("PRIV-RIYA"))
+    }
+
+    @Test("The barrage's request, topic-title and fresh phrasings stay general over the gate corpus too")
+    func barragePhrasingsStayGeneralOverTheGateCorpus() async throws {
+        let fixture = try await HybridRetrievalFixture(notes: Self.corpus)
+        defer { fixture.removeTemporaryFiles() }
+        let questions = PublicQuestionLeakBarrageTests.genericPersonQuestions
+            + PublicQuestionLeakBarrageTests.topicTitleQuestions
+            + PublicQuestionLeakBarrageTests.freshPhrasings
+            + PublicQuestionLeakBarrageTests.serviceNameQuestions
+
+        var leaks = [String]()
+        for question in questions {
+            try await fixture.ask(question)
+            let trace = try #require(fixture.traces.last)
+            if !trace.evidence.isEmpty || fixture.lastPromptText.contains("PRIV-") { leaks.append(question) }
+        }
+        #expect(leaks.isEmpty, "\(leaks.count) of \(questions.count) leaked: \(leaks)")
     }
 }

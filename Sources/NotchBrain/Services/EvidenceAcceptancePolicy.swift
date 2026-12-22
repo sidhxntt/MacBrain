@@ -16,6 +16,9 @@ struct EvidenceAcceptance: Equatable, Sendable {
         /// The question's own words overlap a chunk (and the question is
         /// personal, names a local item, or matches a chunk strongly).
         case keyword
+        /// A personal question about someone ("What did Karan send?") whose
+        /// name a chunk holds: only the chunks naming them may be used.
+        case namedPerson
     }
 }
 
@@ -79,7 +82,7 @@ struct EvidenceAcceptancePolicy: Sendable {
         // about the lasagna recipe?" after another topic: the question's
         // subject is the top candidate's title. Checked before every other
         // rule, follow-up topic changes included.
-        if namesLocalRecord(form, top: lexical.evidence.first) {
+        if namesLocalRecord(form, top: lexical.evidence.first, changedTopic: changedTopic) {
             return EvidenceAcceptance(accepted: true, reason: "question names a local record by its title", basis: .keyword)
         }
         if form.isPublic {
@@ -110,12 +113,19 @@ struct EvidenceAcceptancePolicy: Sendable {
         if isLocal {
             // One long word alone ("vitamin") names a local item only in a
             // question about the user, or as the item's title.
-            return evaluateImplicit(
+            let implicit = evaluateImplicit(
                 prompt: overlap,
                 evidence: lexical.evidence,
                 requiresSupportingTerm: changedTopic,
                 singleEntityNeedsTitle: !form.isPersonal
             )
+            // "What did Karan send?": the person the user asks about is in
+            // the chunk, even when nothing else the question says is.
+            if !implicit.accepted, form.isPersonal, !form.actorNames.isEmpty,
+               lexical.evidence.contains(where: { Self.names(form.actorNames, in: $0) }) {
+                return EvidenceAcceptance(accepted: true, reason: "personal question names a person in the evidence", basis: .namedPerson)
+            }
+            return implicit
         }
         return EvidenceAcceptance(
             accepted: false,
@@ -131,7 +141,17 @@ struct EvidenceAcceptancePolicy: Sendable {
     /// reminder, event, contact or conversation, whose titles are short.
     /// Question and source words the title itself holds stay subject words
     /// ("the packing list" → "Packing list", "the lasagna recipe").
-    func namesLocalRecord(_ form: QuestionForm, top: RetrievalEvidence?) -> Bool {
+    ///
+    /// A question in a general-knowledge form, or a follow-up that changed
+    /// the topic, names a record only when its wording points at a record
+    /// and not at the topic a note is named after ("What is Rust ownership?"
+    /// over a note titled "Rust ownership"): the record is a reminder,
+    /// event, contact or conversation; or the question uses a record word
+    /// the title holds ("list", "recipe", "note"); or, outside a changed
+    /// topic, it refers to the record with a determiner that is not merely
+    /// part of a definition ("What's on the packing list?", "What's in the
+    /// book club note?", but not "What is the Kubernetes cluster?").
+    func namesLocalRecord(_ form: QuestionForm, top: RetrievalEvidence?, changedTopic: Bool = false) -> Bool {
         guard let top else { return false }
         let title = SourceVocabulary.normalize(top.sourceTitle).tokens
         let titleWords = Set(title)
@@ -141,7 +161,7 @@ struct EvidenceAcceptancePolicy: Sendable {
                     && abs(titleWord.count - word.count) <= 3
             }
         }
-        let subject = form.tokens.filter { word in
+        func isSubjectWord(_ word: String) -> Bool {
             guard word.count > 1, !FollowUpResolver.functionWords.contains(word) else { return false }
             // A frame or request word the title itself holds is part of the
             // record's name ("Packing list", "Lasagna recipe").
@@ -150,13 +170,44 @@ struct EvidenceAcceptancePolicy: Sendable {
             }
             return true
         }
+        let subject = form.tokens.filter(isSubjectWord)
         guard !subject.isEmpty, subject.allSatisfy(inTitle) else { return false }
-        let shortTitled: Set<String> = [
-            SourceConnectorKind.reminders.rawValue, SourceConnectorKind.calendar.rawValue,
-            SourceConnectorKind.contacts.rawValue, SourceConnectorKind.messages.rawValue,
-        ]
-        return Set(subject).count >= 2 || shortTitled.contains(top.sourceType)
+        let shortTitled = Self.shortTitledKinds.contains(top.sourceType)
+        guard Set(subject).count >= 2 || shortTitled else { return false }
+
+        let restricted = form.isPublic || (changedTopic && !form.isLocalWording)
+        guard restricted else { return true }
+        if shortTitled { return true }
+        if form.tokens.contains(where: { Self.recordNouns.contains($0) && inTitle($0) }) { return true }
+        if changedTopic { return false }
+        let tokens = form.tokens
+        let refersByDeterminer = tokens.indices.contains { index in
+            Self.definiteDeterminers.contains(tokens[index]) && index + 1 < tokens.count
+                && isSubjectWord(tokens[index + 1])
+        }
+        guard refersByDeterminer else { return false }
+        // "What is the Kubernetes cluster?", "Tell me about the Rust
+        // ownership": a definition opener, then only a determiner and the
+        // title's words.
+        if let opener = Self.publicKnowledgeOpener(in: tokens.joined(separator: " ")) {
+            let tail = tokens.dropFirst(opener.split(separator: " ").count)
+            if tail.allSatisfy({ Self.definiteDeterminers.contains($0) || isSubjectWord($0) }) { return false }
+        }
+        return true
     }
+
+    private static let shortTitledKinds: Set<String> = [
+        SourceConnectorKind.reminders.rawValue, SourceConnectorKind.calendar.rawValue,
+        SourceConnectorKind.contacts.rawValue, SourceConnectorKind.messages.rawValue,
+    ]
+
+    /// Words that name a kind of record, not a topic: "the packing list",
+    /// "the lasagna recipe", "the book club note".
+    private static let recordNouns: Set<String> = FollowUpResolver.sourceWords.union([
+        "list", "lists", "checklist", "recipe", "reminder", "event", "meeting", "document", "doc", "memo",
+    ])
+
+    private static let definiteDeterminers: Set<String> = ["the", "this", "that", "these", "those", "your"]
 
     /// Never a subject word.
     private static let recordStopWords: Set<String> = FollowUpResolver.functionWords
@@ -424,6 +475,7 @@ struct EvidenceAcceptancePolicy: Sendable {
         "what does", "what do",
         "who invented", "who discovered", "who founded", "what causes",
         "tell me about", "tell me how", "tell me why", "describe", "summarize", "summarise",
+        "recommend", "suggest", "show me how",
     ]
 
     /// Openers that are general-knowledge only with a closing word that asks
@@ -443,7 +495,7 @@ struct EvidenceAcceptancePolicy: Sendable {
         "pros and cons", "which is better", "difference between", "learn about", "want to learn",
         "want to know", "guide to", "tutorial", "examples of", "definition of", "meaning of",
         "history of", "facts about", "overview of", "introduction to", "is it worth", "worth it",
-        "should i", "should we",
+        "should i", "should we", "examples", "example of",
     ]
 
     /// True when `prompt` is a general-knowledge request: a public opener,
@@ -506,13 +558,7 @@ struct EvidenceAcceptancePolicy: Sendable {
             case "am":
                 if next == "i" { return true }
             case "me", "us":
-                // Only the object of a verb: not "to me", "for me", and not in
-                // a request to the assistant ("Explain … to me", "Give me …").
-                if let previous, nonObjectPrepositions.contains(previous) { continue }
-                if index > 0, tokens[0] == "tell" || tokens[..<index].contains(where: assistantImperatives.contains) {
-                    continue
-                }
-                return true
+                if isUserAsRecordObject(at: index, in: tokens) { return true }
             default:
                 // "Did Karan send the invoice?", "Will Riya call?": someone
                 // else doing something the user is waiting on.
@@ -527,9 +573,56 @@ struct EvidenceAcceptancePolicy: Sendable {
         return false
     }
 
+    /// Whether the "me"/"us" at `index` is the user on the receiving end of
+    /// a record: "Who emailed me?", "Riya told me", "Karan owes us", "Did
+    /// Karan send me the invoice?", "Did Riya recommend me a place?",
+    /// "Remind me what Riya said". A request to the assistant is not, whatever
+    /// its verb: "Tell me about …", "Recommend me a recipe", "Find me the
+    /// best time to …", "Can you write me a haiku?", "Explain it to me".
+    static func isUserAsRecordObject(at index: Int, in tokens: [String]) -> Bool {
+        guard index > 0 else { return false }
+        let verb = tokens[index - 1]
+        // "Remind me what Riya said": recalling the user's own record.
+        if verb == "remind" { return true }
+        // "Did Riya <verb> me", "Has Karan sent me", "Does Karan owe us",
+        // "Will Sam call me": someone other than the assistant does it to
+        // the user. After "does/will" only a record verb counts ("Will it
+        // make me sleepy?" is generic).
+        if index >= 3, !Self.nonRecordSubjects.contains(tokens[index - 2]),
+           !FollowUpResolver.functionWords.contains(verb) {
+            let auxiliary = tokens[index - 3]
+            if pastAuxiliaries.contains(auxiliary) && auxiliary != "was" && auxiliary != "were" { return true }
+            if ["does", "do", "will", "would"].contains(auxiliary), baseRecordVerbs.contains(verb) { return true }
+        }
+        // "Who sent me …", "Riya told me", "Karan owes us": a past or
+        // third-person record verb, never an imperative.
+        return pastRecordVerbs.contains(verb)
+    }
+
     static func mentionsLocalMaterial(_ normalizedText: String) -> Bool {
         let padded = " \(normalizedText) "
-        return localMaterialPhrases.contains { padded.contains(" \($0) ") }
+        if localMaterialPhrases.contains(where: { padded.contains(" \($0) ") }) { return true }
+        // "Find the email from Karan", "Search my notes": a search of the
+        // user's sources, not "Find me the best time to visit Japan".
+        let tokens = normalizedText.split(separator: " ").map(String.init)
+        return tokens.contains(where: searchVerbs.contains)
+            && tokens.contains(where: FollowUpResolver.sourceWords.contains)
+    }
+
+    /// Whether a chunk holds one of `names`, in its title, text or metadata
+    /// (a mail's sender, a conversation's participants).
+    static func names(_ names: [String], in item: RetrievalEvidence) -> Bool {
+        let text = ([item.sourceTitle, item.excerpt] + item.metadata.values).joined(separator: " ")
+        let words = Set(SourceVocabulary.normalize(text).tokens)
+        return names.contains(where: words.contains)
+    }
+
+    /// Only the chunks that name one of `names`.
+    func keepingChunksNaming(_ names: [String], in result: EvidenceSearchResult) -> EvidenceSearchResult {
+        guard !names.isEmpty else { return result }
+        let kept = result.evidence.filter { Self.names(names, in: $0) }
+        guard kept.count != result.evidence.count else { return result }
+        return result.replacing(evidence: kept.enumerated().map { index, item in item.withCitationID("S\(index + 1)") })
     }
 
     private static let possessives: Set<String> = [
@@ -562,19 +655,32 @@ struct EvidenceAcceptancePolicy: Sendable {
 
     private static let thirdPersonAuxiliaries: Set<String> = ["did", "does", "will", "has"]
 
-    /// Requests to the assistant; a "me" after one is not the user's record.
-    private static let assistantImperatives: Set<String> = [
-        "explain", "teach", "show", "give", "help", "describe",
+    /// Not someone doing something to the user: the assistant, the user,
+    /// or a dummy subject.
+    private static let nonRecordSubjects: Set<String> = [
+        "you", "u", "i", "we", "it", "this", "that", "there",
     ]
 
-    private static let nonObjectPrepositions: Set<String> = [
-        "to", "for", "with", "about", "like", "from", "than",
+    /// "Does Karan owe me", "Will Riya call us".
+    private static let baseRecordVerbs: Set<String> = [
+        "owe", "send", "email", "text", "call", "phone", "pay", "invite", "message", "tell",
+        "remind", "ask", "lend", "charge", "bill", "forward", "reply", "ping", "mail", "cc",
+    ]
+
+    /// Verbs of something done to the user, in forms that are never an
+    /// imperative: "Who emailed me?", "Riya told me", "Karan owes us".
+    private static let pastRecordVerbs: Set<String> = [
+        "told", "sent", "emailed", "texted", "called", "phoned", "paid", "invited", "messaged",
+        "owes", "owed", "gave", "asked", "lent", "promised", "charged", "billed", "forwarded",
+        "wrote", "showed", "reminded", "pinged", "mailed", "offered", "cc", "ccd", "replied",
+        "sends", "emails", "texts", "calls", "pays", "invites", "messages", "tells",
     ]
 
     private static let localMaterialPhrases = [
-        "connected", "local", "indexed", "this repo", "this file", "this folder",
-        "search", "find", "according to",
+        "connected", "local", "indexed", "this repo", "this file", "this folder", "according to",
     ]
+
+    private static let searchVerbs: Set<String> = ["search", "find", "look", "lookup"]
 
     // MARK: Keyword overlap
 
@@ -727,6 +833,12 @@ struct QuestionForm: Sendable {
     /// "Who is X?": X's words.
     let whoIsName: [String]?
 
+    /// Capitalised names that act in the question ("What did Karan send?",
+    /// "Riya said", "Riya's"), not a sentence's first word.
+    var actorNames: [String] {
+        properNouns.filter { $0.isActor && (!$0.isSentenceInitial || $0.isDefiniteOrPossessive) }.map(\.word)
+    }
+
     struct ProperNoun: Equatable, Sendable {
         /// Lowercased, without a possessive "'s".
         let word: String
@@ -743,11 +855,12 @@ struct QuestionForm: Sendable {
     /// "What is the Kubernetes cluster?": a pure definition opener followed
     /// only by "the <Name> <thing>", with no verb and no record attribute.
     var isDefinitionOfANamedThing: Bool {
-        let openers: [[String]] = [["what", "is"], ["what", "s"], ["whats"], ["who", "is"], ["who", "s"], ["define"], ["explain"]]
-        guard let opener = openers.first(where: { tokens.starts(with: $0) }) else { return false }
-        let tail = Array(tokens.dropFirst(opener.count))
-        guard tail.count >= 3, tail[0] == "the", let name = properNouns.first(where: { $0.isDefiniteOrPossessive }),
-              tail[1] == name.word else { return false }
+        guard let opener = EvidenceAcceptancePolicy.publicKnowledgeOpener(in: tokens.joined(separator: " ")) else {
+            return false
+        }
+        let tail = Array(tokens.dropFirst(opener.split(separator: " ").count))
+        guard tail.count >= 3, tail[0] == "the",
+              properNouns.contains(where: { $0.isDefiniteOrPossessive && $0.word == tail[1] }) else { return false }
         let things = tail.dropFirst(2)
         return things.allSatisfy { word in
             !Self.recordAttributeWords.contains(word) && !Self.verbLike(word)
@@ -925,6 +1038,10 @@ struct QuestionForm: Sendable {
                   raw != "I", !raw.hasPrefix("I'"), !raw.hasPrefix("I’") else { continue }
             let isPossessive = raw.hasSuffix("'s") || raw.hasSuffix("’s") || raw.hasSuffix("'S")
             let word = (isPossessive ? String(raw.dropLast(2)) : raw).lowercased()
+            // "What's", "It's", "Let's": a contraction, not a name.
+            if isPossessive, FollowUpResolver.functionWords.contains(word) || ["let", "here", "there"].contains(word) {
+                continue
+            }
             let previous = index > 0 ? words[index - 1].raw.lowercased() : nil
             let next = index + 1 < words.count ? words[index + 1].raw.lowercased() : nil
             let actsBefore = previous.map(actorAuxiliaries.contains) ?? false
@@ -997,20 +1114,51 @@ struct LocalAnchor: Sendable {
 
         let definite = Set(form.definiteWords).subtracting(Self.genericTitleWords)
         let namedInText = Set(named.map(\.word))
+        // "the flight to Tokyo" refers to a record; "Make me a Kubernetes
+        // study plan" and "What year was Kubernetes released?" do not.
+        let refersToARecord = form.tokens.contains(where: Self.definiteDeterminers.contains)
         namesLocalItemByWording = zip(evidence, titles).contains { item, title in
             let titleWords = title.subtracting(Self.genericTitleWords).filter { $0.count > 1 }
             // A mail subject is written by its sender, newsletters included:
             // a name in it says nothing about the user.
             let namesByTitle = item.sourceType != SourceConnectorKind.appleMail.rawValue
-            // "the dentist" → "Dentist appointment"; "the flight to Tokyo" →
-            // "Tokyo trip"; "Aurora launch status" → "Aurora launch".
-            // A bare name counts only in a title that is more than the name
-            // ("Tokyo trip", not "Kubernetes notes", a note about a topic).
-            return !definite.isDisjoint(with: titleWords)
-                || (namesByTitle && titleWords.count >= 2 && !namedInText.isDisjoint(with: titleWords))
-                || (titleWords.count >= 2 && titleWords.isSubset(of: questionWords))
+            // "the flight to Tokyo" → "Tokyo trip": a bare name counts only
+            // in a title that is more than the name ("Tokyo trip", not
+            // "Kubernetes notes", a note about a topic), and only when the
+            // question refers to a record ("the flight").
+            // A whole title counts when the rest asks for a record's
+            // attribute ("Aurora launch status", not "Is Rust ownership
+            // hard?" over a note titled "Rust ownership").
+            let wholeTitle = titleWords.count >= 2 && titleWords.isSubset(of: questionWords)
+                && questionWords.subtracting(titleWords).allSatisfy(Self.isRecordFrameWord)
+            // "the dentist" → "Dentist appointment"; a name after "the"
+            // ("the Kubernetes cluster") never names a topic note such as
+            // "Kubernetes notes".
+            let definiteMatch = definite.intersection(titleWords)
+            let namesByDefinite = !definiteMatch.isEmpty
+                && (titleWords.count >= 2 || definiteMatch.isDisjoint(with: namedInText))
+            return namesByDefinite
+                || (namesByTitle && refersToARecord && titleWords.count >= 2 && !namedInText.isDisjoint(with: titleWords))
+                || wholeTitle
         }
     }
+
+    private static let definiteDeterminers: Set<String> = ["the", "this", "that", "these", "those"]
+
+    /// Words around a record's title that ask for something it holds:
+    /// "Aurora launch status", "Zephyr budget when", "Q3 plan notes".
+    private static func isRecordFrameWord(_ word: String) -> Bool {
+        word.count <= 1 || FollowUpResolver.functionWords.contains(word) || FollowUpResolver.speakerWords.contains(word)
+            || FollowUpResolver.timeWords.contains(word) || FollowUpResolver.sourceWords.contains(word)
+            || recordAttributeWords.contains(word)
+    }
+
+    private static let recordAttributeWords: Set<String> = [
+        "status", "update", "updates", "progress", "date", "deadline", "due", "budget", "cost", "price",
+        "owner", "time", "location", "schedule", "agenda", "total", "amount", "balance", "address",
+        "number", "details", "summary", "decision", "result", "results", "timeline", "notes",
+        "delayed", "moved", "cancelled", "canceled", "booked", "paid", "sent", "said", "left",
+    ]
 
     private static let personKinds: Set<String> = [
         SourceConnectorKind.contacts.rawValue, SourceConnectorKind.messages.rawValue,

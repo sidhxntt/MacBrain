@@ -270,14 +270,29 @@ struct StreamingChatResponder: ChatResponder {
                         // A question about the user may take in what meaning
                         // found; any other only what is close in meaning.
                         fresh = stage.isPersonalOrScoped ? hybrid : policy.keepingKeywordOrCloseChunks(hybrid)
+                        if stage.lexicalAcceptance.basis == .namedPerson {
+                            // "What did Karan send?": only what names Karan.
+                            fresh = policy.keepingChunksNaming(stage.actorNames, in: fresh)
+                        }
                     } else {
                         // Keyword evidence was too weak; meaning alone may
                         // still activate it for a personal or scoped question.
-                        let semantic = policy.evaluateSemantic(allowed: stage.allowsSemantic, result: hybrid)
+                        var semantic = policy.evaluateSemantic(allowed: stage.allowsSemantic, result: hybrid)
+                        fresh = semantic.accepted ? policy.semanticallySupported(hybrid) : .empty
+                        // A question about a named person is not answered from
+                        // a chunk that never names them.
+                        if semantic.accepted, stage.scope == nil, !stage.actorNames.isEmpty {
+                            fresh = policy.keepingChunksNaming(stage.actorNames, in: fresh)
+                            if fresh.evidence.isEmpty {
+                                semantic = EvidenceAcceptance(
+                                    accepted: false,
+                                    reason: "semantic match does not name the person asked about"
+                                )
+                            }
+                        }
                         semanticAccepted = semantic.accepted
                         gate.semanticReason = semantic.reason
                         gate.semanticAccepted = semantic.accepted
-                        fresh = semantic.accepted ? policy.semanticallySupported(hybrid) : .empty
                         Self.logger.info(
                             "semantic_accepted=\(semantic.accepted) reason=\(semantic.reason, privacy: .public) top_cosine=\(hybrid.topCosine ?? -1, privacy: .public) coverage_incomplete=\(hybrid.semanticCoverageIncomplete)"
                         )
@@ -409,6 +424,10 @@ struct StreamingChatResponder: ChatResponder {
             changedTopic: stage.changedTopic
         )
         let form = QuestionForm(stage.acceptancePrompt)
+        stage.actorNames = form.actorNames
+        if stage.lexicalAcceptance.basis == .namedPerson {
+            stage.lexical = policy.keepingChunksNaming(stage.actorNames, in: stage.lexical)
+        }
         stage.isPersonalOrScoped = stage.scope != nil || form.isLocalWording
         stage.isLookup = form.isLookup || (form.isQuestionShaped && !stage.lexical.evidence.isEmpty)
         stage.isPublicForm = form.isPublic
@@ -1006,6 +1025,8 @@ private struct RetrievalStage {
     var lexicalAcceptance = EvidenceAcceptance(accepted: false, reason: "no retrieval")
     /// Meaning alone may activate evidence for this question.
     var allowsSemantic = false
+    /// Names acting in the question ("What did Karan send?").
+    var actorNames = [String]()
 
     init(question: String) {
         self.question = question

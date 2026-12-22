@@ -387,6 +387,15 @@ struct FollowUpResolver: Sendable {
            tokens[..<(index - 1)].contains(where: isContentWord) {
             return true
         }
+        // "Kubernetes autoscaler how it works", "Rust borrow checker why it
+        // fails": `it` is the subject the question named just before the
+        // question word. Not "I don't know how it works" or "Explain why it
+        // failed", where nothing is named.
+        if index >= 2, index + 1 < tokens.count, embeddedQuestionWords.contains(tokens[index - 1]),
+           isContentWord(tokens[index - 2]), !requestVerbs.contains(tokens[index - 2]),
+           !knowingWords.contains(tokens[index - 2]) {
+            return true
+        }
         // "is it worth it to learn Rust": the second `it` is the clause too.
         if index > 0, tokens[index - 1] == "worth",
            let infinitive = rest.prefix(2).firstIndex(of: "to"), infinitive + 2 < rest.count {
@@ -422,6 +431,18 @@ struct FollowUpResolver: Sendable {
     private static func isContentWord(_ token: String) -> Bool {
         token.count > 1 && !functionWords.contains(token) && !speakerWords.contains(token)
     }
+
+    /// Open an embedded question: "… how it works".
+    private static let embeddedQuestionWords: Set<String> = ["how", "why", "what", "where", "when"]
+
+    /// Say what the speaker knows or wants about the clause, not name its
+    /// subject: "not sure how it works", "remember why it failed".
+    private static let knowingWords: Set<String> = [
+        "know", "knows", "knew", "understand", "see", "wonder", "wondering", "sure", "idea", "clue",
+        "remember", "forgot", "forget", "learn", "ask", "asked", "unclear", "confused", "curious",
+        "figure", "care", "matter", "matters", "decide", "decided", "said", "says", "mentioned",
+        "told", "wrote", "remind", "don", "dont", "didn", "doesn", "isn", "wasn", "out", "guess",
+    ]
 
     /// Words that only hand the turn over; ignored at the start of a question.
     private static let leadIns: Set<String> = [

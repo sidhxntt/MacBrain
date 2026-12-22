@@ -8,6 +8,9 @@ enum LocalFileIndexer {
         let fingerprints: [String: FileFingerprint]
         /// What the scan left out, or kept only in part, by reason. Counts only.
         var exclusions = FolderScanExclusions()
+        /// Work trees whose ignored paths Git could not list; their files
+        /// were kept. Reason codes only.
+        var gitIgnoreFailures: [GitIgnoreFailure] = []
     }
 
     static let supportedExtensions: Set<String> = [
@@ -36,7 +39,8 @@ enum LocalFileIndexer {
         sourceLabel: String,
         allowedRelativePaths: Set<String>? = nil,
         excludedRelativePaths: [String] = [],
-        rules: FolderIndexingRules = .standard
+        rules: FolderIndexingRules = .standard,
+        gitIgnore: any GitIgnoreListing = GitIgnoreLister()
     ) throws -> [ConnectorDocument] {
         try scan(
             rootURL: rootURL,
@@ -44,7 +48,8 @@ enum LocalFileIndexer {
             sourceLabel: sourceLabel,
             allowedRelativePaths: allowedRelativePaths,
             excludedRelativePaths: excludedRelativePaths,
-            rules: rules
+            rules: rules,
+            gitIgnore: gitIgnore
         ).changedDocuments
     }
 
@@ -55,7 +60,8 @@ enum LocalFileIndexer {
         knownFingerprints: [String: FileFingerprint] = [:],
         allowedRelativePaths: Set<String>? = nil,
         excludedRelativePaths: [String] = [],
-        rules: FolderIndexingRules = .standard
+        rules: FolderIndexingRules = .standard,
+        gitIgnore: any GitIgnoreListing = GitIgnoreLister()
     ) throws -> ScanResult {
         // A large tree scans for minutes. Each loop reports liveness to the
         // sync watchdog and stops as soon as the sync is cancelled; without the
@@ -65,6 +71,11 @@ enum LocalFileIndexer {
         let values = try rootURL.resourceValues(forKeys: [.isDirectoryKey])
         let fileURLs: [URL]
         var exclusions = FolderScanExclusions()
+        // An explicit list of paths (a Git source's tracked files) already
+        // leaves out everything Git ignores.
+        let gitIgnored = values.isDirectory == true && rules.respectGitIgnore && allowedRelativePaths == nil
+            ? GitIgnoredPaths(rootURL: rootURL, lister: gitIgnore)
+            : nil
         if values.isDirectory == true {
             try verifyDirectoryIsReadable(rootURL)
             fileURLs = try recursiveFiles(
@@ -73,6 +84,7 @@ enum LocalFileIndexer {
                 excludedRelativePaths: excludedRelativePaths,
                 knownFingerprints: knownFingerprints,
                 rules: rules,
+                gitIgnored: gitIgnored,
                 exclusions: &exclusions,
                 heartbeat: heartbeat
             )
@@ -147,7 +159,8 @@ enum LocalFileIndexer {
             changedDocuments: changedDocuments.sorted { $0.externalID < $1.externalID },
             presentExternalIDs: presentExternalIDs.sorted(),
             fingerprints: fingerprints,
-            exclusions: exclusions
+            exclusions: exclusions,
+            gitIgnoreFailures: gitIgnored?.failures ?? []
         )
     }
 
@@ -157,6 +170,7 @@ enum LocalFileIndexer {
         excludedRelativePaths: [String],
         knownFingerprints: [String: FileFingerprint],
         rules: FolderIndexingRules,
+        gitIgnored: GitIgnoredPaths?,
         exclusions: inout FolderScanExclusions,
         heartbeat: SyncHeartbeat?
     ) throws -> [URL] {
@@ -185,7 +199,7 @@ enum LocalFileIndexer {
             throw ConnectorError.sourceUnavailable("The selected folder could not be read.")
         }
 
-        let paths = PathRules(rootURL: rootURL, excludedRelativePaths: excludedRelativePaths, rules: rules)
+        let paths = PathRules(rootURL: rootURL, excludedRelativePaths: excludedRelativePaths, rules: rules, gitIgnored: gitIgnored)
         var files: [URL] = []
         var reachedEnd = false
         while !reachedEnd {
@@ -203,6 +217,11 @@ enum LocalFileIndexer {
                     if isDirectory {
                         enumerator.skipDescendants()
                         if exclusion == .rule { exclusions.add(.excludedFolder) }
+                        if exclusion == .gitIgnored { exclusions.add(.gitIgnored) }
+                    } else if exclusion == .gitIgnored, values?.isRegularFile == true, isSupported(url) {
+                        // Counted only when the scan would otherwise have
+                        // considered it, as for the other file rules.
+                        exclusions.add(.gitIgnored)
                     }
                     return
                 }
@@ -236,22 +255,25 @@ enum LocalFileIndexer {
         return files.sorted { $0.path < $1.path }
     }
 
-    enum PathExclusion { case rule, user }
+    enum PathExclusion { case rule, user, gitIgnored }
 
     /// What a scan leaves out by path, for one root: excluded directory names,
-    /// build-output names next to a project marker, and the source's own
-    /// exclusions. Remembers which directories hold a project marker.
+    /// build-output names next to a project marker, the source's own
+    /// exclusions, and what Git ignores. Remembers which directories hold a
+    /// project marker.
     final class PathRules {
         let rootURL: URL
         let excludedRelativePaths: [String]
         let rules: FolderIndexingRules
+        let gitIgnored: GitIgnoredPaths?
         private let resolvedRoot: String
         private var markerByDirectory: [String: Bool] = [:]
 
-        init(rootURL: URL, excludedRelativePaths: [String], rules: FolderIndexingRules) {
+        init(rootURL: URL, excludedRelativePaths: [String], rules: FolderIndexingRules, gitIgnored: GitIgnoredPaths? = nil) {
             self.rootURL = rootURL
             self.excludedRelativePaths = excludedRelativePaths
             self.rules = rules
+            self.gitIgnored = gitIgnored
             resolvedRoot = rootURL.standardizedFileURL.resolvingSymlinksInPath().path
         }
 
@@ -261,6 +283,8 @@ enum LocalFileIndexer {
         /// item and everything under it), so an entry such as `Archive [2019]`
         /// keeps meaning that folder; an entry holding `*`, `?` or `[` then
         /// also matches as a pattern against the relative path or the name.
+        /// Git is asked last, so a path the cheaper rules leave out never
+        /// starts a Git process.
         func exclusion(relativePath: String, isDirectory: Bool) -> PathExclusion? {
             let components = relativePath.split(separator: "/").map(String.init)
             if components.contains(where: rules.isExcludedDirectoryName) {
@@ -282,7 +306,11 @@ enum LocalFileIndexer {
                 return LocalFileIndexer.matchesPattern(normalizedPath, normalizedExclusion)
                     || LocalFileIndexer.matchesPattern(name, normalizedExclusion)
             }
-            return isUserExcluded ? .user : nil
+            if isUserExcluded { return .user }
+            if let gitIgnored, gitIgnored.isIgnored(relativePath: normalizedPath, isDirectory: isDirectory) {
+                return .gitIgnored
+            }
+            return nil
         }
 
         /// True when the directory at `relativePath`, or one above it, is
@@ -314,7 +342,8 @@ enum LocalFileIndexer {
         ///   points back at this worktree's `.git` (a pruned or moved worktree,
         ///   or one whose main checkout is gone, is the only copy and is kept);
         /// - `<main>` is inside the scanned folder and is not itself left out
-        ///   by these rules, so the files are indexed once from there.
+        ///   by these rules (Git ignoring it included), so the files are
+        ///   indexed once from there.
         /// Only the two one-line pointer files are read.
         func isDuplicateWorktree(_ directoryURL: URL) -> Bool {
             let marker = directoryURL.appendingPathComponent(".git")

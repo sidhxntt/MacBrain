@@ -446,6 +446,8 @@ struct FolderConnector: FileBackedSourceConnector {
     let kind: SourceConnectorKind = .folder
     /// What the scan leaves out and how much of a file it keeps.
     var rules: FolderIndexingRules = .standard
+    /// Asks Git what it ignores in each work tree the scan enters.
+    var gitIgnore: any GitIgnoreListing = GitIgnoreLister()
     /// One fingerprint per file, naming the documents read from it.
     var fingerprintsListEveryPresentDocument: Bool { true }
     var indexingRulesVersion: String? { rules.contentRulesVersion }
@@ -473,7 +475,8 @@ struct FolderConnector: FileBackedSourceConnector {
             sourceLabel: "Folder: \(record.displayName)",
             knownFingerprints: record.configuration.fileFingerprints,
             excludedRelativePaths: record.configuration.excludedRelativePaths,
-            rules: rules(for: record)
+            rules: rules(for: record),
+            gitIgnore: gitIgnore
         )
         return FileBackedSyncResult(
             changedDocuments: scan.changedDocuments,
@@ -493,13 +496,19 @@ struct GitRunner: GitRunning {
     /// How long a terminated Git gets to exit before it is killed, and how
     /// long its output is awaited after it exits.
     private let terminationGrace: TimeInterval
+    /// The environment Git runs with; nil inherits this process's.
+    private let environment: [String: String]?
+
+    static let defaultExecutableURL = URL(fileURLWithPath: "/usr/bin/git")
 
     init(
-        executableURL: URL = URL(fileURLWithPath: "/usr/bin/git"),
-        terminationGrace: TimeInterval = 2
+        executableURL: URL = GitRunner.defaultExecutableURL,
+        terminationGrace: TimeInterval = 2,
+        environment: [String: String]? = nil
     ) {
         self.executableURL = executableURL
         self.terminationGrace = terminationGrace
+        self.environment = environment
     }
 
     func run(arguments: [String], at repositoryURL: URL) async throws -> String {
@@ -509,6 +518,7 @@ struct GitRunner: GitRunning {
             arguments: arguments,
             repositoryURL: repositoryURL,
             terminationGrace: terminationGrace,
+            environment: environment,
             heartbeat: SyncHeartbeat.current
         )
         // Waiting for a process blocks its thread, so that happens on a GCD
@@ -516,7 +526,7 @@ struct GitRunner: GitRunning {
         // which a watchdog timeout also does, terminates the process.
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                DispatchQueue.global(qos: .utility).async {
+                GitProcessExecution.makeQueue().async {
                     continuation.resume(with: Result { try execution.runToCompletion() })
                 }
             }
@@ -525,10 +535,62 @@ struct GitRunner: GitRunning {
         }
     }
 
+    /// Git ran longer than a blocking caller allows, and was terminated.
+    struct TimeoutError: Error, Equatable {}
+
+    /// Runs Git and blocks the calling thread until it has exited, for a
+    /// caller that is itself synchronous, such as the folder scan. The bounds
+    /// are those of `run`: cancelling the current task terminates Git (SIGKILL
+    /// after the grace), and so does running past `timeout`, which throws
+    /// `TimeoutError`. Either way this returns only once Git has exited.
+    func runBlocking(arguments: [String], at directoryURL: URL, timeout: TimeInterval) throws -> String {
+        try Task.checkCancellation()
+        let execution = GitProcessExecution(
+            executableURL: executableURL,
+            arguments: arguments,
+            repositoryURL: directoryURL,
+            terminationGrace: terminationGrace,
+            environment: environment,
+            heartbeat: SyncHeartbeat.current
+        )
+        let finished = DispatchSemaphore(value: 0)
+        let outcome = BlockingOutcome()
+        GitProcessExecution.makeQueue().async {
+            outcome.set(Result { try execution.runToCompletion() })
+            finished.signal()
+        }
+        // A synchronous caller has no cancellation handler, so it looks.
+        let deadline = DispatchTime.now() + timeout
+        var timedOut = false
+        var hasFinished = false
+        while !hasFinished {
+            hasFinished = finished.wait(timeout: .now() + .milliseconds(50)) == .success
+            guard !hasFinished else { break }
+            if Task.isCancelled {
+                execution.cancel()
+                break
+            }
+            if DispatchTime.now() >= deadline {
+                timedOut = true
+                execution.cancel()
+                break
+            }
+        }
+        if !hasFinished {
+            // Bounded: a terminated Git is killed after the grace, and its
+            // output is awaited at most the grace after it exits.
+            finished.wait()
+        }
+        if timedOut { throw TimeoutError() }
+        return try outcome.get()
+    }
+
+    static let unavailableError = ConnectorError.sourceUnavailable("Git is unavailable on this Mac.")
+
     static func launchError(_ error: Error) -> ConnectorError {
         LocalFolderAccess.isPermissionDenied(error)
             ? .permissionDenied(LocalFolderAccess.permissionMessage)
-            : .sourceUnavailable("Git is unavailable on this Mac.")
+            : unavailableError
     }
 
     static func connectorError(forStandardError standardError: String) -> ConnectorError {
@@ -542,6 +604,21 @@ struct GitRunner: GitRunning {
             message.isEmpty
                 ? "This folder is not a readable Git repository."
                 : "This Git repository could not be read.")
+    }
+}
+
+/// The result of a blocking Git run, handed from the queue that ran it.
+private final class BlockingOutcome: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Result<String, Error>?
+
+    func set(_ result: Result<String, Error>) {
+        lock.withLock { self.result = result }
+    }
+
+    func get() throws -> String {
+        guard let result = lock.withLock({ result }) else { throw CancellationError() }
+        return try result.get()
     }
 }
 
@@ -568,15 +645,25 @@ private final class GitProcessExecution: @unchecked Sendable {
         arguments: [String],
         repositoryURL: URL,
         terminationGrace: TimeInterval,
+        environment: [String: String]?,
         heartbeat: SyncHeartbeat?
     ) {
         process.executableURL = executableURL
         process.arguments = arguments
         process.currentDirectoryURL = repositoryURL
+        if let environment { process.environment = environment }
         process.standardOutput = standardOutput
         process.standardError = standardError
         self.terminationGrace = terminationGrace
         self.heartbeat = heartbeat
+    }
+
+    /// A queue of its own for each wait on Git. A private queue may always
+    /// start a thread; a global queue shares the process's limit on
+    /// constrained threads, which synchronous folder scans blocking the
+    /// cooperative pool can use up, so Git would never be started or killed.
+    static func makeQueue() -> DispatchQueue {
+        DispatchQueue(label: "com.macbrain.app.git-process", qos: .utility)
     }
 
     func cancel() {
@@ -588,7 +675,7 @@ private final class GitProcessExecution: @unchecked Sendable {
         process.terminate()
         // A process that ignores SIGTERM, or is stuck where it cannot act on
         // it, must not be able to outlive its sync.
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + terminationGrace) { [self] in
+        Self.makeQueue().asyncAfter(deadline: .now() + terminationGrace) { [self] in
             if process.isRunning {
                 kill(process.processIdentifier, SIGKILL)
             }

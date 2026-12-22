@@ -696,6 +696,63 @@ final class SourceConnectorTests: XCTestCase {
         XCTAssertEqual(documents[0].text, "Use local indexing")
     }
 
+    func testNotesStoreTheModificationDateAsAUTCInstant() async throws {
+        // The page script writes the date as `year month day seconds`, the
+        // local wall-clock time, never as locale-dependent `date as text`.
+        let london = try XCTUnwrap(TimeZone(identifier: "Europe/London"))
+        let connector = AppleNotesConnector(
+            scriptExecutor: SequencedAppleScriptExecutor(outputs: [
+                "iCloud\u{1E}Work\u{1E}note-summer\u{1F}note-winter\u{1F}note-legacy",
+                [
+                    "note-summer\u{1E}Summer\u{1E}Body\u{1E}2026 7 4 33245",
+                    "note-winter\u{1E}Winter\u{1E}Body\u{1E}2026 12 18 33245",
+                    "note-legacy\u{1E}Legacy\u{1E}Body\u{1E}Friday, 18 December 2026 at 9:14:05 AM",
+                ].joined(separator: "\u{1D}"),
+            ]),
+            timeZone: london
+        )
+        let record = ConnectorRecord(kind: .appleNotes, displayName: "Notes", configuration: .init())
+
+        let documents = try await connector.sync(record: record)
+        let byID = Dictionary(uniqueKeysWithValues: documents.map { ($0.externalID, $0) })
+
+        // 09:14:05 in London is 08:14:05Z under summer time, 09:14:05Z in winter.
+        XCTAssertEqual(byID["note-summer"]?.metadata["modified"], "2026-07-04T08:14:05Z")
+        XCTAssertEqual(byID["note-winter"]?.metadata["modified"], "2026-12-18T09:14:05Z")
+        XCTAssertEqual(
+            byID["note-winter"]?.modifiedAt,
+            ConnectorMetadataDate.instant("2026-12-18T09:14:05Z")
+        )
+        // Text that is not the numeric form is not guessed at.
+        XCTAssertEqual(byID["note-legacy"]?.metadata["modified"], "")
+        XCTAssertNil(byID["note-legacy"]?.modifiedAt)
+    }
+
+    func testNotesPageScriptTakesTheDateApartWithoutAnotherAppleEvent() {
+        let script = AppleNotesConnector.pageScript(noteIDs: ["note-1"])
+
+        XCTAssertFalse(script.contains("modification date of sourceNote as text"))
+        XCTAssertTrue(script.contains("on \(AppleScriptDateParts.handlerName)(dateValue)"))
+        // One read each of name, body and modification date per note, as before.
+        XCTAssertEqual(script.components(separatedBy: "of sourceNote").count - 1, 3)
+    }
+
+    func testMailScriptStoresTheSentDateAsAUTCInstant() async throws {
+        let connector = AppleMailConnector(
+            scriptExecutor: FixedAppleScriptExecutor(
+                output: "42\u{1E}Launch decision\u{1E}ana@example.com\u{1E}team@example.com\u{1E}Ship phase two\u{1E}2026 8 24 43200\u{1E}<message@example.com>"
+            ),
+            timeZone: try XCTUnwrap(TimeZone(identifier: "Asia/Kolkata"))
+        )
+        let record = ConnectorRecord(kind: .appleMail, displayName: "Mail", configuration: .init())
+
+        let document = try await connector.sync(record: record).first
+
+        XCTAssertEqual(document?.metadata["sentDate"], "2026-08-24T06:30:00Z")
+        XCTAssertEqual(document?.createdAt, ConnectorMetadataDate.instant("2026-08-24T06:30:00Z"))
+        XCTAssertEqual(document?.modifiedAt, document?.createdAt)
+    }
+
     func testMailPreservesProvenanceMetadata() async throws {
         let connector = AppleMailConnector(scriptExecutor: FixedAppleScriptExecutor(
             output: "42\u{1E}Launch decision\u{1E}ana@example.com\u{1E}team@example.com\u{1E}Ship phase two\u{1E}2026-08-24\u{1E}<message@example.com>"
@@ -796,6 +853,29 @@ final class SourceConnectorTests: XCTestCase {
         XCTAssertTrue(file.text.contains("local = true"))
         XCTAssertTrue(documents.contains { $0.metadata["relativePath"] == ".env" })
         XCTAssertFalse(documents.contains { $0.metadata["relativePath"] == "node_modules/package/index.txt" })
+    }
+
+    func testGitCommitDatesAreStoredAsUTCInstants() async throws {
+        let directory = try makeTemporaryDirectory()
+        let runner = FixedGitRunner(
+            branches: "main\n",
+            commits: "\u{1E}abc123\u{1F}Ava\u{1F}ava@example.com\u{1F}2026-08-24T10:00:00+05:30\u{1F}Fix issue #42\nREADME.md\n",
+            trackedFiles: ""
+        )
+        let record = ConnectorRecord(
+            kind: .gitRepository,
+            displayName: "NotchBrain",
+            configuration: SourceConnectorConfiguration(localPath: directory.path, commitRange: "main")
+        )
+
+        let documents = try await GitRepositoryConnector(runner: runner).sync(record: record)
+        let commit = try XCTUnwrap(documents.first { $0.metadata["commit"] == "abc123" })
+
+        XCTAssertEqual(commit.metadata["date"], "2026-08-24T04:30:00Z")
+        XCTAssertEqual(commit.createdAt, ConnectorMetadataDate.instant("2026-08-24T04:30:00Z"))
+        XCTAssertEqual(commit.modifiedAt, commit.createdAt)
+        // The commit text keeps git's own wording with the author's offset.
+        XCTAssertTrue(commit.text.contains("Date: 2026-08-24T10:00:00+05:30"))
     }
 
     func testRemovalDeletesRecordAndSearchableContent() async throws {

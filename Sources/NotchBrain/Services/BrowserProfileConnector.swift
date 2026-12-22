@@ -286,7 +286,7 @@ struct BrowserProfileConnector: SourceConnector {
                 title: nodeTitle.isEmpty ? url : nodeTitle,
                 text: "URL: \(url)\nFolder: \(path.joined(separator: " / "))",
                 url: url,
-                timestamp: node["date_added"] as? String,
+                date: ConnectorMetadataDate.chromiumDate(microsecondsSince1601: node["date_added"] as? String),
                 extraMetadata: ["folder": path.joined(separator: " / ")]
             ))
         }
@@ -315,7 +315,7 @@ struct BrowserProfileConnector: SourceConnector {
                 title: row[2].isEmpty ? row[1] : row[2],
                 text: "URL: \(row[1])\nFolder: \(row[3])",
                 url: row[1],
-                timestamp: row[4],
+                date: ConnectorMetadataDate.parsedInstant(row[4]),
                 extraMetadata: ["folder": row[3]]
             )
         }
@@ -368,7 +368,7 @@ struct BrowserProfileConnector: SourceConnector {
                 title: title.isEmpty ? url : title,
                 text: "URL: \(url)\nFolder: \(path.joined(separator: " / "))",
                 url: url,
-                timestamp: nil,
+                date: nil,
                 extraMetadata: ["folder": path.joined(separator: " / ")]
             ))
         }
@@ -389,7 +389,7 @@ struct BrowserProfileConnector: SourceConnector {
                 title: row[2].isEmpty ? row[1] : row[2],
                 text: "URL: \(row[1])\nVisits: \(row[4])",
                 url: row[1],
-                timestamp: row[3],
+                date: ConnectorMetadataDate.parsedInstant(row[3]),
                 extraMetadata: ["visitCount": row[4]]
             )
         }
@@ -406,7 +406,7 @@ struct BrowserProfileConnector: SourceConnector {
                 title: row[2].isEmpty ? row[1] : row[2],
                 text: "URL: \(row[1])\nDownloaded file: \(row[2])\nBytes: \(row[4])",
                 url: row[1],
-                timestamp: row[3],
+                date: ConnectorMetadataDate.parsedInstant(row[3]),
                 extraMetadata: ["bytes": row[4]]
             )
         }
@@ -423,7 +423,7 @@ struct BrowserProfileConnector: SourceConnector {
                 title: tab.title,
                 text: "URL: \(tab.url)\nCurrent open tab",
                 url: tab.url,
-                timestamp: nil
+                date: nil
             )
         }
     }
@@ -436,7 +436,7 @@ struct BrowserProfileConnector: SourceConnector {
         title: String,
         text: String,
         url: String,
-        timestamp: String?,
+        date: Date?,
         extraMetadata: [String: String] = [:]
     ) -> ConnectorDocument {
         var metadata = extraMetadata
@@ -445,13 +445,21 @@ struct BrowserProfileConnector: SourceConnector {
         metadata["profile"] = record.configuration.browserProfileName ?? record.displayName
         metadata["dataType"] = dataType
         metadata["url"] = url
-        if let timestamp, !timestamp.isEmpty { metadata["timestamp"] = timestamp }
+        // `timestamp` is a UTC instant in the `ConnectorMetadataDate` form:
+        // the last visit of a history item, when a bookmark or reading-list
+        // item was added, when a download started. The SQL queries give
+        // SQLite's UTC `datetime()` text and Chromium bookmarks their raw
+        // epoch, so every source is normalised here.
+        if let date { metadata["timestamp"] = ConnectorMetadataDate.instantString(date) }
+        let isVisit = dataType == "history"
         return ConnectorDocument(
             connectorID: record.id,
             externalID: "\(browser.rawValue):\(externalID)",
             title: title,
             text: text,
             sourceLabel: "\(browserDisplayName) · \(dataType)",
+            createdAt: isVisit ? nil : date,
+            modifiedAt: date,
             metadata: metadata
         )
     }

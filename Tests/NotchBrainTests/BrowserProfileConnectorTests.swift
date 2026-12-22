@@ -36,6 +36,44 @@ final class BrowserProfileConnectorTests: XCTestCase {
         XCTAssertTrue(documents.contains { $0.metadata["url"] == "https://example.com/download.zip" })
     }
 
+    func testChromiumDatesAreStoredAsUTCInstants() async throws {
+        let profile = try makeTemporaryDirectory()
+        // Chromium's bookmarks file counts microseconds from 1601-01-01 UTC.
+        let bookmarks = """
+        {
+          "roots": {
+            "bookmark_bar": { "children": [
+              { "type": "url", "id": "dated", "name": "Dated", "url": "https://dated.example", "date_added": "13432089600000000" },
+              { "type": "url", "id": "undated", "name": "Undated", "url": "https://undated.example", "date_added": "0" }
+            ] }
+          }
+        }
+        """
+        try Data(bookmarks.utf8).write(to: profile.appendingPathComponent("Bookmarks"))
+        try Self.placeholderDatabase.write(to: profile.appendingPathComponent("History"))
+
+        let documents = try await BrowserProfileConnector(
+            reader: ChromiumFixtureReader(),
+            tabProvider: EmptyBrowserTabProvider()
+        ).sync(record: chromeRecord(profile))
+        let expected = ConnectorMetadataDate.instant("2026-08-25T00:00:00Z")
+
+        let dated = try XCTUnwrap(documents.first { $0.metadata["url"] == "https://dated.example" })
+        XCTAssertEqual(dated.metadata["timestamp"], "2026-08-25T00:00:00Z")
+        XCTAssertEqual(dated.createdAt, expected)
+        let undated = try XCTUnwrap(documents.first { $0.metadata["url"] == "https://undated.example" })
+        XCTAssertNil(undated.metadata["timestamp"])
+        XCTAssertNil(undated.createdAt)
+        // SQLite's `datetime()` text is UTC without a zone; it gains the `Z`.
+        let history = try XCTUnwrap(documents.first { $0.metadata["dataType"] == "history" })
+        XCTAssertEqual(history.metadata["timestamp"], "2026-08-25T00:00:00Z")
+        XCTAssertEqual(history.modifiedAt, expected)
+        XCTAssertNil(history.createdAt, "A visit is not when the page was created")
+        let download = try XCTUnwrap(documents.first { $0.metadata["dataType"] == "download" })
+        XCTAssertEqual(download.metadata["timestamp"], "2026-08-25T00:00:00Z")
+        XCTAssertEqual(download.createdAt, expected)
+    }
+
     func testFirefoxProfileIndexesPlacesBookmarksHistoryDownloadsAndReadingList() async throws {
         let profile = try makeTemporaryDirectory()
         try Self.placeholderDatabase.write(to: profile.appendingPathComponent("places.sqlite"))
@@ -57,6 +95,7 @@ final class BrowserProfileConnectorTests: XCTestCase {
         XCTAssertEqual(Set(documents.map { $0.metadata["dataType"] }), ["bookmark", "readingList", "history", "download"])
         XCTAssertTrue(documents.allSatisfy { $0.metadata["browser"] == "Firefox" })
         XCTAssertTrue(documents.contains { $0.metadata["url"] == "https://mozilla.org" })
+        XCTAssertTrue(documents.allSatisfy { $0.metadata["timestamp"] == "2026-08-25T00:00:00Z" })
     }
 
     func testOpenTabsAppendWithoutBlockingStoredProfileDocuments() async throws {

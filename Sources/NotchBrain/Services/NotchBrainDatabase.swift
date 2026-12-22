@@ -827,6 +827,70 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
         return try rows.map(StoredDocument.init(row:))
     }
 
+    /// Documents of `sourceIDs` that pass every condition of `filter`, in its
+    /// order, at most `limit` (1…100). The structured counterpart of
+    /// `documents(sourceIDs:metadataDateKey:…)` for typed operations.
+    func documents(
+        sourceIDs: Set<UUID>,
+        matching filter: StructuredDocumentFilter,
+        limit: Int
+    ) throws -> [StoredDocument] {
+        try ensureMigrated()
+        guard !sourceIDs.isEmpty else { return [] }
+        let (whereSQL, whereBindings) = try structuredWhere(sourceIDs: sourceIDs, filter: filter)
+        let (orderSQL, orderBindings) = filter.sqlOrdering()
+        let rows = try connection.rows(
+            """
+            SELECT d.id AS id, d.source_id AS source_id, d.external_id AS external_id, d.title AS title,
+                   d.text AS text, d.source_label AS source_label, d.content_hash AS content_hash,
+                   d.created_at AS created_at, d.modified_at AS modified_at, d.is_deleted AS is_deleted,
+                   d.metadata AS metadata
+            FROM documents d
+            WHERE \(whereSQL)
+            ORDER BY \(orderSQL)
+            LIMIT ?
+            """,
+            whereBindings + orderBindings.map(SQLiteValue.text) + [.integer(min(max(limit, 1), 100))]
+        )
+        return try rows.map(StoredDocument.init(row:))
+    }
+
+    /// How many documents of `sourceIDs` pass `filter`, and the total of its
+    /// `sumKey` over them (nil without one).
+    func documentTotals(
+        sourceIDs: Set<UUID>,
+        matching filter: StructuredDocumentFilter
+    ) throws -> (count: Int, sum: Int?) {
+        try ensureMigrated()
+        guard !sourceIDs.isEmpty else { return (0, filter.sumKey == nil ? nil : 0) }
+        let (whereSQL, whereBindings) = try structuredWhere(sourceIDs: sourceIDs, filter: filter)
+        let sumSQL = filter.sumKey == nil
+            ? "0"
+            : "COALESCE(SUM(CAST(\(StructuredDocumentFilter.field("")) AS INTEGER)), 0)"
+        let sumBindings: [SQLiteValue] = filter.sumKey.map { [.text("$.\($0)")] } ?? []
+        guard let row = try connection.row(
+            "SELECT COUNT(*) AS total, \(sumSQL) AS summed FROM documents d WHERE \(whereSQL)",
+            sumBindings + whereBindings
+        ) else { return (0, filter.sumKey == nil ? nil : 0) }
+        let count = try row.integer("total")
+        return (count, filter.sumKey == nil ? nil : (row.optionalInteger("summed") ?? 0))
+    }
+
+    private func structuredWhere(
+        sourceIDs: Set<UUID>,
+        filter: StructuredDocumentFilter
+    ) throws -> (String, [SQLiteValue]) {
+        guard filter.keys.allSatisfy(Self.isSafeMetadataKey) else {
+            throw NotchBrainDatabaseError.sqlite("A structured source query used an invalid metadata key.")
+        }
+        let orderedSourceIDs = sourceIDs.sorted { $0.uuidString < $1.uuidString }
+        let placeholders = Array(repeating: "?", count: orderedSourceIDs.count).joined(separator: ",")
+        let (conditions, bindings) = filter.sqlConditions()
+        let sql = (["d.is_deleted = 0", "d.source_id IN (\(placeholders))"] + conditions)
+            .joined(separator: " AND ")
+        return (sql, orderedSourceIDs.map { .text($0.uuidString) } + bindings.map(SQLiteValue.text))
+    }
+
     /// Keyword search that returns the chunks alone. With `matchAllTerms` a
     /// chunk must contain every significant term; without it this is
     /// `searchLexicalChunks` minus the scores.

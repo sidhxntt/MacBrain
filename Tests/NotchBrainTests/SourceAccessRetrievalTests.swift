@@ -421,3 +421,162 @@ private struct SourceAccessSystemProfileProvider: SystemProfileProviding {
         )
     }
 }
+
+// MARK: - Typed structured operations (Task 10)
+
+/// The same source isolation for the typed operations (`events`, `mail`,
+/// `messages`, `reminders`, `notes`) as for every other path: only
+/// authorised sources with a verified index, never a removed one, and never
+/// outside an explicit scope.
+extension SourceAccessRetrievalTests {
+    private static let typedNow = Date(timeIntervalSince1970: 1_797_933_600) // 2026-12-22T10:00:00Z
+
+    private static func typedMail(_ id: UUID, _ externalID: String, subject: String, sender: String) -> ConnectorDocument {
+        ConnectorDocument(
+            connectorID: id,
+            externalID: externalID,
+            title: subject,
+            text: "\(subject) body",
+            sourceLabel: "Apple Mail",
+            metadata: ["sender": sender, "sentDate": "2026-12-18T09:00:00Z"]
+        )
+    }
+
+    @Test("Typed operations never read a source whose index is not verified")
+    func typedOperationsSkipUnverifiedSources() async throws {
+        let fixture = try SourceAccessFixture()
+        defer { fixture.removeTemporaryFiles() }
+
+        let record = ConnectorRecord(kind: .appleMail, displayName: "Unverified Mail", configuration: .init(), status: .ready)
+        try await fixture.repository.save(record)
+        _ = try await fixture.repository.replaceDocuments(
+            for: record.id,
+            with: [Self.typedMail(record.id, "typed-unverified-1", subject: "TYPED-UNVERIFIED-208", sender: "riya@example.com")]
+        )
+
+        let execution = await fixture.repository.mail(from: "riya", in: nil, now: Self.typedNow)
+        guard case .indexUnavailable = execution else {
+            Issue.record("unverified mail was readable: \(execution)")
+            return
+        }
+    }
+
+    @Test("Typed operations drop a source as soon as its authorization is lost")
+    func typedOperationsDropRevokedSources() async throws {
+        let fixture = try SourceAccessFixture()
+        defer { fixture.removeTemporaryFiles() }
+
+        var revoked = ConnectorRecord(kind: .appleMail, displayName: "Revoked Mail", configuration: .init())
+        let kept = ConnectorRecord(kind: .appleMail, displayName: "Kept Mail", configuration: .init())
+        try await fixture.commitVerified(revoked, documents: [
+            Self.typedMail(revoked.id, "typed-revoked-1", subject: "TYPED-REVOKED-519", sender: "riya@example.com"),
+        ])
+        try await fixture.commitVerified(kept, documents: [
+            Self.typedMail(kept.id, "typed-kept-1", subject: "TYPED-KEPT-277", sender: "riya@example.com"),
+        ])
+
+        guard case .result(let before, _) = await fixture.repository.mail(from: "riya", in: nil, now: Self.typedNow) else {
+            Issue.record("no result before revocation")
+            return
+        }
+        #expect(Set(before.items.map(\.subject)) == ["TYPED-REVOKED-519", "TYPED-KEPT-277"])
+
+        revoked.status = .needsAuthorization
+        try await fixture.repository.save(revoked)
+
+        guard case .result(let after, _) = await fixture.repository.mail(from: "riya", in: nil, now: Self.typedNow) else {
+            Issue.record("no result after revocation")
+            return
+        }
+        #expect(after.items.map(\.subject) == ["TYPED-KEPT-277"])
+        #expect(after.totalCount == 1)
+    }
+
+    @Test("A removed source never appears in typed results")
+    func typedOperationsSkipRemovedSources() async throws {
+        let fixture = try SourceAccessFixture()
+        defer { fixture.removeTemporaryFiles() }
+
+        let record = ConnectorRecord(kind: .reminders, displayName: "Removed Reminders", configuration: .init())
+        try await fixture.commitVerified(record, documents: [
+            ConnectorDocument(
+                connectorID: record.id,
+                externalID: "typed-removed-1",
+                title: "TYPED-REMOVED-640",
+                text: "TYPED-REMOVED-640",
+                sourceLabel: "Reminders",
+                metadata: ["due": "2026-12-01T09:00:00Z", "completed": "false"]
+            ),
+        ])
+        try await fixture.repository.remove(id: record.id)
+
+        let execution = await fixture.repository.reminders(status: .overdue, dueIn: nil, now: Self.typedNow)
+        guard case .notConnected = execution else {
+            Issue.record("removed reminders were readable: \(execution)")
+            return
+        }
+    }
+
+    @Test("An explicit scope narrows typed operations to the sources it names")
+    func explicitScopeNarrowsTypedOperations() async throws {
+        let fixture = try SourceAccessFixture()
+        defer { fixture.removeTemporaryFiles() }
+
+        let mail = ConnectorRecord(kind: .appleMail, displayName: "Scoped Mail", configuration: .init())
+        try await fixture.commitVerified(mail, documents: [
+            Self.typedMail(mail.id, "typed-scope-1", subject: "TYPED-SCOPE-733", sender: "riya@example.com"),
+        ])
+
+        // The question named Notes only: the Mail operation has nothing to read.
+        let execution = await fixture.repository.mail(
+            from: "riya", in: nil, scope: [.appleNotes], now: Self.typedNow
+        )
+        guard case .notConnected(let kinds) = execution else {
+            Issue.record("mail was read outside the named scope: \(execution)")
+            return
+        }
+        #expect(kinds.isEmpty)
+
+        // Through the service the named scope is never widened by a fallback.
+        let answer = await ConnectorQueryService(repository: fixture.repository, now: { Self.typedNow })
+            .answer(for: .mail(MailQuery(sender: "riya")), scope: [.appleNotes])
+        #expect(!answer.text.contains("TYPED-SCOPE-733"))
+        #expect(answer.fallbackScope == nil || answer.fallbackScope?.kinds?.isSubset(of: [.appleNotes]) == true)
+    }
+
+    @Test("A typed answer through the responder cannot list a revoked source")
+    func responderTypedAnswerExcludesRevokedSource() async throws {
+        let fixture = try SourceAccessFixture()
+        defer { fixture.removeTemporaryFiles() }
+
+        var record = ConnectorRecord(kind: .appleMail, displayName: "Responder Mail", configuration: .init())
+        try await fixture.commitVerified(record, documents: [
+            Self.typedMail(record.id, "typed-responder-1", subject: "TYPED-RESPONDER-861", sender: "riya@example.com"),
+        ])
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.firstWeekday = 2
+        let responder = StreamingChatResponder(
+            provider: SourceIsolationResponderProvider(),
+            repository: fixture.repository,
+            selectedModel: { "controlled-chat" },
+            fallback: SourceAccessFallbackResponder(),
+            systemProfileProvider: SourceAccessSystemProfileProvider(),
+            queryPlanner: LocalQueryPlanner(dateResolver: DatePhraseResolver(
+                now: { Self.typedNow }, calendar: calendar, timeZone: .gmt
+            )),
+            connectorQueryService: ConnectorQueryService(
+                repository: fixture.repository, now: { Self.typedNow }, timeZone: { .gmt }
+            )
+        )
+
+        let authorized = try await responder.respond(to: "emails from Riya last week")
+        #expect(authorized.contains("TYPED-RESPONDER-861"))
+        #expect(authorized.contains("[S1]"))
+
+        record.status = .needsAuthorization
+        try await fixture.repository.save(record)
+        let revoked = try await responder.respond(to: "emails from Riya last week")
+        #expect(!revoked.contains("TYPED-RESPONDER-861"))
+        #expect(revoked.contains("needs permission"))
+    }
+}

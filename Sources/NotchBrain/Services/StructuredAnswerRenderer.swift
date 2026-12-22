@@ -1,0 +1,302 @@
+import Foundation
+
+/// Writes the answer to a typed operation: a sentence with the count and the
+/// resolved range in words, one cited line per item, a note on how an
+/// ambiguous phrase was read, and the source cards.
+struct StructuredAnswerRenderer: Sendable {
+    let now: Date
+    let timeZone: TimeZone
+
+    /// A rendered answer and the evidence its citation IDs refer to.
+    struct Rendered: Sendable {
+        let text: String
+        let evidence: [RetrievalEvidence]
+        let documents: [ConnectorDocument]
+    }
+
+    // MARK: Per operation
+
+    func events(_ result: StructuredQueryResult<CalendarEventItem>, query: EventQuery) -> Rendered {
+        let noun = Self.plural(result.totalCount, "event", "events")
+        let scope = [rangeText(query.range), query.attendee.map { "with \($0)" }]
+            .compactMap { $0 }.joined(separator: " ")
+        return render(
+            headline: headline(count: result.totalCount, noun: noun, qualifier: scope, verb: "You have"),
+            emptyLine: "You have no events\(Self.prefixed(scope)).",
+            documents: result.items.map(\.document),
+            totalCount: result.totalCount,
+            range: query.range,
+            kind: .calendar,
+            order: query.order
+        ) { index in
+            let item = result.items[index]
+            var parts = [item.title, eventTime(item)]
+            if let location = item.location { parts.append(location) }
+            if let attendees = item.attendees { parts.append("with \(attendees)") }
+            return parts.joined(separator: " · ")
+        }
+    }
+
+    func mail(_ result: StructuredQueryResult<MailItem>, query: MailQuery) -> Rendered {
+        let noun = Self.plural(result.totalCount, "email", "emails")
+        let scope = [
+            query.sender.map { "from \($0)" },
+            query.recipient.map { "to \($0)" },
+            rangeText(query.range, verb: "sent"),
+        ].compactMap { $0 }.joined(separator: " ")
+        return render(
+            headline: headline(count: result.totalCount, noun: noun, qualifier: scope, verb: "I found"),
+            emptyLine: "I found no emails\(Self.prefixed(scope)).",
+            documents: result.items.map(\.document),
+            totalCount: result.totalCount,
+            range: query.range,
+            kind: .appleMail,
+            order: query.order
+        ) { index in
+            let item = result.items[index]
+            var parts = [item.subject.isEmpty ? "(no subject)" : item.subject]
+            if let sender = item.sender { parts.append("from \(sender)") }
+            if let sent = item.sent { parts.append(dateTime(sent)) }
+            return parts.joined(separator: " · ")
+        }
+    }
+
+    func messages(_ result: StructuredQueryResult<MessageConversationItem>, query: MessageQuery) -> Rendered {
+        var noun = Self.plural(result.totalCount, "conversation", "conversations")
+        if let messages = result.totalMessages, messages > 0 {
+            noun += " (\(messages) \(messages == 1 ? "message" : "messages"))"
+        }
+        let scope = [query.person.map { "with \($0)" }, rangeText(query.range)]
+            .compactMap { $0 }.joined(separator: " ")
+        return render(
+            headline: headline(count: result.totalCount, noun: noun, qualifier: scope, verb: "I found"),
+            emptyLine: "I found no message conversations\(Self.prefixed(scope)).",
+            documents: result.items.map(\.document),
+            totalCount: result.totalCount,
+            range: query.range,
+            kind: .messages,
+            order: query.order
+        ) { index in
+            let item = result.items[index]
+            var parts = [item.title]
+            if let count = item.messageCount { parts.append("\(count) \(count == 1 ? "message" : "messages")") }
+            if let first = item.firstMessage {
+                let last = item.lastMessage.map { " – \(time($0))" } ?? ""
+                parts.append("\(time(first))\(last)")
+            }
+            return parts.joined(separator: " · ")
+        }
+    }
+
+    func reminders(_ result: StructuredQueryResult<ReminderItem>, query: ReminderQuery) -> Rendered {
+        let adjective: String = switch query.status {
+        case .any: ""
+        case .incomplete: "open "
+        case .completed: "completed "
+        case .overdue: "overdue "
+        }
+        let noun = adjective + Self.plural(result.totalCount, "reminder", "reminders")
+        let rangeVerb = query.status == .completed ? "completed" : "due"
+        let scope = rangeText(query.range, verb: rangeVerb) ?? ""
+        return render(
+            headline: headline(count: result.totalCount, noun: noun, qualifier: scope, verb: "You have"),
+            emptyLine: "You have no \(adjective)reminders\(Self.prefixed(scope)).",
+            documents: result.items.map(\.document),
+            totalCount: result.totalCount,
+            range: query.range,
+            kind: .reminders,
+            order: query.order
+        ) { index in
+            let item = result.items[index]
+            var parts = [item.title]
+            if item.isCompleted {
+                parts.append(item.completedAt.map { "completed \(dateTime($0))" } ?? "completed")
+            } else if let due = item.due {
+                parts.append("\(due < now ? "was due" : "due") \(dateTime(due))")
+            } else {
+                parts.append("no due date")
+            }
+            if let list = item.list { parts.append("list: \(list)") }
+            return parts.joined(separator: " · ")
+        }
+    }
+
+    func notes(_ result: StructuredQueryResult<NoteItem>, query: NoteQuery) -> Rendered {
+        let noun = Self.plural(result.totalCount, "note", "notes")
+        let scope = [rangeText(query.range, verb: "modified"), query.folder.map { "in the \($0) folder" }]
+            .compactMap { $0 }.joined(separator: " ")
+        return render(
+            headline: headline(count: result.totalCount, noun: noun, qualifier: scope, verb: "You have"),
+            emptyLine: "You have no notes\(Self.prefixed(scope)).",
+            documents: result.items.map(\.document),
+            totalCount: result.totalCount,
+            range: query.range,
+            kind: .appleNotes,
+            order: query.order
+        ) { index in
+            let item = result.items[index]
+            var parts = [item.title]
+            if let modified = item.modified { parts.append("modified \(dateTime(modified))") }
+            if let folder = item.folder { parts.append("folder: \(folder)") }
+            return parts.joined(separator: " · ")
+        }
+    }
+
+    // MARK: Shared
+
+    private func headline(count: Int, noun: String, qualifier: String, verb: String) -> String {
+        "\(verb) \(count) \(noun)\(Self.prefixed(qualifier))"
+    }
+
+    private func render(
+        headline: String,
+        emptyLine: String,
+        documents: [ConnectorDocument],
+        totalCount: Int,
+        range: StructuredDateFilter?,
+        kind: SourceConnectorKind,
+        order: StructuredOrder,
+        line: (Int) -> String
+    ) -> Rendered {
+        var paragraphs: [String] = []
+        if documents.isEmpty {
+            paragraphs.append(emptyLine)
+        } else {
+            let shown = documents.count
+            if totalCount > shown {
+                let rest = switch (order, shown) {
+                case (.oldestFirst, 1): "The first is:"
+                case (.oldestFirst, _): "The first \(shown) are:"
+                case (.newestFirst, 1): "The most recent is:"
+                case (.newestFirst, _): "The \(shown) most recent are:"
+                }
+                paragraphs.append("\(headline). \(rest)")
+            } else {
+                paragraphs.append("\(headline):")
+            }
+        }
+        var evidence: [RetrievalEvidence] = []
+        var lines: [String] = []
+        for (index, document) in documents.enumerated() {
+            let citationID = "S\(index + 1)"
+            lines.append("- \(line(index)) [\(citationID)]")
+            evidence.append(Self.evidence(for: document, kind: kind, citationID: citationID))
+        }
+        if !lines.isEmpty { paragraphs.append(lines.joined(separator: "\n")) }
+        if let note = ambiguityNote(range) { paragraphs.append(note) }
+        var text = paragraphs.joined(separator: "\n\n")
+        let sources = CitationValidator.renderedSources(for: evidence)
+        if !sources.isEmpty { text += "\n\n" + sources }
+        return Rendered(text: text, evidence: evidence, documents: documents)
+    }
+
+    /// The resolved range in words: "on Fri 25 Dec", "between Mon 14 Dec
+    /// and Sun 20 Dec", "since Mon 1 Jun", …, after `verb` when given.
+    func rangeText(_ range: StructuredDateFilter?, verb: String? = nil) -> String? {
+        guard let range else { return nil }
+        let first = day(range.named.firstDay)
+        let last = day(range.named.lastDay)
+        let text: String = switch range.bound {
+        case .within:
+            range.named.firstDay == range.named.lastDay ? "on \(first)" : "between \(first) and \(last)"
+        case .since: "since \(first)"
+        case .after: "after \(last)"
+        case .before: "before \(first)"
+        case .until: "up to and including \(last)"
+        case .upcoming: "coming up"
+        }
+        return verb.map { "\($0) \(text)" } ?? text
+    }
+
+    /// Which reading of an ambiguous weekday phrase the answer used.
+    func ambiguityNote(_ range: StructuredDateFilter?) -> String? {
+        guard let range, let ambiguity = range.named.ambiguity else { return nil }
+        let phrase = range.phrase.map { "“\($0)”" } ?? "That day"
+        let used = day(range.named.firstDay)
+        let other = day(ConnectorMetadataDate.dayString(ambiguity.alternative.start, timeZone: range.timeZone))
+        switch ambiguity.kind {
+        case .nextWeekdayMeansNextWeek:
+            return "I read \(phrase) as \(used), in next week. If you meant the coming one, that is \(other)."
+        case .lastWeekdayMeansLatest:
+            return "I read \(phrase) as \(used), the most recent one. If you meant the one in last week, that is \(other)."
+        }
+    }
+
+    private func eventTime(_ item: CalendarEventItem) -> String {
+        if let startDay = item.startDay {
+            let endDay = item.endDay ?? startDay
+            return endDay == startDay ? "\(day(startDay)), all day" : "\(day(startDay)) – \(day(endDay)), all day"
+        }
+        guard let start = item.start else { return "time unknown" }
+        guard let end = item.end, end > start else { return dateTime(start) }
+        let sameDay = ConnectorMetadataDate.dayString(start, timeZone: timeZone)
+            == ConnectorMetadataDate.dayString(end, timeZone: timeZone)
+        return sameDay ? "\(dateTime(start))–\(time(end))" : "\(dateTime(start)) – \(dateTime(end))"
+    }
+
+    // MARK: Formatting
+
+    /// "Fri 25 Dec", with the year when it is not the current one.
+    private func day(_ isoDay: String) -> String {
+        let strategy = Date.ISO8601FormatStyle(timeZone: timeZone).year().month().day()
+        guard let date = try? Date(isoDay, strategy: strategy) else { return isoDay }
+        return dayText(date)
+    }
+
+    private func dayText(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = timeZone
+        let sameYear = ConnectorMetadataDate.dayString(date, timeZone: timeZone).prefix(4)
+            == ConnectorMetadataDate.dayString(now, timeZone: timeZone).prefix(4)
+        formatter.dateFormat = sameYear ? "EEE d MMM" : "EEE d MMM yyyy"
+        return formatter.string(from: date)
+    }
+
+    private func time(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "HH:mm"
+        return formatter.string(from: date)
+    }
+
+    private func dateTime(_ date: Date) -> String { "\(dayText(date)), \(time(date))" }
+
+    private static func plural(_ count: Int, _ singular: String, _ plural: String) -> String {
+        count == 1 ? singular : plural
+    }
+
+    private static func prefixed(_ text: String) -> String { text.isEmpty ? "" : " \(text)" }
+
+    /// A listed document as a source card. Its excerpt is the start of the
+    /// document, for the card's preview.
+    private static func evidence(
+        for document: ConnectorDocument,
+        kind: SourceConnectorKind,
+        citationID: String
+    ) -> RetrievalEvidence {
+        let location = CitationSourceLocation.resolve(
+            sourceType: kind.rawValue,
+            externalID: document.externalID,
+            metadata: document.metadata
+        )
+        let excerpt = String(document.text.prefix(600))
+        return RetrievalEvidence(
+            citationID: citationID,
+            chunkID: document.id,
+            sourceTitle: document.title,
+            sourceType: kind.rawValue,
+            sourcePath: location.reference,
+            sourceDate: document.modifiedAt ?? document.createdAt,
+            excerpt: excerpt,
+            startOffset: 0,
+            endOffset: excerpt.utf16.count,
+            pageNumber: nil,
+            score: 1,
+            sourceURL: location.url,
+            metadata: document.metadata
+        )
+    }
+}

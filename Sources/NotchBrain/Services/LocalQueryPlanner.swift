@@ -2,6 +2,13 @@ import Foundation
 
 struct LocalQueryPlanner: Sendable {
     private let followUps = FollowUpResolver()
+    /// Routes structured questions to typed operations. Its date resolver's
+    /// clock and zone fix what "Friday" or "last week" mean.
+    private let structuredRouter: StructuredQueryRouter
+
+    init(dateResolver: DatePhraseResolver = DatePhraseResolver()) {
+        structuredRouter = StructuredQueryRouter(dateResolver: dateResolver)
+    }
 
     func plan(
         prompt: String,
@@ -27,10 +34,26 @@ struct LocalQueryPlanner: Sendable {
         if isConnectorCapabilityQuestion(normalized), let scope {
             return .connectorCapability(scope: scope)
         }
-        if let operation = connectorOperation(for: normalized, scope: scope) {
-            return .connector(operation, scope: scope)
-        }
         let isPublicConcept = isPublicSourceConcept(normalized)
+        // A date, person, status or folder filter on one connector is a typed
+        // operation. Its scope stays the one the question named, so the
+        // operation knows whether a noun ("meetings") or the user chose it.
+        if let structured = structuredRouter.route(
+            prompt: prompt,
+            normalized: normalized,
+            explicitScope: scope,
+            isPublicConcept: isPublicConcept
+        ) {
+            return .connector(.structured(structured), scope: scope)
+        }
+        // "my next meeting", "the latest email": a personal noun is enough
+        // scope for the single-purpose operations.
+        let nounScope = scope == nil && !isPublicConcept
+            ? StructuredQueryRouter.personalNounScope(in: normalized)
+            : nil
+        if let operation = connectorOperation(for: normalized, scope: scope, nounScope: nounScope) {
+            return .connector(operation, scope: scope ?? (operation == .count ? nil : nounScope))
+        }
         if isPublicConcept {
             scope = nil
         }
@@ -67,18 +90,21 @@ struct LocalQueryPlanner: Sendable {
 
     private func connectorOperation(
         for prompt: NormalizedSourcePrompt,
-        scope: Set<SourceConnectorKind>?
+        scope explicitScope: Set<SourceConnectorKind>?,
+        nounScope: Set<SourceConnectorKind>?
     ) -> ConnectorQueryOperation? {
         let hasCountIntent = prompt.containsAnyPhrase([
             "how many", "total number", "number of", "count", "item count"
         ])
-        if hasCountIntent, scope != nil || prompt.containsAnyPhrase(["connected sources", "indexed items"]) {
+        if hasCountIntent, explicitScope != nil || prompt.containsAnyPhrase(["connected sources", "indexed items"]) {
             return .count
         }
+        let scope = explicitScope ?? nounScope
         if scope?.contains(.calendar) == true,
            prompt.containsAnyPhrase([
                "next event", "next calendar event", "next meeting", "next calendar meeting",
-               "upcoming event", "upcoming calendar event", "upcoming meeting"
+               "upcoming event", "upcoming calendar event", "upcoming meeting", "next appointment",
+               "upcoming appointment"
            ]) {
             return .nextEvent
         }

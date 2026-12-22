@@ -204,6 +204,94 @@ struct EvidenceAcceptancePolicy: Sendable {
         )
     }
 
+    /// The keyword checks a question about the user gets, for a question
+    /// the intent check labelled personal whatever its wording: an
+    /// identifier, a record named by its title, the question's terms
+    /// (`evaluateImplicit`, as for personal wording), or a person it names.
+    /// No general-knowledge-form rule applies: the label already says the
+    /// answer lives in the user's records.
+    func evaluateAsPersonal(
+        prompt: String,
+        lexical: EvidenceSearchResult,
+        overlapPrompt: String? = nil,
+        changedTopic: Bool = false
+    ) -> EvidenceAcceptance {
+        guard !lexical.evidence.isEmpty else {
+            return EvidenceAcceptance(accepted: false, reason: "no lexical evidence")
+        }
+        if hasMatchingDistinctiveIdentifier(prompt: prompt, evidence: lexical.evidence) {
+            return EvidenceAcceptance(accepted: true, reason: "exact distinctive identifier matched", basis: .identifier)
+        }
+        let form = questionForm(prompt, evidence: lexical.evidence)
+        let anchor = LocalAnchor(form: form, evidence: lexical.evidence)
+        if namesLocalRecord(form, evidence: lexical.evidence, changedTopic: changedTopic) {
+            return EvidenceAcceptance(accepted: true, reason: "question names a local record by its title", basis: .keyword)
+        }
+        let implicit = evaluateImplicit(
+            prompt: overlapPrompt ?? prompt,
+            evidence: lexical.evidence,
+            requiresSupportingTerm: changedTopic,
+            singleEntityNeedsTitle: false,
+            titleSupportsTerm: changedTopic,
+            recordNames: changedTopic ? [] : anchor.recordNames,
+            lifeReferences: form.lifeReferences
+        )
+        let people = Array(Set(anchor.personNames + form.actorNames))
+        if !implicit.accepted, !people.isEmpty, lexical.evidence.contains(where: { Self.names(people, in: $0) }) {
+            return EvidenceAcceptance(
+                accepted: true,
+                reason: "question names a person in the evidence",
+                basis: .namedPerson,
+                names: people
+            )
+        }
+        return implicit
+    }
+
+    /// For a question the intent check labelled general: of what the rule
+    /// gate accepted, only what rests on a tie to the user's own record,
+    /// never on a topic both share or on closeness in meaning. The label
+    /// overrides the gate's reading of the topic, not a tie the question
+    /// makes itself:
+    ///
+    /// - an exact identifier the chunk holds;
+    /// - the record named by its title (`namesLocalRecord(_:top:changedTopic:context:)`);
+    /// - a person of the record the question names as a person
+    ///   (`LocalAnchor.namesPersonOf`), or the record's title named as a
+    ///   record's (`tiesToRecord(_:form:countsLifeReferences:)`);
+    /// - a date of the user's own time the record is dated in, or records
+    ///   the gate read by that date alone (`.dateRange`);
+    /// - first-person wording about the user's own items
+    ///   (`QuestionForm.asksAboutOwnItems`: "How many reminders do I have?",
+    ///   "List my notes about Zephyr").
+    ///
+    /// A definite reference to a role of the user's life ("the landlord")
+    /// is not enough here: a public question uses the same words ("Is the
+    /// landlord responsible for repairs?").
+    ///
+    /// - Returns: The tied chunks, renumbered, or `.empty`.
+    func keepingRecordTied(
+        _ result: EvidenceSearchResult,
+        prompt: String,
+        acceptance: EvidenceAcceptance,
+        changedTopic: Bool = false
+    ) -> EvidenceSearchResult {
+        guard !result.evidence.isEmpty else { return .empty }
+        let form = questionForm(prompt, evidence: result.evidence)
+        let kept: [RetrievalEvidence]
+        if acceptance.basis == .dateRange || form.asksAboutOwnItems {
+            kept = result.evidence
+        } else {
+            kept = result.evidence.filter { item in
+                hasMatchingDistinctiveIdentifier(prompt: prompt, evidence: [item])
+                    || namesLocalRecord(form, top: item, changedTopic: changedTopic, context: result.evidence)
+                    || tiesToRecord(item, form: form, countsLifeReferences: false)
+            }
+        }
+        guard !kept.isEmpty else { return .empty }
+        return result.replacing(evidence: kept.enumerated().map { index, item in item.withCitationID("S\(index + 1)") })
+    }
+
     /// For a question the intent check labelled personal that the rule
     /// gate accepted nothing for (`StreamingChatResponder`): the candidates
     /// tied to it as the user's own record, by something that is not a
@@ -766,7 +854,11 @@ struct EvidenceAcceptancePolicy: Sendable {
     /// that mentions it names a public thing). A mail from a service or a
     /// newsletter is never tied. "Are mortgage rates up to 7 percent?" over
     /// a friend's chat that says so word for word is not tied either.
-    func tiesToRecord(_ item: RetrievalEvidence, form: QuestionForm) -> Bool {
+    ///
+    /// - Parameter countsLifeReferences: Whether a definite reference to
+    ///   the user's life ties the record; not for a question the intent
+    ///   check labelled general (`keepingRecordTied`).
+    func tiesToRecord(_ item: RetrievalEvidence, form: QuestionForm, countsLifeReferences: Bool = true) -> Bool {
         let isMail = item.sourceType == SourceConnectorKind.appleMail.rawValue
         if isMail, !LocalAnchor.isFromAPerson(item) { return false }
         // A record tied by its person or its title may hold the other names
@@ -778,6 +870,7 @@ struct EvidenceAcceptancePolicy: Sendable {
         }
         guard holdsEveryTypedName(item, form: form) else { return false }
         if form.refersToUserTime, let range = Self.dateRange(of: form), isInRange(item, range, form: form) { return true }
+        guard countsLifeReferences else { return false }
         let held = Set(SourceVocabulary.normalize(Self.text(of: item)).tokens)
         return !form.lifeReferences.isDisjoint(with: held)
     }
@@ -1658,6 +1751,28 @@ struct QuestionForm: Sendable {
             || tokens.contains(where: Self.pastAuxiliaryWords.contains)
             || tokens.contains(where: Self.lookupVerbs.contains)
     }
+
+    /// First-person wording that asks about the user's own items as items:
+    /// "my" or "our" before a kind of item ("my notes", "our calendar"),
+    /// or a count or list of a kind of item ("How many reminders do I
+    /// have?", "List the emails I sent Lina"). A question the intent check
+    /// labelled general still reads them (`EvidenceAcceptancePolicy.keepingRecordTied`).
+    var asksAboutOwnItems: Bool {
+        guard isPersonal, tokens.contains(where: Self.ownItemKinds.contains) else { return false }
+        let ownsKind = tokens.indices.dropLast().contains { index in
+            ["my", "our"].contains(tokens[index]) && Self.ownItemKinds.contains(tokens[index + 1])
+        }
+        if ownsKind { return true }
+        return tokens.first.map(["list", "show", "count"].contains) == true
+            || zip(tokens, tokens.dropFirst()).contains { $0 == "how" && $1 == "many" }
+    }
+
+    /// Kinds of the user's items, as a count or list asks for them.
+    private static let ownItemKinds: Set<String> = [
+        "notes", "emails", "mails", "messages", "texts", "chats", "reminders", "events", "meetings",
+        "appointments", "files", "documents", "docs", "photos", "pictures", "contacts", "bookmarks",
+        "calendar", "inbox", "lists", "todos", "tasks",
+    ]
 
     private static let questionOpeners: Set<String> = [
         "what", "whats", "when", "where", "who", "whom", "whose", "which", "how", "why",
@@ -2627,6 +2742,9 @@ struct LocalAnchor: Sendable {
         // "the time in Japan" (a place), "a Japan trip" (any one), "Falcon
         // 9" (a number beside it): a public thing of the same name.
         guard !named.isEmpty, named.allSatisfy({ usesOwnNameAsRecord($0, in: body, item: item) }) else { return false }
+        // "the budget of Zephyr airlines": the name's noun phrase names
+        // another thing, which the record is not.
+        guard named.allSatisfy({ nounPhraseStaysInFrame(of: $0, in: body, title: title) }) else { return false }
         let asked = body.filter { !title.contains($0) && !FollowUpResolver.functionWords.contains($0) }
         guard !asked.isEmpty, !asked.contains(where: { $0.count <= 2 || $0.contains(where: \.isNumber) }) else {
             return false
@@ -2949,6 +3067,12 @@ struct LocalAnchor: Sendable {
         guard !isMail, titleWords.isSubset(of: Set(tokens)), !titleWords.isDisjoint(with: titleRecordWords) else {
             return false
         }
+        // "What's the budget of Zephyr airlines?" holds every word of
+        // "Zephyr budget", but its "Zephyr" names the airline
+        // (`nounPhraseStaysInFrame`).
+        guard ownName.allSatisfy({ !tokens.contains($0) || nounPhraseStaysInFrame(of: $0, in: tokens, title: title) }) else {
+            return false
+        }
         return !tokens.indices.contains { index in
             ["a", "an"].contains(tokens[index]) && index + 1 < tokens.count && titleWords.contains(tokens[index + 1])
         }
@@ -2957,6 +3081,30 @@ struct LocalAnchor: Sendable {
     private static let definiteOrPossessive: Set<String> = [
         "the", "this", "that", "these", "those", "my", "our", "your",
     ]
+
+    /// Whether every noun phrase holding `name`, a record's own name, holds
+    /// besides it only words of the record's `title` or words that ask for
+    /// what a record holds ("the Zephyr budget deadline", "Zephyr status"),
+    /// not a content word that makes the phrase another thing ("the budget
+    /// of Zephyr airlines", "the Zephyr airlines budget"). The phrase is the
+    /// run of words around the name up to a function word, a place
+    /// preposition or a participle.
+    static func nounPhraseStaysInFrame(of name: String, in tokens: [String], title: Set<String>) -> Bool {
+        func bounds(_ word: String) -> Bool {
+            FollowUpResolver.functionWords.contains(word) || placePrepositions.contains(word) || isParticiple(word)
+                || FollowUpResolver.speakerWords.contains(word)
+        }
+        return tokens.indices.filter { tokens[$0] == name }.allSatisfy { index in
+            var start = index
+            while start > 0, !bounds(tokens[start - 1]) { start -= 1 }
+            var end = index
+            while end + 1 < tokens.count, !bounds(tokens[end + 1]) { end += 1 }
+            return tokens[start...end].allSatisfy { word in
+                word == name || title.contains(word) || title.contains(singular(word))
+                    || isRecordFrame(word) || isRecordFrame(singular(word)) || questionRecordWords.contains(word)
+            }
+        }
+    }
 
     /// Records titled by a person or a chat, never by a topic.
     static let personTitledKinds: Set<String> = [

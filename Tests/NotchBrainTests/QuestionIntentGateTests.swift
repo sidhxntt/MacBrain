@@ -122,28 +122,70 @@ struct QuestionIntentGateTests {
 
     // MARK: Decisions
 
-    @Test("A general label keeps local text out even when the keyword rules accept it")
-    func generalLabelBlocksAcceptedKeywordEvidence() async throws {
-        let question = "When is the Zephyr budget due?"
-        // The rule gate alone reads the note.
+    /// Redesign fix round 2: a general label overrides what the rule gate
+    /// accepted by a shared topic. Each question is worded about the user
+    /// ("our", "my"), so the rules alone read the record its topic is in;
+    /// nothing else ties it to that record.
+    @Test("A general label keeps out local text the keyword rules accept by a shared topic")
+    func generalLabelBlocksTopicAcceptedKeywordEvidence() async throws {
+        let questions = ["Do our staging cluster pods restart nightly?", "Does my checkup include fluoride and an x-ray?"]
         let rules = try await HybridRetrievalFixture(notes: Self.corpus)
         defer { rules.removeTemporaryFiles() }
-        try await rules.ask(question)
-        #expect(rules.lastPromptText.contains("PRIV-ZEPHYR"))
-        #expect(rules.traces.last?.gate?.intentDecision == .fallback)
-        #expect(rules.traces.last?.gate?.intent == .unavailable)
-
         let fixture = try await HybridRetrievalFixture(notes: Self.corpus, intentClassifier: StubIntentClassifier { _ in .general })
         defer { fixture.removeTemporaryFiles() }
-        let answer = try await fixture.ask(question)
-        let trace = try #require(fixture.traces.last)
-        #expect(answer == "A general answer.")
-        #expect(trace.evidence.isEmpty)
-        #expect(!fixture.lastPromptText.contains("PRIV-"))
-        let gate = try #require(trace.gate)
-        #expect(gate.lexicalAccepted, "the rules would have accepted")
-        #expect(gate.intent == .general && gate.intentDecision == .classifier)
-        #expect(gate.intentLatencyMs != nil)
+        for question in questions {
+            // The rule gate alone reads the record.
+            try await rules.ask(question)
+            #expect(rules.lastPromptText.contains("PRIV"), "\(question)")
+            #expect(rules.traces.last?.gate?.intentDecision == .fallback)
+            #expect(rules.traces.last?.gate?.intent == .unavailable)
+
+            let answer = try await fixture.ask(question)
+            let trace = try #require(fixture.traces.last)
+            #expect(answer == "A general answer.", "\(question)")
+            #expect(trace.evidence.isEmpty, "\(question): \(trace.evidence.map(\.item.documentTitle))")
+            #expect(!fixture.lastPromptText.contains("PRIV"), "\(question)")
+            let gate = try #require(trace.gate)
+            #expect(gate.lexicalAccepted, "the rules would have accepted: \(question)")
+            #expect(gate.intent == .general && gate.intentDecision == .classifier)
+            #expect(gate.intentLatencyMs != nil)
+            #expect(gate.semanticReason == "general intent: accepted evidence not tied to the user's record")
+        }
+    }
+
+    /// Redesign fix round 2: what a general label never overrides, a tie
+    /// the question makes to the user's own record: the record's title, a
+    /// person named as a person, an identifier, first-person wording about
+    /// the user's items. A personal question the check gets wrong still
+    /// reads its record.
+    @Test("A general label on a question tied to the user's record still reads the record")
+    func generalLabelKeepsRecordTiedEvidence() async throws {
+        let notes: [Note] = Self.corpus + [
+            .init(.reminders, "Renew passport", "Renew passport before the trip, ticket PASS-7731. PRIV-PASS"),
+            .init(.messages, "Riya Shah", "Riya: the venue for Saturday is the rooftop at Blue Door. PRIV-RIYA",
+                  metadata: ["chatName": "Riya Shah", "participants": "Riya Shah", "senderOrHandle": "Riya Shah"]),
+        ]
+        let cases: [(question: String, title: String, marker: String)] = [
+            ("When is the Zephyr budget due?", "Zephyr budget", "PRIV-ZEPHYR"),
+            ("What did Riya say about the venue?", "Riya Shah", "PRIV-RIYA"),
+            ("What is PASS-7731?", "Renew passport", "PRIV-PASS"),
+            ("How many tasks about my passport do I have?", "Renew passport", "PRIV-PASS"),
+        ]
+        let rules = try await HybridRetrievalFixture(notes: notes)
+        defer { rules.removeTemporaryFiles() }
+        let fixture = try await HybridRetrievalFixture(notes: notes, intentClassifier: StubIntentClassifier { _ in .general })
+        defer { fixture.removeTemporaryFiles() }
+        for (question, title, marker) in cases {
+            try await rules.ask(question)
+            #expect(rules.lastPromptText.contains(marker), "the rules alone: \(question)")
+            try await fixture.ask(question)
+            let trace = try #require(fixture.traces.last)
+            #expect(trace.evidence.map(\.item.documentTitle).contains(title), "\(question): \(trace.evidence.map(\.item.documentTitle))")
+            #expect(fixture.lastPromptText.contains(marker), "\(question)")
+            #expect(trace.gate?.intent == .general && trace.gate?.intentDecision == .classifier, "\(question): \(trace.route) \(String(describing: trace.gate?.intentDecision))")
+            // Only the tied record, never a neighbour by topic or meaning.
+            #expect(!fixture.lastPromptText.contains("PRIVATE-LEAK"), "\(question)")
+        }
     }
 
     @Test("A personal label with only weak evidence gets the not-found reply, never a general answer")
@@ -192,7 +234,7 @@ struct QuestionIntentGateTests {
             let trace = try #require(fixture.traces.last)
             #expect(trace.evidence.map(\.item.documentTitle) == ["Re: projector"], "\(question)")
             #expect(fixture.lastPromptText.contains("PRIV-PROJ"), "\(question)")
-            #expect(trace.gate?.semanticReason == "personal intent: candidate tied to the question as the user's record")
+            #expect(trace.gate?.semanticReason?.hasPrefix("personal intent: ") == true, "\(question)")
         }
     }
 
@@ -286,8 +328,15 @@ struct QuestionIntentGateTests {
         }
     }
 
-    @Test("A personal label never passes a record that shares only its topic with the question")
-    func personalLabelNeedsARecordTie() async throws {
+    /// Redesign fix round 2 (controller ruling): a personal label is
+    /// trusted. A question labelled personal goes through the checks a
+    /// personally worded question gets, so a record that shares only its
+    /// topic may answer it; that is the cost of a false personal label,
+    /// bounded by the barrage ("A personal label on every public
+    /// question …"). The same questions labelled general, or with no
+    /// label, never read it.
+    @Test("A record sharing only its topic is read under a personal label, never under a general label or the rules alone")
+    func topicOnlyRecordsFollowTheLabel() async throws {
         let notes: [Note] = Self.corpus + [
             .init(.messages, "Neha Kapoor", "Neha: mortgage rates are up to 7 percent, lock ours before the 20th. PRIVATE-LEAK-NEHA",
                   metadata: ["chatName": "Neha Kapoor", "participants": "Neha Kapoor", "senderOrHandle": "Neha Kapoor"]),
@@ -301,22 +350,98 @@ struct QuestionIntentGateTests {
                 ? TopicEmbedder.vector(for: notes.last!.title + " " + notes.last!.text)
                 : Self.vector(of: "Kubernetes notes"))
         })
-        let fixture = try await HybridRetrievalFixture(
-            notes: notes,
-            queryVectors: vectors,
-            intentClassifier: StubIntentClassifier { _ in .personal }
-        )
-        defer { fixture.removeTemporaryFiles() }
-        for question in questions {
-            try await fixture.ask(question)
-            let trace = try #require(fixture.traces.last)
-            #expect(trace.evidence.isEmpty, "\(question): \(trace.evidence.map(\.item.documentTitle))")
-            #expect(!fixture.lastPromptText.contains("PRIVATE-LEAK"), "\(question)")
-            #expect(trace.gate?.intent == .personal)
+        for label in [nil, QuestionIntent.general, .personal] {
+            let fixture = try await HybridRetrievalFixture(
+                notes: notes,
+                queryVectors: vectors,
+                intentClassifier: label.map { label in StubIntentClassifier { _ in label } }
+            )
+            defer { fixture.removeTemporaryFiles() }
+            for question in questions {
+                try await fixture.ask(question)
+                let trace = try #require(fixture.traces.last)
+                let titles = trace.evidence.map(\.item.documentTitle)
+                if label == .personal {
+                    // The record the question shares its topic with comes
+                    // first; what meaning found may follow it, as for any
+                    // personally worded question.
+                    let record = question.contains("mortgage") ? "Neha Kapoor" : "Kubernetes notes"
+                    #expect(titles.first == record, "\(question): \(titles)")
+                    #expect(trace.gate?.intent == .personal)
+                } else {
+                    #expect(titles.isEmpty, "\(label?.rawValue ?? "rules"): \(question): \(titles)")
+                    #expect(!fixture.lastPromptText.contains("PRIVATE-LEAK"), "\(label?.rawValue ?? "rules"): \(question)")
+                }
+            }
+            // Tied by the person the question names, the chat is read
+            // whatever the label.
+            try await fixture.ask("Did Neha say mortgage rates are up to 7 percent?")
+            #expect(fixture.lastPromptText.contains("PRIVATE-LEAK-NEHA"), "\(label?.rawValue ?? "rules")")
         }
-        // Tied by the person the question names, the same chat is read.
-        try await fixture.ask("Did Neha say mortgage rates are up to 7 percent?")
-        #expect(fixture.lastPromptText.contains("PRIVATE-LEAK-NEHA"))
+    }
+
+    // MARK: Rules the labels rest on (redesign fix round 2)
+
+    @Test("A record's own name inside a noun phrase that names another thing does not name the record")
+    func ownNameInsideAnotherNounPhrase() async throws {
+        func note(_ title: String, _ text: String) -> RetrievalEvidence {
+            RetrievalEvidence(
+                citationID: "S1", chunkID: UUID(), sourceTitle: title, sourceType: SourceConnectorKind.appleNotes.rawValue,
+                sourcePath: "", sourceDate: nil, excerpt: text, startOffset: 0, endOffset: text.utf16.count,
+                pageNumber: nil, score: 1, signals: RetrievalSignals(cosineSimilarity: 1)
+            )
+        }
+        let policy = EvidenceAcceptancePolicy()
+        let budget = note("Zephyr budget", "The Zephyr project budget is 40k for the quarter, owner Meera, due on 30 June.")
+        let trip = note("Zephyr trip", "Flights on Zephyr airlines, budget 900, leaving 3 May.")
+        for question in [
+            "What's the budget of Zephyr airlines?", "What is the budget of Zephyr Airlines?",
+            "What is the Zephyr airlines budget?", "What's the budget of Zephyr airlines flights?",
+        ] {
+            let form = QuestionForm(question)
+            #expect(!LocalAnchor(form: form, evidence: [budget]).namesOwnRecordInPublicForm, "\(question)")
+            #expect(!policy.tiesToRecord(budget, form: form), "\(question)")
+            #expect(!LocalAnchor.namesRecordByTitle(budget, form: form), "\(question)")
+        }
+        #expect(!LocalAnchor(form: QuestionForm("What's the budget of Zephyr airlines?"), evidence: [trip]).namesOwnRecordInPublicForm)
+        // The record's own phrase, or frame words beside the name, still do.
+        #expect(LocalAnchor(form: QuestionForm("What is the status of Zephyr?"), evidence: [budget]).namesOwnRecordInPublicForm)
+        #expect(LocalAnchor(form: QuestionForm("What is the deadline of the Zephyr budget?"), evidence: [budget]).namesOwnRecordInPublicForm)
+        #expect(policy.tiesToRecord(budget, form: QuestionForm("When is the Zephyr budget due?")))
+        #expect(LocalAnchor.nounPhraseStaysInFrame(of: "zephyr", in: QuestionForm("Zephyr budget deadline?").tokens, title: ["zephyr", "budget"]))
+        #expect(!LocalAnchor.nounPhraseStaysInFrame(of: "zephyr", in: QuestionForm("the budget of Zephyr airlines").tokens, title: ["zephyr", "budget"]))
+
+        // Through the pipeline at cosine 1: with no label and with a
+        // general one, the note stays out.
+        let question = "What's the budget of Zephyr airlines?"
+        for classifier in [nil, StubIntentClassifier { _ in .general }] {
+            let fixture = try await HybridRetrievalFixture(
+                notes: Self.corpus,
+                queryVectors: [question: Self.vector(of: "Zephyr budget")],
+                intentClassifier: classifier
+            )
+            defer { fixture.removeTemporaryFiles() }
+            let answer = try await fixture.ask(question)
+            #expect(answer == "A general answer.")
+            #expect(fixture.traces.last?.evidence.isEmpty == true)
+            #expect(!fixture.lastPromptText.contains("PRIV-ZEPHYR"))
+        }
+    }
+
+    @Test("First-person wording about the user's own items is read as such")
+    func ownItemsWording() {
+        for question in [
+            "How many tasks about my passport do I have?", "List my notes about Zephyr", "What's on our calendar?",
+            "Show the meetings I have with Riya",
+        ] {
+            #expect(QuestionForm(question).asksAboutOwnItems, "\(question)")
+        }
+        for question in [
+            "How many meetings should a team have?", "How do I write meeting notes?", "Is my email address valid?",
+            "What files should I keep for taxes?",
+        ] {
+            #expect(!QuestionForm(question).asksAboutOwnItems, "\(question)")
+        }
     }
 
     // MARK: What the check sees

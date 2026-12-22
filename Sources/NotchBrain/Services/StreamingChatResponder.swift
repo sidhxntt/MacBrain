@@ -331,13 +331,15 @@ struct StreamingChatResponder: ChatResponder {
                     let decision: HybridDecision
                     switch intent {
                     case .general:
-                        // Never local evidence, whatever the keyword rules
-                        // accepted.
-                        hybridSearch?.cancel()
-                        decision = HybridDecision(fresh: .empty, gate: stage.gateTrace, ending: .general)
+                        // Only what the rule gate accepted by a tie to the
+                        // user's own record, never by a shared topic or by
+                        // meaning.
+                        let hybrid = stage.runsHybrid ? await Self.awaiting(hybridSearch) : nil
+                        if hybrid == nil { hybridSearch?.cancel() }
+                        decision = Self.generalDecision(stage: stage, hybrid: hybrid, unchanged: fresh)
                     case .personal:
                         let hybrid = await Self.awaiting(hybridSearch)
-                        decision = Self.personalDecision(stage: stage, hybrid: hybrid, unchanged: fresh)
+                        decision = Self.personalDecision(stage: stage, hybrid: hybrid)
                     case nil:
                         if stage.runsHybrid, let hybrid = await Self.awaiting(hybridSearch) {
                             decision = Self.ruleDecision(stage: stage, hybrid: hybrid)
@@ -356,7 +358,8 @@ struct StreamingChatResponder: ChatResponder {
                         "intent=\(gate.intent?.rawValue ?? "not-asked", privacy: .public) decision=\(gate.intentDecision.rawValue, privacy: .public) intent_ms=\(intentLatencyMs ?? -1, privacy: .public)"
                     )
                     fresh = decision.fresh
-                    retrieval = decision.ending == .general ? .empty : fresh.carryingOver(carriedOver).fitting()
+                    retrieval = decision.ending == .general && fresh.evidence.isEmpty
+                        ? .empty : fresh.carryingOver(carriedOver).fitting()
                     if let hybrid = decision.hybrid {
                         trace.rankedCandidates = hybrid.rankedCandidates
                         trace.semanticSearch = hybrid.semanticSearch
@@ -717,31 +720,81 @@ struct StreamingChatResponder: ChatResponder {
         return HybridDecision(fresh: fresh, gate: gate, hybrid: hybrid, semanticAccepted: semanticAccepted, ending: .rules)
     }
 
-    /// The intent check said the question is about the user's own records.
-    /// The label is a vote, not a verdict: a public question it gets wrong
-    /// ("Is a credit card grace period usually 21 days?") must not reach
-    /// the user's records through it. So the rule gate decides first, as
-    /// with no label, and whatever it accepts stands. When it accepts
-    /// nothing, the label lifts only its reading that the question names
-    /// nothing local: a candidate tied to the question as the user's record
-    /// may still answer it (`EvidenceAcceptancePolicy.evaluateRecordTied`),
-    /// never one that only shares its topic or is close in meaning. When
-    /// nothing passes, the caller gives the not-found reply.
-    private static func personalDecision(stage: RetrievalStage, hybrid: EvidenceSearchResult?, unchanged: EvidenceSearchResult) -> HybridDecision {
-        let rules = hybrid.map { ruleDecision(stage: stage, hybrid: $0) }
-            ?? HybridDecision(fresh: unchanged, gate: stage.gateTrace, ending: .unchanged)
-        if !rules.fresh.evidence.isEmpty {
-            return HybridDecision(fresh: rules.fresh, gate: rules.gate, hybrid: rules.hybrid, semanticAccepted: rules.semanticAccepted, ending: .personal)
-        }
-        var gate = rules.gate
-        var (acceptance, fresh) = EvidenceAcceptancePolicy().evaluateRecordTied(
+    /// The intent check said the question is about the user's own records
+    /// (redesign fix round 2, as at 69910ea): it is judged as a personal
+    /// question is. Keyword evidence passes the keyword checks a personal
+    /// question gets (`EvidenceAcceptancePolicy.evaluateAsPersonal`) and is
+    /// enriched with what meaning found; otherwise meaning alone may accept
+    /// at `semanticAcceptanceThreshold`, with the person filter; otherwise
+    /// a candidate tied to the question as the user's record
+    /// (`EvidenceAcceptancePolicy.evaluateRecordTied`). When nothing passes,
+    /// the caller gives the not-found reply.
+    private static func personalDecision(stage: RetrievalStage, hybrid: EvidenceSearchResult?) -> HybridDecision {
+        let policy = EvidenceAcceptancePolicy()
+        var gate = stage.gateTrace
+        gate.topCosine = hybrid?.topCosine
+        gate.semanticCoverageIncomplete = hybrid?.semanticCoverageIncomplete ?? false
+        let acceptance = stage.lexicalAcceptance.accepted ? stage.lexicalAcceptance : policy.evaluateAsPersonal(
             prompt: stage.acceptancePrompt,
             lexical: stage.lexical,
-            hybrid: hybrid
+            overlapPrompt: stage.overlapPrompt,
+            changedTopic: stage.changedTopic
         )
-        (fresh, acceptance) = keepingPeopleAsked(fresh, semantic: acceptance, stage: stage)
-        gate.semanticReason = "personal intent: " + acceptance.reason
-        return HybridDecision(fresh: fresh, gate: gate, hybrid: hybrid, semanticAccepted: false, ending: .personal)
+        if acceptance.accepted {
+            var accepted = stage.lexical
+            if acceptance.basis == .namedPerson {
+                accepted = policy.keepingChunksNaming(acceptance.names, in: accepted)
+            }
+            let enriched = hybrid.flatMap { $0.evidence.isEmpty ? nil : $0 } ?? accepted
+            let fresh = acceptedEnrichment(enriched, stage: stage, acceptance: acceptance, accepted: accepted, keepsMeaningFound: true)
+            gate.semanticReason = "personal intent: " + acceptance.reason
+            return HybridDecision(fresh: fresh, gate: gate, hybrid: hybrid, semanticAccepted: false, ending: .personal)
+        }
+        if let hybrid {
+            var semantic = policy.evaluateSemantic(allowed: true, result: hybrid)
+            var fresh = semantic.accepted ? policy.semanticallySupported(hybrid) : .empty
+            (fresh, semantic) = keepingPeopleAsked(fresh, semantic: semantic, stage: stage)
+            if semantic.accepted {
+                gate.semanticReason = semantic.reason
+                gate.semanticAccepted = true
+                return HybridDecision(fresh: fresh, gate: gate, hybrid: hybrid, semanticAccepted: true, ending: .personal)
+            }
+        }
+        // Neither the words nor meaning: a candidate tied to the question
+        // as the user's record still answers it.
+        var (tied, result) = policy.evaluateRecordTied(prompt: stage.acceptancePrompt, lexical: stage.lexical, hybrid: hybrid)
+        (result, tied) = keepingPeopleAsked(result, semantic: tied, stage: stage)
+        gate.semanticReason = "personal intent: " + (tied.accepted ? tied.reason : acceptance.reason)
+        return HybridDecision(fresh: tied.accepted ? result : .empty, gate: gate, hybrid: hybrid, semanticAccepted: false, ending: .personal)
+    }
+
+    /// The intent check said the question is general: the rule gate
+    /// decides as with no label, and of what it accepts only the chunks
+    /// tied to the question as the user's own record stay
+    /// (`EvidenceAcceptancePolicy.keepingRecordTied`): an identifier, the
+    /// record's title, a person named as a person, the user's own dates,
+    /// first-person wording about the user's items. What rests only on a
+    /// topic both share or on closeness in meaning is dropped.
+    private static func generalDecision(stage: RetrievalStage, hybrid: EvidenceSearchResult?, unchanged: EvidenceSearchResult) -> HybridDecision {
+        let rules = hybrid.map { ruleDecision(stage: stage, hybrid: $0) }
+            ?? HybridDecision(fresh: unchanged, gate: stage.gateTrace, ending: .unchanged)
+        var gate = rules.gate
+        let acceptance = rules.semanticAccepted
+            ? EvidenceAcceptance(accepted: true, reason: rules.gate.semanticReason ?? "semantic", basis: .keyword)
+            : stage.lexicalAcceptance
+        let kept = EvidenceAcceptancePolicy().keepingRecordTied(
+            rules.fresh,
+            prompt: stage.acceptancePrompt,
+            acceptance: acceptance,
+            changedTopic: stage.changedTopic
+        )
+        gate.semanticAccepted = gate.semanticAccepted.map { $0 && !kept.evidence.isEmpty }
+        if !rules.fresh.evidence.isEmpty {
+            gate.semanticReason = kept.evidence.isEmpty
+                ? "general intent: accepted evidence not tied to the user's record"
+                : "general intent: kept evidence tied to the user's record"
+        }
+        return HybridDecision(fresh: kept, gate: gate, hybrid: rules.hybrid, semanticAccepted: false, ending: .general)
     }
 
     /// Accepted keyword evidence and what the hybrid search adds to it,
@@ -750,7 +803,8 @@ struct StreamingChatResponder: ChatResponder {
         _ hybrid: EvidenceSearchResult,
         stage: RetrievalStage,
         acceptance: EvidenceAcceptance,
-        accepted: EvidenceSearchResult
+        accepted: EvidenceSearchResult,
+        keepsMeaningFound: Bool? = nil
     ) -> EvidenceSearchResult {
         let policy = EvidenceAcceptancePolicy()
         var fresh = hybrid
@@ -772,7 +826,7 @@ struct StreamingChatResponder: ChatResponder {
                 accepted: accepted,
                 in: range,
                 prompt: stage.question,
-                keepsMeaningFound: stage.isPersonalOrScoped
+                keepsMeaningFound: keepsMeaningFound ?? stage.isPersonalOrScoped
             )
         }
         return fresh

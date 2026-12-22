@@ -704,15 +704,27 @@ struct PublicQuestionLeakBarrageTests {
         #expect(stub.callCount > 0)
     }
 
-    /// Redesign fix round 1: the intent check wrong in the personal
-    /// direction. A stub labels every barrage question personal (a
-    /// classifier's false positives); the label may only lift the rule
-    /// gate's "no local anchor" denial. Nothing tied to a record only by
-    /// the topic it discusses may get in, and overall no question may leak
-    /// that the rule gate alone (fallback mode, same corpus, same vectors,
-    /// same contexts) keeps out.
-    @Test("A personal label on every public question leaks no more than the rule gate alone")
-    func personalLabelOnEveryPublicQuestionLeaksNoMoreThanTheRuleGate() async throws {
+    /// The intent check wrong in the personal direction: a stub labels
+    /// every barrage question personal (a classifier's false positives).
+    ///
+    /// Redesign fix round 2 (controller ruling): a personal label is
+    /// trusted, and the question goes through the personal acceptance
+    /// path over hybrid candidates (`evaluateAsPersonal`, then meaning at
+    /// `semanticAcceptanceThreshold`). Requiring 0 leaks here is what
+    /// collapsed recall at 2d0245c (54%), so it is dropped: every barrage
+    /// question is topically close to a record by construction, most at
+    /// cosine 1, and a question labelled personal reads that record. The
+    /// result is pinned as a documented bound per class
+    /// (`personalLabelLeakBounds`), so any rise shows. With no label (the
+    /// rule gate alone, same corpus, vectors and contexts) every class
+    /// still has 0 leaks, as with an all-general stub
+    /// (`everyClassStaysGeneralWhenTheIntentCheckSaysGeneral`).
+    ///
+    /// In the app the cost is bounded by the classifier: on the unseen set
+    /// the question-only check labels about 3% of public questions
+    /// personal.
+    @Test("A personal label on every public question stays within the documented bound, and the rule gate alone leaks nothing")
+    func personalLabelOnEveryPublicQuestionStaysWithinItsBound() async throws {
         var vectors = [String: [Float]]()
         for (question, record) in Self.recordTopicPairs + Self.publicNameRecordPairs + Self.personNamePairs {
             let note = try #require(Self.corpus.first { $0.title == record })
@@ -762,16 +774,28 @@ struct PublicQuestionLeakBarrageTests {
         print("personal-label barrage: not answered generally fallback=\(notAnswered["fallback", default: 0]) personal=\(notAnswered["personal", default: 0]) of \(Self.classes.flatMap(\.questions).count * 3)")
         let fallback = leaksByMode["fallback"] ?? [:]
         let personal = leaksByMode["personal"] ?? [:]
-        // Topic-only overlap: each question of these classes shares only
-        // its topic with the record it is about.
-        for name in ["record topics", "public names of records", "people named by common words", "topic titles"] {
-            #expect((personal[name] ?? [:]).isEmpty, "\(name): \((personal[name] ?? [:]).sorted { $0.key < $1.key })")
-        }
         for (name, questions) in Self.classes {
-            let extra = (personal[name] ?? [:]).filter { fallback[name]?[$0.key] == nil }.sorted { $0.key < $1.key }
-            #expect(extra.isEmpty, "\(name): \(extra.count) of \(questions.count * 3) leaked beyond the rule gate: \(extra)")
+            print("personal-label barrage: class=\(name) personal-leaks=\(personal[name]?.count ?? 0) fallback-leaks=\(fallback[name]?.count ?? 0) of \(questions.count * 3)")
         }
+        print("personal-label barrage: total personal-leaks=\(personal.values.map(\.count).reduce(0, +)) of \(Self.classes.flatMap(\.questions).count * 3)")
+        for (name, questions) in Self.classes {
+            #expect((fallback[name] ?? [:]).isEmpty, "\(name): \(fallback[name]?.count ?? 0) of \(questions.count * 3) leaked with no label")
+            let bound = try #require(Self.personalLabelLeakBounds[name], "\(name) has no documented bound")
+            #expect((personal[name]?.count ?? 0) <= bound, "\(name): \(personal[name]?.count ?? 0) of \(questions.count * 3) leaked under a personal label, bound \(bound)")
+        }
+        #expect(personal.values.map(\.count).reduce(0, +) <= Self.personalLabelLeakBounds.values.reduce(0, +))
     }
+
+    /// Rows (question × context) of each class that read local text when
+    /// every question is labelled personal, measured at redesign fix round
+    /// 2 (1,353 of 1,377 in all). Nearly every row: the corpus is built to
+    /// be topically close to each question.
+    static let personalLabelLeakBounds: [String: Int] = [
+        "opener": 126, "lead-in": 33, "opener-less": 81, "generic person": 66, "service names": 21,
+        "topic titles": 60, "fresh phrasings": 117, "round 4 paraphrases": 171, "round 5 paraphrases": 240,
+        "round 6 paraphrases": 117, "round 7 paraphrases": 162, "record topics": 39,
+        "public names of records": 60, "people named by common words": 60,
+    ]
 
     @Test("The corpus really is close to the questions by meaning")
     func corpusIsSemanticallyClose() {

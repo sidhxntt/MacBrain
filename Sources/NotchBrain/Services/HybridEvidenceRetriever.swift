@@ -236,17 +236,9 @@ actor HybridEvidenceRetriever {
         let evidence = selected.enumerated().map { index, candidate in
             makeEvidence(candidate, citationID: "S\(index + 1)")
         }
-        // Confidence comes from the raw scores, never from fused rank: the
-        // first candidate is always ranked first.
-        let isConfident = selected.contains { candidate in
-            let signals = candidate.signals
-            return signals.matchedAllTerms
-                || (signals.lexicalCoverage ?? 0) >= configuration.confidentLexicalCoverage
-                || (signals.cosineSimilarity ?? -1) >= configuration.confidentSemanticSimilarity
-        }
         return EvidenceSearchResult(
             evidence: evidence,
-            isLowConfidence: evidence.isEmpty || !isConfident,
+            isLowConfidence: evidence.isEmpty || !selected.contains(where: isConfident),
             rankedCandidates: ranked.map(traceItem)
         )
     }
@@ -263,15 +255,26 @@ actor HybridEvidenceRetriever {
     /// kinds are waiting further down: in a large index thousands of long
     /// mails and files outrank the one note that answers, and the model
     /// cites whatever comes first. The next bulk chunk waits as long as
-    /// taking it would leave too few slots for them; slots they cannot take
-    /// (budget, duplicates, per-document cap) go back to the waiting bulk
-    /// chunks in rank order. With nothing competitive waiting, nothing is
-    /// held back.
+    /// taking it would leave too few slots for them. Once one waits, only
+    /// competitive chunks pass it: a later mail, or a chunk of another kind
+    /// that does not match the question in its own right, waits behind it,
+    /// so a held slot never goes to a chunk that ranks lower and matches no
+    /// better. Slots the competitive chunks cannot take (budget, duplicates,
+    /// per-document cap) go to the waiting chunks in fused order, so they
+    /// end up where taking every chunk in order would have put them. With
+    /// nothing competitive waiting, nothing is held back.
+    ///
+    /// A bulk chunk that would be the selection's only confident one is
+    /// never held back: the slot it gives up may go to a chunk that is
+    /// competitive but not confident, and the evidence must not turn low
+    /// confidence because a share was kept.
     private func select(from ordered: [Candidate], limit: Int) -> [Candidate] {
         guard limit > 0 else { return [] }
         let bulkShare = max(1, Int((Double(limit) * configuration.bulkEvidenceShare).rounded(.up)))
         let competitive = ordered.indices.filter { !isBulk(ordered[$0]) && isCompetitive(ordered[$0]) }
         var selected = [(position: Int, candidate: Candidate)]()
+        // Every chunk later ones are compared with for near duplicates:
+        // chosen, dropped as a copy, or waiting.
         var represented = [(documentID: UUID, shingles: Set<Int>)]()
         var characters = 0
         var waiting = [Int]()
@@ -286,7 +289,8 @@ actor HybridEvidenceRetriever {
         // A quoted mail thread repeats the message it answers: the copy in
         // another document gives its slot to something new. A copy of a copy
         // is a copy too: dropped duplicates stay on the list the next
-        // candidates are compared with. Whichever copy ranks first: a reply
+        // candidates are compared with, and so do waiting chunks, which
+        // still rank where they rank. Whichever copy ranks first: a reply
         // that quotes a chosen message is a copy too when the quote is most
         // of it.
         func isDuplicate(_ candidate: Candidate, shingles own: Set<Int>) -> Bool {
@@ -309,9 +313,22 @@ actor HybridEvidenceRetriever {
             }
             return count
         }
-        func take(_ position: Int, shingles own: Set<Int>) {
+        // Whether the chunk at `position` waits for the competitive chunks
+        // further down instead of taking a slot now. Only a competitive
+        // chunk passes one that waits.
+        func waits(_ position: Int) -> Bool {
             let candidate = ordered[position]
-            represented.append((candidate.chunk.documentID, own))
+            let isBulk = isBulk(candidate)
+            if !isBulk, isCompetitive(candidate) { return false }
+            if !waiting.isEmpty { return true }
+            guard isBulk,
+                  selected.count(where: { self.isBulk($0.candidate) }) >= bulkShare,
+                  !isConfident(candidate) || selected.contains(where: { isConfident($0.candidate) })
+            else { return false }
+            return selected.count + 1 + competitiveWaiting(after: position) > limit
+        }
+        func take(_ position: Int) {
+            let candidate = ordered[position]
             selected.append((position, candidate))
             characters += excerpt(of: candidate.chunk).count
         }
@@ -319,33 +336,38 @@ actor HybridEvidenceRetriever {
         for (position, candidate) in ordered.enumerated() where selected.count < limit {
             guard fits(candidate) else { continue }
             let own = Self.shingles(of: candidate.chunk.text)
-            guard !isDuplicate(candidate, shingles: own) else {
-                represented.append((candidate.chunk.documentID, own))
-                continue
-            }
-            if isBulk(candidate),
-               selected.count(where: { isBulk($0.candidate) }) >= bulkShare,
-               selected.count + 1 + competitiveWaiting(after: position) > limit {
+            let duplicate = isDuplicate(candidate, shingles: own)
+            represented.append((candidate.chunk.documentID, own))
+            if duplicate { continue }
+            if waits(position) {
                 waiting.append(position)
                 continue
             }
-            take(position, shingles: own)
+            take(position)
         }
+        // Waiting chunks are in fused order and were no copy of anything
+        // ranked above them; whatever ranks below and copies them was
+        // dropped.
         for position in waiting where selected.count < limit {
-            let candidate = ordered[position]
-            guard fits(candidate) else { continue }
-            let own = Self.shingles(of: candidate.chunk.text)
-            guard !isDuplicate(candidate, shingles: own) else {
-                represented.append((candidate.chunk.documentID, own))
-                continue
-            }
-            take(position, shingles: own)
+            guard fits(ordered[position]) else { continue }
+            take(position)
         }
         return selected.sorted { $0.position < $1.position }.map(\.candidate)
     }
 
     private func isBulk(_ candidate: Candidate) -> Bool {
         configuration.bulkSourceKinds.contains(candidate.source.kind)
+    }
+
+    /// The evidence is not low confidence when a selected chunk matched
+    /// every keyword, a confident share of them, or a confident cosine.
+    /// Raw scores only, never fused rank: the first candidate is always
+    /// ranked first.
+    private func isConfident(_ candidate: Candidate) -> Bool {
+        let signals = candidate.signals
+        return signals.matchedAllTerms
+            || (signals.lexicalCoverage ?? 0) >= configuration.confidentLexicalCoverage
+            || (signals.cosineSimilarity ?? -1) >= configuration.confidentSemanticSimilarity
     }
 
     /// The candidate matches the question in its own right, on a raw score
@@ -369,7 +391,11 @@ actor HybridEvidenceRetriever {
     /// Strength: every keyword matched, then a confident keyword coverage
     /// or cosine (`confidentLexicalCoverage`, `confidentSemanticSimilarity`),
     /// then neither. Among confident chunks the higher coverage, then the
-    /// higher cosine leads; otherwise fused order stands.
+    /// higher cosine leads; otherwise fused order stands. Coverage is
+    /// compared first on purpose: a chunk holding most of the question's
+    /// own words (coverage 0.6, cosine 0.3) leads one only close in meaning
+    /// (coverage 0, cosine 0.9), since the words name what was asked and
+    /// a cosine only says the topic is near.
     private static func leadingWithStrongestChunk(
         _ ranked: [Candidate],
         configuration: RetrievalConfiguration

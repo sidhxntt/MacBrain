@@ -13,7 +13,7 @@ final class BulkEvidenceShareTests: XCTestCase {
     /// meaning than the note; the note still gets a slot, and the mails keep
     /// the rest.
     func testCompetitiveNoteGetsASlotAmongThousandsOfMatchingMails() async throws {
-        let fixture = try await Fixture.make(
+        let fixture = try await makeFixture(
             mailCount: Self.mailCount,
             mailText: { index, random in
                 "Garden party venue thread \(index). " + random.words(130)
@@ -49,7 +49,7 @@ final class BulkEvidenceShareTests: XCTestCase {
     /// A question answered by mail keeps every slot for mail when the other
     /// kinds only come near it.
     func testMailKeepsEverySlotWhenNothingElseIsCompetitive() async throws {
-        let fixture = try await Fixture.make(
+        let fixture = try await makeFixture(
             mailCount: Self.mailCount,
             mailText: { index, random in
                 "Garden party venue thread \(index). " + random.words(130)
@@ -68,9 +68,10 @@ final class BulkEvidenceShareTests: XCTestCase {
     }
 
     /// A slot held for a note that then does not fit the budget goes back to
-    /// the next mail.
+    /// the very mail held back for it. With room for the note the same
+    /// fixture gives it the slot, so the mail was held, not merely taken.
     func testHeldSlotReturnsToMailWhenTheNoteDoesNotFit() async throws {
-        let fixture = try await Fixture.make(
+        let fixture = try await makeFixture(
             mailCount: 400,
             mailText: { index, random in
                 "Garden party venue thread \(index). " + random.words(110)
@@ -80,20 +81,115 @@ final class BulkEvidenceShareTests: XCTestCase {
             kind: .appleNotes, title: "Long plan",
             chunks: [(String(repeating: "The celebration plan in detail. ", count: 80), 0.70)]
         )[0]
-        let configuration = RetrievalConfiguration(contextCharacterBudget: 5_000)
+        let tight = RetrievalConfiguration(contextCharacterBudget: 5_000)
+        var unshared = tight
+        unshared.bulkEvidenceShare = 1
 
-        let result = try await fixture.retriever(configuration).search("garden party venue")
+        let roomy = try await fixture.retriever(.init(contextCharacterBudget: 20_000)).search("garden party venue")
+        XCTAssertTrue(roomy.evidence.contains { $0.chunkID == long.id }, "With room, the held slot is the note's.")
+        XCTAssertEqual(roomy.evidence.count, 6)
+
+        let baseline = try await fixture.retriever(unshared).search("garden party venue")
+        let result = try await fixture.retriever(tight).search("garden party venue")
 
         XCTAssertFalse(result.evidence.contains { $0.chunkID == long.id })
         XCTAssertEqual(result.evidence.count, 6, "The mail held back for the note takes the slot it could not.")
+        XCTAssertEqual(
+            result.evidence.map(\.chunkID), baseline.evidence.map(\.chunkID),
+            "The sixth mail is the one held back, not a lower-ranked one."
+        )
+        XCTAssertEqual(
+            Array(result.evidence.prefix(5).map(\.chunkID)), Array(roomy.evidence.prefix(5).map(\.chunkID)),
+            "The five mails taken before the hold are the same in both."
+        )
         XCTAssertLessThanOrEqual(result.evidence.reduce(0) { $0 + $1.excerpt.count }, 5_000)
+    }
+
+    /// A weak note fused between the held mail and a competitive note does
+    /// not take the slot held for the competitive one: the competitive note
+    /// gets it, and the weak note never displaces a mail.
+    func testWeakChunkNeverTakesTheSlotHeldBackFromMail() async throws {
+        let fixture = try await makeFixture(
+            mailCount: 12,
+            mailText: { index, random in
+                "Garden party venue thread \(index). " + random.words(130)
+            }
+        )
+        let weak = try await fixture.insert(
+            kind: .appleNotes, title: "Groceries",
+            chunks: [("Saturday: buy oat milk and lemons on the way home.", 0.58)]
+        )[0]
+        let competitive = try await fixture.insert(
+            kind: .appleNotes, title: "Lake plan",
+            chunks: [("The celebration is at the boathouse on Lake Merritt; Priya has the keys.", 0.65)]
+        )[0]
+        let query = "garden party venue saturday"
+
+        let baseline = try await fixture.retriever(.init(bulkEvidenceShare: 1)).search(query)
+        let fused = baseline.rankedCandidates.map(\.chunkID)
+        let weakPlace = try XCTUnwrap(fused.firstIndex(of: weak.id))
+        let competitivePlace = try XCTUnwrap(fused.firstIndex(of: competitive.id))
+        XCTAssertGreaterThanOrEqual(weakPlace, 6, "The weak note ranks below the sixth mail.")
+        XCTAssertLessThan(weakPlace, competitivePlace, "The weak note ranks above the competitive one.")
+        XCTAssertTrue(baseline.evidence.allSatisfy { $0.sourceType == SourceConnectorKind.appleMail.rawValue })
+
+        let result = try await fixture.retriever().search(query)
+
+        XCTAssertEqual(result.evidence.count, 6)
+        XCTAssertFalse(result.evidence.contains { $0.chunkID == weak.id }, "The weak note takes no held slot.")
+        XCTAssertTrue(result.evidence.contains { $0.chunkID == competitive.id })
+        XCTAssertEqual(
+            Array(result.evidence.prefix(5).map(\.chunkID)), Array(baseline.evidence.prefix(5).map(\.chunkID)),
+            "Five mails keep their places; only the sixth gives way, to the competitive note."
+        )
+        XCTAssertFalse(result.isLowConfidence)
+    }
+
+    /// A mail held back is still compared with the chunks ranked below it:
+    /// a note that repeats part of it gives way, so the mail and its copy
+    /// never both take a slot.
+    func testCopyOfAHeldMailGivesWay() async throws {
+        let fixture = try await makeFixture(
+            mailCount: 12,
+            mailText: { index, random in
+                "Garden party venue thread \(index). " + random.words(110)
+            }
+        )
+        let unshared = try await fixture.retriever(.init(bulkEvidenceShare: 1)).search("garden party venue")
+        XCTAssertEqual(unshared.evidence.count, 6)
+        // With two competitive notes waiting, the fifth mail is the first
+        // one held back.
+        let heldMail = unshared.evidence[4]
+        let mailLength = unshared.evidence.map(\.excerpt.count).max() ?? 0
+        XCTAssertGreaterThan(mailLength, 400)
+        // The last 45 of its words: a copy of the mail, though the mail,
+        // which says more than twice as much, is no copy of it.
+        let quoted = heldMail.excerpt.split(separator: " ").suffix(45).joined(separator: " ")
+        let copy = try await fixture.insert(
+            kind: .appleNotes, title: "Pasted thread",
+            chunks: [(quoted, 0.68)]
+        )[0]
+        // Competitive, but too long for the budget once four mails are in.
+        let budget = 6 * mailLength + 200
+        let long = try await fixture.insert(
+            kind: .appleNotes, title: "Long plan",
+            chunks: [(String(repeating: "The celebration plan in detail. ", count: (budget - 4 * mailLength) / 30 + 10), 0.66)]
+        )[0]
+
+        let result = try await fixture.retriever(.init(contextCharacterBudget: budget)).search("garden party venue")
+
+        let ids = result.evidence.map(\.chunkID)
+        XCTAssertTrue(result.rankedCandidates.contains { $0.chunkID == copy.id })
+        XCTAssertFalse(ids.contains(long.id))
+        XCTAssertFalse(ids.contains(heldMail.chunkID) && ids.contains(copy.id), "The mail and its copy are not both chosen.")
+        XCTAssertEqual(ids, unshared.evidence.map(\.chunkID), "Neither note can take a slot, so the six mails stand.")
     }
 
     /// The chunk of a note that holds the answer leads it, even when another
     /// chunk of the note ranks higher by fusion (it shares one rare keyword
     /// and is in both lists), so it is the one that fits in the six.
     func testStrongestChunkOfADocumentTakesItsPlace() async throws {
-        let fixture = try await Fixture.make(
+        let fixture = try await makeFixture(
             mailCount: Self.mailCount,
             mailText: { index, random in
                 // The mails nearest in meaning share no keyword; the rest
@@ -121,9 +217,42 @@ final class BulkEvidenceShareTests: XCTestCase {
         XCTAssertEqual(noteEvidence, [holdsAnswer.id], "The chunk that holds the answer takes the note's place.")
     }
 
+    /// Within a document, a chunk holding most of the question's words
+    /// leads one only close in meaning, even when the close one is nearer
+    /// (cosine 0.90 against none) and fusion ranks it first.
+    func testKeywordCoverageLeadsCosineWithinADocument() async throws {
+        let fixture = try await makeFixture(mailCount: 0, mailText: { _, _ in "" })
+        let chunks = try await fixture.insert(
+            kind: .appleNotes, title: "Weekend",
+            chunks: [
+                ("We should book something by the lake soon.", 0.90),
+                ("Boathouse deposit paid in full on Monday.", 0.30),
+            ]
+        )
+        let (close, covering) = (chunks[0], chunks[1])
+
+        let result = try await fixture.retriever().search("boathouse deposit lake")
+
+        XCTAssertEqual(result.rankedCandidates.map(\.chunkID), [close.id, covering.id], "Fusion ranks the close chunk first.")
+        XCTAssertEqual(result.evidence.map(\.chunkID), [covering.id, close.id], "Coverage leads within the document.")
+    }
+
     // MARK: Fixture
 
+    /// A fixture whose database directory is removed after the test.
+    private func makeFixture(
+        mailCount: Int,
+        mailText: (Int, inout SeededWords) -> String
+    ) async throws -> Fixture {
+        let fixture = try await Fixture.make(mailCount: mailCount, mailText: mailText)
+        let directory = fixture.directory
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        return fixture
+    }
+
+
     private struct Fixture {
+        let directory: URL
         let database: NotchBrainDatabase
         let mail: StoredSource
         var others = [SourceConnectorKind: StoredSource]()
@@ -149,7 +278,7 @@ final class BulkEvidenceShareTests: XCTestCase {
                     chunks: [(text, cosine)], externalID: "message-\(index)"
                 )
             }
-            return Fixture(database: database, mail: mail)
+            return Fixture(directory: directory, database: database, mail: mail)
         }
 
         func retriever(_ configuration: RetrievalConfiguration = .init()) -> HybridEvidenceRetriever {

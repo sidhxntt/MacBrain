@@ -81,7 +81,9 @@ struct StructuredQueryRouter: Sendable {
 
         let status = kind == .reminders ? Self.reminderStatus(in: normalized) : nil
         let range = match.map { StructuredDateFilter(match: $0, timeZone: dateResolver.timeZone) }
-        guard range != nil || !people.isEmpty || status != nil || folder != nil else { return nil }
+        // "how many messages have I sent": what the user wrote is a filter.
+        let sentByMe = kind == .messages && normalized.containsAnyPhrase(Self.sentByMeCues)
+        guard range != nil || !people.isEmpty || status != nil || folder != nil || sentByMe else { return nil }
 
         // Anything left must be structure, not a topic.
         let residue = words.enumerated()
@@ -137,7 +139,7 @@ struct StructuredQueryRouter: Sendable {
             ))
         case .messages:
             // "messages to Riya", "how many messages did I send": the user's own.
-            let byMe = people["recipient"] != nil || normalized.containsAnyPhrase(Self.sentByMeCues)
+            let byMe = people["recipient"] != nil || sentByMe
             let person = people["person"] ?? people["recipient"]
             return .messages(MessageQuery(
                 person: person, range: range, byMe: byMe,

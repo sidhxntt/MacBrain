@@ -50,8 +50,8 @@ struct StructuredDocumentFilter: Equatable, Sendable {
     var order: StructuredOrder
     /// An integer metadata value to total over every match (`messageCount`).
     var sumKey: String?
-    /// Total the user's own messages (lines from "Me" in the text) instead
-    /// of `sumKey`. Needs each match's text.
+    /// Total the user's own messages (`myMessageMarker` in the text) instead
+    /// of `sumKey`. The database counts them in SQL over the matches only.
     var sumsMessagesByMe = false
 
     init(
@@ -101,7 +101,9 @@ struct StructuredDocumentFilter: Equatable, Sendable {
         return documents
     }
 
-    /// The total `sumKey` or `sumsMessagesByMe` asks for over `documents`.
+    /// The total `sumKey` or `sumsMessagesByMe` asks for over `documents`,
+    /// which for `sumsMessagesByMe` must hold their text (the in-memory
+    /// path; the database path uses `NotchBrainDatabase.messagesWrittenByMe`).
     func total(of documents: [ConnectorDocument]) -> Int? {
         if sumsMessagesByMe {
             return documents.reduce(0) { $0 + Self.messagesByMe(in: $1.text) }
@@ -109,12 +111,15 @@ struct StructuredDocumentFilter: Equatable, Sendable {
         return sumKey.map { key in documents.reduce(0) { $0 + (Int($1.metadata[key] ?? "") ?? 0) } }
     }
 
-    /// Lines of a conversation document the user wrote: `[HH:mm] Me: …`.
+    /// What marks a message the user wrote in a conversation document: its
+    /// line reads `[HH:mm] Me: …`. Both paths count occurrences of this
+    /// text, the database with `replace` in SQL, so they agree; a message
+    /// whose own text contains it would be counted too.
+    static let myMessageMarker = "] Me: "
+
+    /// Messages of a conversation document the user wrote.
     static func messagesByMe(in text: String) -> Int {
-        text.split(separator: "\n").reduce(0) { count, line in
-            guard line.hasPrefix("["), let close = line.firstIndex(of: "]") else { return count }
-            return line[line.index(after: close)...].hasPrefix(" Me: ") ? count + 1 : count
-        }
+        text.components(separatedBy: myMessageMarker).count - 1
     }
 
     /// Every metadata key the filter names. A key must be letters, digits or

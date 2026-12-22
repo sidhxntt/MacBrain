@@ -56,7 +56,7 @@ struct StructuredAnswerRenderer: Sendable {
         ].compactMap { $0 }.joined(separator: " ")
         return render(
             headline: headline(count: result.totalCount, noun: noun, qualifier: scope, verb: "I found"),
-            emptyLine: "I found no emails\(Self.prefixed(scope)).",
+            emptyLine: "I found no emails\(Self.prefixed(scope))\(lastSyncClause(result.coverage)).",
             documents: result.items.map(\.document),
             totalCount: result.totalCount,
             range: query.range,
@@ -80,7 +80,7 @@ struct StructuredAnswerRenderer: Sendable {
             .compactMap { $0 }.joined(separator: " ")
         return render(
             headline: headline(count: result.totalCount, noun: noun, qualifier: scope, verb: "I found"),
-            emptyLine: "I found no message conversations\(Self.prefixed(scope)).",
+            emptyLine: "I found no message conversations\(Self.prefixed(scope))\(lastSyncClause(result.coverage)).",
             documents: result.items.map(\.document),
             totalCount: result.totalCount,
             range: query.range,
@@ -251,7 +251,36 @@ struct StructuredAnswerRenderer: Sendable {
         if coverage.mayBeIncomplete {
             notes.append("A sync is still running, so the newest items may be missing.")
         }
+        if let limit = coverage.candidateLimitReached {
+            let count = Self.grouped(limit)
+            notes.append("More than \(count) items matched, so I read only the first \(count) and the count may be incomplete.")
+        }
         return notes
+    }
+
+    /// ", as of the last sync 2 hours ago": an empty Mail or Messages list
+    /// holds only up to the last sync, and new mail or texts keep arriving.
+    func lastSyncClause(_ coverage: StructuredCoverage) -> String {
+        guard let lastSync = coverage.lastSync else { return "" }
+        return ", as of the last sync \(elapsedText(since: lastSync))"
+    }
+
+    /// "a moment ago", "5 minutes ago", "1 hour ago", "3 days ago".
+    func elapsedText(since date: Date) -> String {
+        let minutes = Int(max(0, now.timeIntervalSince(date)) / 60)
+        if minutes < 1 { return "a moment ago" }
+        if minutes < 60 { return "\(minutes) \(minutes == 1 ? "minute" : "minutes") ago" }
+        let hours = minutes / 60
+        if hours < 24 { return "\(hours) \(hours == 1 ? "hour" : "hours") ago" }
+        let days = hours / 24
+        return "\(days) \(days == 1 ? "day" : "days") ago"
+    }
+
+    private static func grouped(_ number: Int) -> String {
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: "en_US")
+        formatter.numberStyle = .decimal
+        return formatter.string(from: NSNumber(value: number)) ?? String(number)
     }
 
     private func coveredSpan(_ indexed: DateInterval, kind: SourceConnectorKind) -> String {

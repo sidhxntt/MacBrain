@@ -845,24 +845,29 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
     }
 
     /// Every document of `sourceIDs` that passes the metadata conditions of
-    /// `filter` (not its `refinements`), in the filter's order, with an empty
-    /// text unless `includingText`. A typed operation refines, counts and
-    /// cuts this one list, so its count and its items come from one read.
-    /// At most `structuredCandidateLimit` rows.
+    /// `filter` (not its `refinements`), in the filter's order, with an
+    /// empty text: names and "written by me" are decided on metadata, and
+    /// only the documents a typed answer uses are read in full afterwards.
+    /// A typed operation refines, counts and cuts this one list, so its count
+    /// and its items come from one read.
+    ///
+    /// At most `limit` rows (never more than `structuredCandidateLimit`);
+    /// `reachedLimit` says more rows matched than were returned.
     func structuredCandidates(
         sourceIDs: Set<UUID>,
         matching filter: StructuredDocumentFilter,
-        includingText: Bool,
         limit: Int = structuredCandidateLimit
-    ) throws -> [StoredDocument] {
+    ) throws -> (documents: [StoredDocument], reachedLimit: Bool) {
         try ensureMigrated()
-        guard !sourceIDs.isEmpty else { return [] }
+        guard !sourceIDs.isEmpty else { return ([], false) }
+        let boundedLimit = min(max(limit, 1), Self.structuredCandidateLimit)
         let (whereSQL, whereBindings) = try structuredWhere(sourceIDs: sourceIDs, filter: filter)
         let (orderSQL, orderBindings) = filter.sqlOrdering()
+        // One row past the limit tells a cut list from a complete one.
         let rows = try connection.rows(
             """
             SELECT d.id AS id, d.source_id AS source_id, d.external_id AS external_id, d.title AS title,
-                   \(includingText ? "d.text" : "''") AS text, d.source_label AS source_label,
+                   d.source_label AS source_label,
                    d.content_hash AS content_hash, d.created_at AS created_at, d.modified_at AS modified_at,
                    d.is_deleted AS is_deleted, d.metadata AS metadata
             FROM documents d
@@ -870,17 +875,55 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
             ORDER BY \(orderSQL)
             LIMIT ?
             """,
-            whereBindings + orderBindings.map(SQLiteValue.text) + [.integer(min(max(limit, 1), Self.structuredCandidateLimit))]
+            whereBindings + orderBindings.map(SQLiteValue.text) + [.integer(boundedLimit + 1)]
         )
-        return try rows.map(StoredDocument.init(row:))
+        let decoder = JSONDecoder()
+        let documents = try rows.prefix(boundedLimit).map { try StoredDocument(candidateRow: $0, decoder: decoder) }
+        return (documents, rows.count > boundedLimit)
     }
 
     static let structuredCandidateLimit = 100_000
+
+    /// The user's own messages in the conversation documents with these IDs:
+    /// occurrences of `StructuredDocumentFilter.myMessageMarker`, counted
+    /// inside SQLite so no conversation text is loaded into memory.
+    func messagesWrittenByMe(ids: [UUID]) throws -> Int {
+        try ensureMigrated()
+        let marker = StructuredDocumentFilter.myMessageMarker
+        var total = 0
+        var start = 0
+        while start < ids.count {
+            let batch = Array(ids[start..<min(start + Self.idBatchSize, ids.count)])
+            start += batch.count
+            structuredTextReadObserver?(batch)
+            let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ",")
+            total += try connection.integer(
+                """
+                SELECT COALESCE(SUM((length(text) - length(replace(text, ?, ''))) / length(?)), 0)
+                FROM documents WHERE is_deleted = 0 AND id IN (\(placeholders))
+                """,
+                [.text(marker), .text(marker)] + batch.map { .text($0.uuidString) }
+            )
+        }
+        return total
+    }
+
+    private static let idBatchSize = 500
+
+    /// Called with the IDs of documents whose text a typed answer reads
+    /// (`documents(ids:)`, `messagesWrittenByMe(ids:)`). For tests that hold
+    /// a question to reading only the documents it matched.
+    private var structuredTextReadObserver: (@Sendable ([UUID]) -> Void)?
+
+    func observeStructuredTextReads(_ observer: (@Sendable ([UUID]) -> Void)?) {
+        structuredTextReadObserver = observer
+    }
 
     /// Live documents with these IDs, in the order given.
     func documents(ids: [UUID]) throws -> [StoredDocument] {
         try ensureMigrated()
         guard !ids.isEmpty else { return [] }
+        structuredTextReadObserver?(ids)
         let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
         let rows = try connection.rows(
             """
@@ -3277,6 +3320,22 @@ private extension ConnectorIndexHealth {
 private extension StoredDocument {
     var bindings: [SQLiteValue] {
         [.text(id.uuidString), .text(sourceID.uuidString), .text(externalID), .text(title), .text(text), .text(sourceLabel), .text(contentHash), createdAt.map { .double($0.timeIntervalSince1970) } ?? .null, modifiedAt.map { .double($0.timeIntervalSince1970) } ?? .null, .integer(isDeleted ? 1 : 0), .blob((try? JSONEncoder().encode(metadata)) ?? Data())]
+    }
+
+    /// A typed operation's candidate row: no text, and the stored content
+    /// hash instead of a new one, since tens of thousands are read at once.
+    init(candidateRow row: SQLiteRow, decoder: JSONDecoder) throws {
+        id = try row.uuid("id")
+        sourceID = try row.uuid("source_id")
+        externalID = try row.text("external_id")
+        title = try row.text("title")
+        text = ""
+        sourceLabel = try row.text("source_label")
+        contentHash = try row.text("content_hash")
+        createdAt = row.values["created_at"].flatMap { if case .double(let value) = $0 { Date(timeIntervalSince1970: value) } else { nil } }
+        modifiedAt = row.values["modified_at"].flatMap { if case .double(let value) = $0 { Date(timeIntervalSince1970: value) } else { nil } }
+        isDeleted = try row.integer("is_deleted") != 0
+        metadata = (try? decoder.decode([String: String].self, from: row.data("metadata"))) ?? [:]
     }
 
     init(row: SQLiteRow) throws {

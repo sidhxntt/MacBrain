@@ -232,7 +232,9 @@ struct ConnectorQueryService: Sendable {
                     return Answer(text: "", documents: [], fallbackScope: fallback)
                 }
                 if let outside = renderer.outsideCoverage(range, coverage: coverage, kind: kind) {
-                    return Answer(text: outside, documents: [])
+                    // Keep how a word was read ("… so I read it as the
+                    // month."): the period it names is what is outside.
+                    return Answer(text: (renderer.notes + [outside]).joined(separator: "\n\n"), documents: [])
                 }
             }
             renderer.notes += renderer.coverageNotes(range, coverage: coverage, kind: kind)

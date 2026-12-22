@@ -1,7 +1,9 @@
 import CryptoKit
 import Foundation
+import os
 
 actor LocalSourceRepository {
+    private static let logger = Logger(subsystem: "com.macbrain.app", category: "connector-query")
     private struct Snapshot: Codable {
         static let currentSchemaVersion = 2
 
@@ -58,11 +60,19 @@ actor LocalSourceRepository {
     /// while its sync was still in flight.
     private var removedRecordIDs = Set<UUID>()
 
-    init(fileURL: URL? = nil, database: NotchBrainDatabase? = nil) {
+    /// The most candidates one typed operation reads from the database.
+    private let structuredCandidateLimit: Int
+
+    init(
+        fileURL: URL? = nil,
+        database: NotchBrainDatabase? = nil,
+        structuredCandidateLimit: Int = NotchBrainDatabase.structuredCandidateLimit
+    ) {
         let defaultURL = Self.defaultFileURL()
         let resolvedURL = fileURL ?? defaultURL
         let loadedSnapshot = Self.load(from: resolvedURL)
         self.fileURL = resolvedURL
+        self.structuredCandidateLimit = structuredCandidateLimit
         self.database = database ?? (fileURL == nil ? try? NotchBrainDatabase() : nil)
 
         if loadedSnapshot.schemaVersion < 1 {
@@ -429,18 +439,27 @@ actor LocalSourceRepository {
 
         let result: StructuredQueryResult<ConnectorDocument>
         do {
-            // One list of candidates gives both the count and the items.
+            // One list of candidates, read without text, gives both the count
+            // and the items; names and "written by me" are metadata.
             let matches: [ConnectorDocument]
-            var items: [ConnectorDocument]
+            let items: [ConnectorDocument]
+            let totalMessages: Int?
+            var reachedLimit = false
             if let database {
                 let candidates = try await database.structuredCandidates(
-                    sourceIDs: eligibleIDs, matching: filter, includingText: filter.sumsMessagesByMe
-                ).map(ConnectorDocument.init)
-                matches = filter.refine(candidates)
+                    sourceIDs: eligibleIDs, matching: filter, limit: structuredCandidateLimit
+                )
+                reachedLimit = candidates.reachedLimit
+                matches = filter.refine(candidates.documents.map {
+                    ConnectorDocument(candidate: $0, contentHash: $0.contentHash)
+                })
                 let shown = Array(matches.prefix(boundedLimit))
-                items = filter.sumsMessagesByMe
-                    ? shown
-                    : try await database.documents(ids: shown.map(\.id)).map(ConnectorDocument.init)
+                items = try await database.documents(ids: shown.map(\.id)).map(ConnectorDocument.init)
+                // The user's own messages are counted in SQL, over the
+                // matching conversations only.
+                totalMessages = filter.sumsMessagesByMe
+                    ? try await database.messagesWrittenByMe(ids: matches.map(\.id))
+                    : filter.total(of: matches)
             } else {
                 let eligible = snapshot.documents.filter { eligibleIDs.contains($0.connectorID) }
                 let externalIDs = Dictionary(grouping: eligible, by: \.connectorID)
@@ -449,15 +468,24 @@ actor LocalSourceRepository {
                     filter.matches(document, externalIDs: externalIDs[document.connectorID] ?? [])
                 }))
                 items = Array(matches.prefix(boundedLimit))
+                totalMessages = filter.total(of: matches)
+            }
+            var coverage = try await coverage(
+                kind: kind, records: eligibleRecords, health: verifiedHealth, now: now
+            )
+            if reachedLimit {
+                // Counts only: never a name, a title or a date.
+                Self.logger.notice(
+                    "structured_candidates_capped kind=\(kind.rawValue, privacy: .public) limit=\(self.structuredCandidateLimit, privacy: .public)"
+                )
+                coverage.candidateLimitReached = structuredCandidateLimit
             }
             result = StructuredQueryResult(
                 items: items,
                 totalCount: matches.count,
-                totalMessages: filter.total(of: matches),
+                totalMessages: totalMessages,
                 capturedAt: now,
-                coverage: try await coverage(
-                    kind: kind, records: eligibleRecords, health: verifiedHealth, now: now
-                )
+                coverage: coverage
             )
         } catch {
             return .failed(error.localizedDescription)
@@ -491,6 +519,7 @@ actor LocalSourceRepository {
     ) async throws -> StructuredCoverage {
         var coverage = StructuredCoverage()
         coverage.mayBeIncomplete = records.contains { $0.status == .syncing }
+        coverage.lastSync = records.compactMap { $0.lastSuccessfulSync ?? health[$0.id]?.lastSuccessfulSync }.min()
         switch kind {
         case .calendar:
             let window = CalendarSyncWindow()
@@ -521,8 +550,8 @@ actor LocalSourceRepository {
                 let first: ConnectorDocument?
                 if let database {
                     first = try await database.structuredCandidates(
-                        sourceIDs: Set(records.map(\.id)), matching: oldest, includingText: false, limit: 1
-                    ).first.map(ConnectorDocument.init)
+                        sourceIDs: Set(records.map(\.id)), matching: oldest, limit: 1
+                    ).documents.first.map(ConnectorDocument.init)
                 } else {
                     first = oldest.sorted(snapshot.documents.filter { document in
                         records.contains { $0.id == document.connectorID }
@@ -1508,6 +1537,22 @@ private extension StoredDocument {
 }
 
 private extension ConnectorDocument {
+    /// A typed operation's candidate, read without its text: it keeps the
+    /// stored content hash rather than hashing again, which over tens of
+    /// thousands of candidates costs more than the read.
+    init(candidate document: StoredDocument, contentHash: String) {
+        id = document.id
+        connectorID = document.sourceID
+        externalID = document.externalID
+        title = document.title
+        text = document.text
+        sourceLabel = document.sourceLabel
+        createdAt = document.createdAt
+        modifiedAt = document.modifiedAt
+        metadata = document.metadata
+        self.contentHash = contentHash
+    }
+
     init(_ document: StoredDocument) {
         self.init(
             id: document.id,

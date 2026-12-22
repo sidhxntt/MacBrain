@@ -232,6 +232,12 @@ struct StructuredCoverage: Equatable, Sendable {
     var recurringDetail: DateInterval?
     /// A sync is under way, so recent items may still be missing.
     var mayBeIncomplete = false
+    /// The oldest of the sources' last successful syncs: an empty answer is
+    /// only known to hold up to then.
+    var lastSync: Date?
+    /// Set to the candidate limit when more items matched the date and
+    /// status conditions than were read, so the count may be incomplete.
+    var candidateLimitReached: Int?
 }
 
 /// What a typed operation found: the first `items` in the requested order

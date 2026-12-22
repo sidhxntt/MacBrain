@@ -259,7 +259,7 @@ struct StreamingChatResponder: ChatResponder {
                     } else if evidenceScope != nil {
                         // Meaning-based search needs the model runtime; keyword
                         // search found nothing in the named sources.
-                        let response = Self.noEvidenceMessage(semanticIncomplete: false)
+                        let response = Self.noEvidenceMessage(scope: evidenceScope, semanticIncomplete: false)
                         continuation.yield(response)
                         trace.emit(terminal: "local-no-evidence", answer: response)
                         continuation.finish()
@@ -377,8 +377,8 @@ struct StreamingChatResponder: ChatResponder {
                             // everywhere; or a lookup about the user that nothing
                             // matched: never answered from general knowledge.
                             let response = evidenceScope != nil
-                                ? Self.noEvidenceMessage(semanticIncomplete: coverageIncomplete)
-                                : searchIncomplete ? Self.personalQuestionWhileIndexingMessage : Self.personalQuestionNotFoundMessage
+                                ? Self.noEvidenceMessage(scope: evidenceScope, semanticIncomplete: coverageIncomplete)
+                                : Self.noEvidenceMessage(scope: nil, semanticIncomplete: searchIncomplete)
                             continuation.yield(response)
                             trace.emit(terminal: "local-no-evidence", answer: response)
                             continuation.finish()
@@ -395,8 +395,7 @@ struct StreamingChatResponder: ChatResponder {
                         if retrieval.evidence.isEmpty, stage.asksSomethingOfRecords {
                             // The question is about the user's own records and
                             // none passed: never a general answer.
-                            let response = searchIncomplete
-                                ? Self.personalQuestionWhileIndexingMessage : Self.personalQuestionNotFoundMessage
+                            let response = Self.noEvidenceMessage(scope: nil, semanticIncomplete: searchIncomplete)
                             continuation.yield(response)
                             trace.emit(terminal: "local-no-evidence", answer: response)
                             continuation.finish()
@@ -411,10 +410,11 @@ struct StreamingChatResponder: ChatResponder {
                     }
                 }
 
+                let systemProfile = systemProfileProvider.currentProfile()
                 let parts = Self.promptParts(
                     request: request,
                     retrieval: retrieval,
-                    systemProfile: systemProfileProvider.currentProfile()
+                    systemProfile: systemProfile
                 )
                 await forward(
                     model: selectedModel,
@@ -422,6 +422,7 @@ struct StreamingChatResponder: ChatResponder {
                     to: continuation,
                     request: request,
                     scope: evidenceScope,
+                    timeZone: systemProfile.timeZone,
                     startedAt: requestStartedAt,
                     trace: trace
                 )
@@ -847,10 +848,30 @@ struct StreamingChatResponder: ChatResponder {
         return (kept, EvidenceAcceptance(accepted: false, reason: "semantic match does not name the person asked about"))
     }
 
-    /// The reply when a question named sources and nothing in them matched.
+    /// The reply when a question named sources and nothing in them matched,
+    /// without naming them.
     static func noEvidenceMessage(semanticIncomplete: Bool) -> String {
         semanticIncomplete ? scopedNoEvidenceWhileIndexingMessage : scopedNoEvidenceMessage
     }
+
+    /// The one reply, made without the model, to a question about the
+    /// user's own data that no accepted evidence answers (handoff 9.2): a
+    /// question limited to named sources, which it names ("I couldn't find
+    /// matching material in Apple Notes."), or a lookup in the user's own
+    /// records. Every form is refused by `ResponseCachePolicy.mayStore`.
+    ///
+    /// - Parameter semanticIncomplete: Meaning-based search could not yet
+    ///   see every item it would have searched: the reply says so.
+    static func noEvidenceMessage(scope: Set<SourceConnectorKind>?, semanticIncomplete: Bool) -> String {
+        guard let scope else {
+            return semanticIncomplete ? personalQuestionWhileIndexingMessage : personalQuestionNotFoundMessage
+        }
+        let message = "\(scopedNoEvidenceOpening) \(NotFoundSentinel.place(for: scope))."
+        return semanticIncomplete ? message + " " + indexStillPreparingNote : message
+    }
+
+    /// How every scoped no-evidence reply opens.
+    static let scopedNoEvidenceOpening = "I couldn't find matching material in"
 
     /// `scopedNoEvidenceMessage` while meaning-based search could not yet
     /// see every item in the named sources.
@@ -888,12 +909,19 @@ struct StreamingChatResponder: ChatResponder {
     /// records. Should the model still find it too long, the request is
     /// retried once with the smaller prompt `PromptBudgetPolicy.shrinking`
     /// gives; a second refusal fails the request.
+    ///
+    /// A grounded answer is held back and checked: it must cite, and each
+    /// cited sentence must say only what its blocks say
+    /// (`CitationSupportCheck`). A cited answer that fails the support check
+    /// is asked for again, once, with an instruction naming what was wrong;
+    /// when that fails too the raw evidence is shown instead.
     private func forward(
         model: String,
         parts: PromptParts,
         to continuation: AsyncThrowingStream<String, Error>.Continuation,
         request: ChatRequest,
         scope: Set<SourceConnectorKind>? = nil,
+        timeZone: TimeZone,
         startedAt: ContinuousClock.Instant,
         trace: RetrievalTraceRecorder
     ) async {
@@ -901,38 +929,23 @@ struct StreamingChatResponder: ChatResponder {
         var assembly = budget.assemble(parts)
         var answer = ""
         var completion = ChatCompletion.unknown
+        var support: CitationSupportTrace?
         do {
             var hasRetried = false
             while true {
                 answer = ""
                 completion = .unknown
-                request.activity?.report(.writing)
-                // Loading the model and reading a long prompt can take tens of
-                // seconds before the first token; the caller hears that the
-                // request is alive meanwhile.
-                let heartbeat = Self.heartbeat(request.activity, every: firstTokenHeartbeat)
                 do {
-                    for try await event in provider.streamChatEvents(model: model, messages: assembly.messages) {
-                        try Task.checkCancellation()
-                        switch event {
-                        case .token(let token):
-                            heartbeat?.cancel()
-                            answer.append(token)
-                            if assembly.evidence.isEmpty {
-                                continuation.yield(token)
-                            } else {
-                                // A grounded answer is held back until it can
-                                // be checked; the caller still learns it is
-                                // coming.
-                                request.activity?.report(.writing)
-                            }
-                        case .finished(let finished):
-                            completion = finished
-                        }
-                    }
-                    heartbeat?.cancel()
+                    try await generate(
+                        model: model,
+                        messages: assembly.messages,
+                        holdsBack: !assembly.evidence.isEmpty,
+                        answer: &answer,
+                        completion: &completion,
+                        to: continuation,
+                        request: request
+                    )
                 } catch let error as OllamaClientError where error.isContextOverflow && answer.isEmpty && !hasRetried {
-                    heartbeat?.cancel()
                     hasRetried = true
                     guard let smaller = budget.shrinking(
                         assembly,
@@ -944,9 +957,6 @@ struct StreamingChatResponder: ChatResponder {
                     )
                     assembly = smaller
                     continue
-                } catch {
-                    heartbeat?.cancel()
-                    throw error
                 }
                 // A held-back answer that ran into the end of the context
                 // window (the prompt was longer than estimated) is asked
@@ -972,17 +982,47 @@ struct StreamingChatResponder: ChatResponder {
             var returnedAnswer = answer
             if !evidence.isEmpty {
                 request.activity?.report(.checking)
-                // The model's own text reaches the caller only as a cited
-                // answer. Its "not found" signal becomes a fixed reply, and
-                // anything else uncited becomes the raw evidence.
-                let isCited = CitationValidator.hasValidCitation(in: answer, evidence: evidence)
-                let isComplete = !Self.requiresEveryLabeledFact(request.question)
-                    || Self.includesEveryLabeledFact(answer, evidence: evidence)
-                if NotFoundSentinel.isReply(answer, isCited: isCited) {
+                let checker = CitationSupportCheck(timeZone: timeZone)
+                var verdict = Self.verdict(on: answer, evidence: evidence, question: request.question, checker: checker)
+                if case .unsupported(let failed) = verdict {
+                    support = CitationSupportTrace(first: .init(failed), retried: true)
+                    Self.logSupport(failed, outcome: "retry")
+                    let corrected = Self.correcting(
+                        assembly.messages,
+                        with: CitationSupportCheck.correction(for: failed, citationIDs: evidence.map(\.citationID))
+                    )
+                    var retryAnswer = ""
+                    var retryCompletion = ChatCompletion.unknown
+                    do {
+                        try await generate(
+                            model: model,
+                            messages: corrected,
+                            holdsBack: true,
+                            answer: &retryAnswer,
+                            completion: &retryCompletion,
+                            to: continuation,
+                            request: request
+                        )
+                        request.activity?.report(.checking)
+                        answer = retryAnswer
+                        completion = retryCompletion
+                        verdict = Self.verdict(on: answer, evidence: evidence, question: request.question, checker: checker)
+                        support?.retry = verdict.support.map(CitationSupportTrace.Attempt.init)
+                    } catch let error as OllamaClientError where error.isContextOverflow {
+                        // The corrective request did not fit: the first
+                        // answer's verdict stands.
+                        Self.logger.notice("stage=citation-support outcome=retry-overflow")
+                    }
+                    if case .unsupported(let again) = verdict { Self.logSupport(again, outcome: "fallback") }
+                } else if let result = verdict.support {
+                    support = CitationSupportTrace(first: .init(result))
+                }
+                switch verdict {
+                case .notFound:
                     returnedAnswer = NotFoundSentinel.reply(evidence: evidence, scope: scope)
                     continuation.yield(returnedAnswer)
                     terminal = "local-not-found"
-                } else if isCited, isComplete {
+                case .accepted:
                     returnedAnswer = NotFoundSentinel.redacting(answer)
                         + (completion.wasCut ? Self.cutAnswerNote : "")
                     continuation.yield(returnedAnswer)
@@ -991,7 +1031,7 @@ struct StreamingChatResponder: ChatResponder {
                         continuation.yield("\n\n" + sources)
                         returnedAnswer += "\n\n" + sources
                     }
-                } else {
+                case .unsupported, .rejected:
                     returnedAnswer = Self.directEvidenceFallback(evidence)
                     continuation.yield(returnedAnswer)
                     terminal = "citation-fallback"
@@ -1002,20 +1042,108 @@ struct StreamingChatResponder: ChatResponder {
                 returnedAnswer += Self.cutAnswerNote
             }
             Self.recordGrounding(of: returnedAnswer, evidence: evidence, in: request)
-            trace.emit(terminal: terminal, answer: returnedAnswer, evidence: evidence)
+            trace.emit(terminal: terminal, answer: returnedAnswer, evidence: evidence, citationSupport: support)
             continuation.finish()
             Self.logTerminal(terminal == "local-not-found" ? terminal : "ready", startedAt: startedAt)
         } catch is CancellationError {
-            trace.emit(terminal: "cancelled", answer: answer, evidence: assembly.evidence)
+            trace.emit(terminal: "cancelled", answer: answer, evidence: assembly.evidence, citationSupport: support)
             continuation.finish(throwing: OllamaClientError.cancelled)
             Self.logTerminal("cancelled", startedAt: startedAt)
         } catch {
-            trace.emit(terminal: "failed", answer: answer, evidence: assembly.evidence)
+            trace.emit(terminal: "failed", answer: answer, evidence: assembly.evidence, citationSupport: support)
             continuation.finish(throwing: error)
             Self.logTerminal("failed", startedAt: startedAt)
         }
     }
 
+    /// Streams one model reply into `answer`. A reply with no evidence
+    /// reaches the caller token by token; a grounded one (`holdsBack`) is
+    /// held back until it is checked, and the caller only hears that it is
+    /// being written.
+    private func generate(
+        model: String,
+        messages: [InferenceChatMessage],
+        holdsBack: Bool,
+        answer: inout String,
+        completion: inout ChatCompletion,
+        to continuation: AsyncThrowingStream<String, Error>.Continuation,
+        request: ChatRequest
+    ) async throws {
+        request.activity?.report(.writing)
+        // Loading the model and reading a long prompt can take tens of
+        // seconds before the first token; the caller hears that the
+        // request is alive meanwhile.
+        let heartbeat = Self.heartbeat(request.activity, every: firstTokenHeartbeat)
+        defer { heartbeat?.cancel() }
+        for try await event in provider.streamChatEvents(model: model, messages: messages) {
+            try Task.checkCancellation()
+            switch event {
+            case .token(let token):
+                heartbeat?.cancel()
+                answer.append(token)
+                if holdsBack {
+                    request.activity?.report(.writing)
+                } else {
+                    continuation.yield(token)
+                }
+            case .finished(let finished):
+                completion = finished
+            }
+        }
+    }
+
+    /// What a grounded model reply is worth showing as.
+    private enum AnswerVerdict {
+        /// The model's "not found" signal.
+        case notFound
+        /// Cited, complete and supported.
+        case accepted(CitationSupportCheck.Result)
+        /// Cited, but a cited sentence says what its blocks do not, or cites
+        /// an ID no block has: worth one corrective request.
+        case unsupported(CitationSupportCheck.Result)
+        /// Uncited, or missing a labelled fact the question asked for.
+        case rejected
+
+        var support: CitationSupportCheck.Result? {
+            switch self {
+            case .accepted(let result), .unsupported(let result): result
+            case .notFound, .rejected: nil
+            }
+        }
+    }
+
+    private static func verdict(
+        on answer: String,
+        evidence: [RetrievalEvidence],
+        question: String,
+        checker: CitationSupportCheck
+    ) -> AnswerVerdict {
+        // The model's own text reaches the caller only as a cited answer.
+        // Its "not found" signal becomes a fixed reply, and anything else
+        // uncited becomes the raw evidence.
+        let isCited = CitationValidator.hasValidCitation(in: answer, evidence: evidence)
+        if NotFoundSentinel.isReply(answer, isCited: isCited) { return .notFound }
+        guard !CitationValidator.citationIDs(in: answer).isEmpty else { return .rejected }
+        let support = checker.check(answer, evidence: evidence)
+        guard support.isSupported, isCited else { return .unsupported(support) }
+        let isComplete = !requiresEveryLabeledFact(question) || includesEveryLabeledFact(answer, evidence: evidence)
+        return isComplete ? .accepted(support) : .rejected
+    }
+
+    /// `messages` with `correction` after the question, for the one
+    /// corrective request a grounded answer may get.
+    private static func correcting(_ messages: [InferenceChatMessage], with correction: String) -> [InferenceChatMessage] {
+        guard let last = messages.last, last.role == .user else { return messages + [.user(correction)] }
+        return messages.dropLast() + [.user(last.content + "\n\n" + correction)]
+    }
+
+    /// Counts and claim kinds only: never a claim, which is answer text.
+    private static func logSupport(_ result: CitationSupportCheck.Result, outcome: String) {
+        let kinds = Set(result.unsupported.map(\.kind.rawValue)).sorted().joined(separator: ",")
+        logger.notice(
+            "stage=citation-support outcome=\(outcome, privacy: .public) cited_sentences=\(result.citedSentences, privacy: .public) supported_sentences=\(result.supportedSentences, privacy: .public) unsupported_claims=\(result.unsupported.count, privacy: .public) unknown_ids=\(result.unknownCitationIDs.count, privacy: .public) kinds=\(kinds, privacy: .public)"
+        )
+    }
     /// Ends an answer the model stopped before finishing it.
     static let cutAnswerNote =
         "\n\n_This answer was cut short: the local model reached its length limit._"
@@ -1147,9 +1275,17 @@ struct StreamingChatResponder: ChatResponder {
         // Earlier answers built from local sources stay out of a prompt that
         // has no local evidence of its own, so a general question never sees
         // source content through the history.
-        let eligibleHistory = retrieval.evidence.isEmpty
+        // An earlier answer's citation IDs named that turn's source blocks:
+        // the model sees the answer without them, so it cannot copy one
+        // into this answer (handoff 9.1).
+        let eligibleHistory = (retrieval.evidence.isEmpty
             ? request.conversation.filter { $0.groundingSourceIDs.isEmpty }
             : request.conversation
+        ).map { message in
+            message.role == .assistant
+                ? message.replacingText(with: CitationValidator.removingCitationMarkers(from: message.text))
+                : message
+        }
         let formatter = EvidencePromptFormatter(timeZone: systemProfile.timeZone)
         let citationIDs = Set(retrieval.evidence.map(\.citationID))
         return PromptParts(
@@ -1325,9 +1461,10 @@ struct StreamingChatResponder: ChatResponder {
         logger.info("terminal=\(category, privacy: .public) duration=\(elapsed, privacy: .public)")
     }
 
-    /// The `local-no-evidence` reply: a scoped question with no evidence.
+    /// The `local-no-evidence` reply to a scoped question with no evidence,
+    /// when its sources are not named (more than three of them).
     static let scopedNoEvidenceMessage =
-        "I couldn't find matching material in the selected connected sources."
+        scopedNoEvidenceOpening + " the selected connected sources."
 
     /// How the raw-evidence fallback (`citation-fallback`,
     /// `lexical-fallback`) opens.

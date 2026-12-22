@@ -66,7 +66,8 @@ enum NotFoundSentinel {
         return closest.isEmpty ? sentence : "\(sentence)\n\n\(closest)"
     }
 
-    private static func place(for scope: Set<SourceConnectorKind>?) -> String {
+    /// How a reply names the sources a question was limited to.
+    static func place(for scope: Set<SourceConnectorKind>?) -> String {
         let names = (scope ?? []).map(\.displayName).sorted()
         switch names.count {
         case 0: return "your connected sources"

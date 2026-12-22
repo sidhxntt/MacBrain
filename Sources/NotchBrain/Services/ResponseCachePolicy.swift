@@ -176,6 +176,8 @@ enum ResponseCachePolicy {
         // reply may be replayed once indexing finishes.
         StreamingChatResponder.scopedNoEvidenceMessage,
         StreamingChatResponder.scopedNoEvidenceWhileIndexingMessage,
+        // The same reply naming the sources ("… in Apple Notes.").
+        StreamingChatResponder.scopedNoEvidenceOpening,
         StreamingChatResponder.personalQuestionWhileIndexingMessage,
         // A lookup about the user that nothing matched: the item may be
         // indexed later.

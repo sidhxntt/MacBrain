@@ -180,15 +180,17 @@ final class NotFoundReplyTests: XCTestCase {
     }
 
     func testCitedAnswerThatUsesTheTokenForOneDetailIsShownWithoutIt() async throws {
+        // The cited sentence claims nothing every block does not hold, so
+        // the support check passes whichever block ranks first.
         let fixture = try await makeFixture(answers: [
-            "Harbor Plumbing quoted 480 dollars for the kitchen sink [S1]. The roof repair price is NOT_IN_SOURCES.",
+            "Harbor Plumbing worked on the kitchen sink [S1]. The roof repair price is NOT_IN_SOURCES.",
         ])
 
         let answer = try await fixture.ask("What did Harbor Plumbing charge for the sink and for the roof repair?")
 
         XCTAssertEqual(fixture.traces.last?.terminal, "ready")
         XCTAssertTrue(answer.hasPrefix(
-            "Harbor Plumbing quoted 480 dollars for the kitchen sink [S1]. The roof repair price is not found in the connected sources.\n\n### Sources\n- [S1]"
+            "Harbor Plumbing worked on the kitchen sink [S1]. The roof repair price is not found in the connected sources.\n\n### Sources\n- [S1]"
         ))
         XCTAssertFalse(answer.contains(NotFoundSentinel.token))
     }
@@ -224,7 +226,10 @@ final class NotFoundReplyTests: XCTestCase {
         _ = try await fixture.ask("What did he quote for the kitchen sink?", history: history)
 
         let sent = fixture.provider.lastMessages
-        XCTAssertTrue(sent.contains(.assistant(first)), "History carries the fixed reply.")
+        XCTAssertTrue(
+            sent.contains(.assistant(CitationValidator.removingCitationMarkers(from: first))),
+            "History carries the fixed reply, without its citation markers."
+        )
         XCTAssertFalse(
             sent.dropFirst().contains { $0.content.contains(NotFoundSentinel.token) },
             "Only the instructions name the token."

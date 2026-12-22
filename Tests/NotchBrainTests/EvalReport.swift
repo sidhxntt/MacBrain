@@ -46,6 +46,11 @@ struct EvalSummaryRow: Codable, Equatable, Sendable {
     /// Questions where vector search contributed at least one candidate, out
     /// of those for which a semantic step ran.
     let semantic: EvalRatio
+    /// Questions whose model answer had every cited sentence backed by its
+    /// blocks the first time, out of those whose answer was checked.
+    let citationSupported: EvalRatio
+    /// The same for the answer shown, after a corrective request.
+    let citationSupportedFinal: EvalRatio
 
     init(group: String, scores: [EvalQuestionScore]) {
         self.group = group
@@ -64,6 +69,8 @@ struct EvalSummaryRow: Codable, Equatable, Sendable {
         fallbacks = scores.filter(\.fallback).count
         leakFailures = scores.filter { $0.leaked == true }.count
         semantic = EvalRatio(scores.map(\.semantic))
+        citationSupported = EvalRatio(scores.map { $0.citationSupport?.firstSupported })
+        citationSupportedFinal = EvalRatio(scores.map { $0.citationSupport?.finalSupported })
     }
 
     var renderedMeanReciprocalRank: String {
@@ -140,14 +147,15 @@ enum EvalReportRenderer {
 
     static func summaryTable(_ rows: [EvalSummaryRow]) -> String {
         let header = [
-            "| Group | n | hit@6 | hit@16 | MRR | Evidence hit | Answer correct | Answer correct (model) | Fallback | Leak failures | Semantic |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| Group | n | hit@6 | hit@16 | MRR | Evidence hit | Answer correct | Answer correct (model) | Fallback | Leak failures | Semantic | Citation supported |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
         let body = rows.map { row in
             "| \(row.group) | \(row.n) | \(row.hitAt6.rendered) | \(row.hitAt16.rendered) | "
                 + "\(row.renderedMeanReciprocalRank) | \(row.evidenceHit.rendered) | "
                 + "\(row.answerCorrect.rendered) | \(row.answerCorrectModel.rendered) | "
-                + "\(row.fallbacks) | \(row.leakFailures) | \(row.semantic.rendered) |"
+                + "\(row.fallbacks) | \(row.leakFailures) | \(row.semantic.rendered) | "
+                + "\(row.citationSupported.rendered) |"
         }
         return (header + body).joined(separator: "\n")
     }
@@ -239,7 +247,7 @@ enum EvalReportRenderer {
         - Questions run: \(report.questions.count)
         - Questions skipped: \(report.skipped.count)\(skippedDetail.isEmpty ? "" : " (\(skippedDetail))")
 
-        hit@6, hit@16 and MRR count only questions with an `expectedItemTitle` for which retrieval ran; evidence hit and the citation check count every question with an `expectedItemTitle`. "Answer correct (model)" counts a raw-evidence fallback as wrong. "Semantic" counts questions where vector search contributed at least one candidate, out of those for which a semantic step ran. Per-question metrics are in the sibling `.json`.
+        hit@6, hit@16 and MRR count only questions with an `expectedItemTitle` for which retrieval ran; evidence hit and the citation check count every question with an `expectedItemTitle`. "Answer correct (model)" counts a raw-evidence fallback as wrong. "Semantic" counts questions where vector search contributed at least one candidate, out of those for which a semantic step ran. "Citation supported" counts model answers whose every cited sentence its blocks backed the first time, out of those checked. Per-question metrics are in the sibling `.json`.
 
         \(summaryTables(report))
 

@@ -77,7 +77,7 @@ struct HybridRetrievalResponderTests {
 
         let trace = try #require(fixture.traces.last)
         #expect(trace.terminal == "local-no-evidence")
-        #expect(answer.hasPrefix("I couldn't find matching material in the selected connected sources."))
+        #expect(answer.hasPrefix("I couldn't find matching material in Apple Notes."))
         #expect(answer.contains("still being prepared"))
         #expect(trace.gate?.semanticCoverageIncomplete == true)
     }

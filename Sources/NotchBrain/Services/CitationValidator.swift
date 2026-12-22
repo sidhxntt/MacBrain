@@ -33,6 +33,18 @@ enum CitationValidator {
         return "\(heading)\n" + evidence.map(render).joined(separator: "\n") + "\n\n"
     }
 
+    /// `text` without its citation markers (`[S1]`, `[S1](link)`), for an
+    /// earlier answer sent back to the model as history: its IDs named that
+    /// turn's source blocks, and copied into this turn's answer they would
+    /// cite a different block, or none.
+    static func removingCitationMarkers(from text: String) -> String {
+        text.replacingOccurrences(
+            of: #" ?"# + CitationSupportCheck.markerPattern,
+            with: "",
+            options: .regularExpression
+        )
+    }
+
     static func citationIDs(in text: String) -> Set<String> {
         let pattern = #"\[([A-Za-z]\d+)\]"#
         guard let expression = try? NSRegularExpression(pattern: pattern) else { return [] }

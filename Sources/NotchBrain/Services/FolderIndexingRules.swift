@@ -68,6 +68,12 @@ struct FolderIndexingRules: Sendable, Equatable {
     /// agents keep their checkouts) that is verifiably another copy of a
     /// repository the scan also reads. See `LocalFileIndexer.isDuplicateWorktree`.
     var excludesDuplicateGitWorktrees = true
+    /// Skips every path Git reports as ignored in a work tree the scan enters
+    /// (`.gitignore` at every level, `.git/info/exclude` and the global
+    /// `core.excludesfile`). Ignored files are build output, local data and,
+    /// often, secrets such as `.env`. When Git is missing or fails, the scan
+    /// keeps every file, as without this rule. See `GitIgnoredPaths`.
+    var respectGitIgnore = true
 
     static let standard = FolderIndexingRules(
         excludedDirectoryNames: [
@@ -232,6 +238,9 @@ enum FolderScanExclusionReason: String, Codable, CaseIterable, Sendable {
     /// A linked Git worktree of a repository inside the same folder, skipped
     /// unlisted. Counted per worktree.
     case duplicateWorktree
+    /// A file or folder Git ignores in its work tree. A folder is skipped
+    /// unlisted and counted once.
+    case gitIgnored
     /// Not left out: indexed up to the per-file chunk cap.
     case truncatedFile
 
@@ -240,6 +249,7 @@ enum FolderScanExclusionReason: String, Codable, CaseIterable, Sendable {
         switch self {
         case .excludedFolder: "excluded_folders"
         case .duplicateWorktree: "duplicate_worktrees"
+        case .gitIgnored: "git_ignored"
         case .lockFile: "lock_files"
         case .generatedFile: "generated_files"
         case .dataDump: "data_dumps"
@@ -269,7 +279,7 @@ struct FolderScanExclusions: Codable, Equatable, Sendable {
     /// Files too large to read are counted apart: they may be worth having.
     var skippedFileCount: Int {
         FolderScanExclusionReason.allCases
-            .filter { $0 != .excludedFolder && $0 != .duplicateWorktree && $0 != .truncatedFile && $0 != .tooLarge }
+            .filter { ![.excludedFolder, .duplicateWorktree, .gitIgnored, .truncatedFile, .tooLarge].contains($0) }
             .reduce(0) { $0 + self[$1] }
     }
 
@@ -300,6 +310,10 @@ struct FolderScanExclusions: Codable, Equatable, Sendable {
         let worktrees = self[.duplicateWorktree]
         if worktrees > 0 {
             parts.append("\(worktrees.formatted()) duplicate Git \(worktrees == 1 ? "worktree" : "worktrees") skipped")
+        }
+        let ignored = self[.gitIgnored]
+        if ignored > 0 {
+            parts.append(ignored == 1 ? "1 Git-ignored file or folder skipped" : "\(ignored.formatted()) Git-ignored files and folders skipped")
         }
         let truncated = self[.truncatedFile]
         if truncated > 0 {

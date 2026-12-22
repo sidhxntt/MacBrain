@@ -442,7 +442,7 @@ struct ResponseCachePolicyTests {
         let upgraded = try NotchBrainDatabase(url: url)
         try await upgraded.migrate()
 
-        #expect(await upgraded.schemaVersion == 29)
+        #expect(await upgraded.schemaVersion == 30)
         #expect(try RawSQLite.integer("SELECT COUNT(*) FROM response_cache", at: url) == 0)
         #expect(try RawSQLite.integer("SELECT COUNT(*) FROM pragma_table_info('response_cache') WHERE name = 'cited_chunk_ids'", at: url) == 1)
         #expect(try RawSQLite.integer("SELECT COUNT(*) FROM conversations", at: url) == 1, "Only the cache is cleared.")

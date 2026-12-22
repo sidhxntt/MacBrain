@@ -1,14 +1,26 @@
+import CryptoKit
 import Foundation
 
+/// IDs are derived from what they describe (an entity from its source, type
+/// and name; a mention from its entity, chunk and range), so extracting the
+/// same chunks again, or a source's chunks in several pages, saves the same
+/// rows instead of duplicates.
 struct DeterministicGraphExtractor: Sendable {
     func extract(from chunks: [StoredChunk]) -> GraphMutation {
         var result = GraphMutation()
         var entities: [String: GraphEntity] = [:]
         func add(_ type: GraphEntityType, _ name: String, chunk: StoredChunk, range: NSRange, confidence: Double) {
             let key = "\(chunk.sourceID.uuidString)|\(type.rawValue)|\(name.lowercased())"
-            let entity = entities[key] ?? GraphEntity(sourceID: chunk.sourceID, type: type, name: name, confidence: confidence)
+            let entity = entities[key] ?? GraphEntity(id: Self.entityID(sourceID: chunk.sourceID, type: type.rawValue, name: name), sourceID: chunk.sourceID, type: type, name: name, confidence: confidence)
             entities[key] = entity
-            result.mentions.append(GraphMention(entityID: entity.id, provenanceChunkID: chunk.id, startOffset: range.location, endOffset: range.location + range.length, confidence: confidence))
+            result.mentions.append(GraphMention(
+                id: Self.stableID("mention|\(entity.id.uuidString)|\(chunk.id.uuidString)|\(range.location)|\(range.length)"),
+                entityID: entity.id,
+                provenanceChunkID: chunk.id,
+                startOffset: range.location,
+                endOffset: range.location + range.length,
+                confidence: confidence
+            ))
         }
         for chunk in chunks {
             let text = chunk.text
@@ -27,9 +39,22 @@ struct DeterministicGraphExtractor: Sendable {
         result.entities = Array(entities.values)
         for chunk in chunks {
             let local = result.mentions.filter { $0.provenanceChunkID == chunk.id }.compactMap { mention in result.entities.first { $0.id == mention.entityID } }
-            for person in local.filter({ $0.type == .person }) { for project in local.filter({ $0.type == .project }) { if chunk.text.localizedCaseInsensitiveContains("works on") { result.relationships.append(GraphRelationship(fromEntityID: person.id, toEntityID: project.id, type: .worksOn, provenanceChunkID: chunk.id, confidence: 0.82)) } } }
+            for person in local.filter({ $0.type == .person }) { for project in local.filter({ $0.type == .project }) { if chunk.text.localizedCaseInsensitiveContains("works on") { result.relationships.append(GraphRelationship(id: Self.stableID("relationship|\(person.id.uuidString)|\(project.id.uuidString)|\(GraphRelationshipType.worksOn.rawValue)|\(chunk.id.uuidString)"), fromEntityID: person.id, toEntityID: project.id, type: .worksOn, provenanceChunkID: chunk.id, confidence: 0.82)) } } }
         }
         return result
     }
+    /// The ID an entity of this source, type and name always gets.
+    static func entityID(sourceID: UUID, type: String, name: String) -> UUID {
+        stableID("entity|\(sourceID.uuidString)|\(type)|\(name.lowercased())")
+    }
+
+    private static func stableID(_ material: String) -> UUID {
+        var bytes = Array(SHA256.hash(data: Data(material.utf8)).prefix(16))
+        bytes[6] = (bytes[6] & 0x0F) | 0x50
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        return UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                           bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
+    }
+
     private func matches(_ pattern: String, in text: String) -> [NSTextCheckingResult] { (try? NSRegularExpression(pattern: pattern)).map { $0.matches(in: text, range: NSRange(text.startIndex..., in: text)) } ?? [] }
 }

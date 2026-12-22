@@ -182,6 +182,7 @@ struct SourceManagerView: View {
                                 sync: { store.sync(record) },
                                 pause: { store.pause(record) },
                                 resume: { store.resume(record) },
+                                setIncludesLinkedWorktrees: { store.setIncludesLinkedWorktrees($0, for: record) },
                                 delete: { recordPendingDeletion = record }
                             )
                             .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -402,6 +403,7 @@ private struct SourceRecordRow: View {
     let sync: () -> Void
     let pause: () -> Void
     let resume: () -> Void
+    let setIncludesLinkedWorktrees: (Bool) -> Void
     let delete: () -> Void
 
     var body: some View {
@@ -419,6 +421,20 @@ private struct SourceRecordRow: View {
                     Text(embeddingCoverageDescription)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                }
+                if let exclusionsDescription = record.scanExclusions?.summary {
+                    Text(exclusionsDescription)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                if showsWorktreeSetting {
+                    Toggle("Index duplicate Git worktrees", isOn: Binding(
+                        get: { record.configuration.includesLinkedWorktrees },
+                        set: { setIncludesLinkedWorktrees($0) }
+                    ))
+                    .toggleStyle(.checkbox)
+                    .font(.caption2)
+                    .disabled(isWorking)
                 }
                 if let lastError = record.lastError {
                     Text(lastError)
@@ -485,6 +501,13 @@ private struct SourceRecordRow: View {
         }
     }
 
+    /// Shown next to the worktree count, and kept visible once switched on so
+    /// it can be switched off again.
+    private var showsWorktreeSetting: Bool {
+        record.kind == .folder
+            && (record.configuration.includesLinkedWorktrees || (record.scanExclusions?[.duplicateWorktree] ?? 0) > 0)
+    }
+
     /// Counts only: how many of the source's indexed passages have a current
     /// vector, so partial semantic coverage is visible instead of silent.
     private var embeddingCoverageDescription: String? {
@@ -492,16 +515,25 @@ private struct SourceRecordRow: View {
             return nil
         }
         let total = coverage.liveChunkCount.formatted()
+        // A large folder gets vectors only for its leading passages; the
+        // rest are searchable by keyword. Said plainly, so it is not mistaken
+        // for an index that never finishes.
+        let limit = coverage.isLimitedByBudget
+            ? "Semantic coverage limited to \(coverage.targetChunkCount.formatted()) of \(total) passages"
+            : nil
         if coverage.isComplete {
-            return "Semantic index complete · \(total) \(coverage.liveChunkCount == 1 ? "passage" : "passages")"
+            return limit ?? "Semantic index complete · \(total) \(coverage.liveChunkCount == 1 ? "passage" : "passages")"
         }
         // Embedding runs in the background and is shown as its own state: the
         // source is already searchable by keyword and never appears as syncing.
         let isBuilding = isBuildingSemanticIndex && coverage.pendingChunkCount > 0
         var description = "\(isBuilding ? "Building semantic index" : "Semantic index") · "
-            + "\(coverage.embeddedChunkCount.formatted()) of \(total) passages"
+            + "\(coverage.embeddedChunkCount.formatted()) of \(coverage.targetChunkCount.formatted()) passages"
         if coverage.skippedChunkCount > 0 {
             description += " · \(coverage.skippedChunkCount.formatted()) could not be embedded"
+        }
+        if let limit {
+            description += " · \(limit.prefix(1).lowercased() + limit.dropFirst())"
         }
         return description
     }

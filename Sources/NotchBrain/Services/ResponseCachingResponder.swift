@@ -37,7 +37,8 @@ struct ResponseCacheKey: Sendable, Hashable {
     /// so no answer the old pipeline wrote is ever replayed. Keys written
     /// before the version existed (it starts at 2; 1 was the unversioned key)
     /// hash material without it, so none of them can match a key built now.
-    static let pipelineVersion = 2
+    /// 3: folder sources embed a ranked, budgeted subset (Task C4).
+    static let pipelineVersion = 3
 
     let value: String
     let model: String

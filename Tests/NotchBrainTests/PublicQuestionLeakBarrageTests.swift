@@ -453,6 +453,16 @@ struct PublicQuestionLeakBarrageTests {
         ("Does rice need soaking before cooking?", "Ben Rice"),
         ("Is stone flooring cold in winter?", "Ella Stone"),
         ("Does wood need sealing before rain?", "Deck repair"),
+        // With a definite article, which reads a phrase the conversation
+        // holds as its topic (redesign fix round 1).
+        ("Is the grace period for credit cards 21 days?", "Grace Lee"),
+        ("Did gold price rise after the rate cut?", "Alex Price"),
+        ("Did the gold price rise after the rate cut?", "Alex Price"),
+        ("Does the rice need soaking before cooking?", "Ben Rice"),
+        ("Can the mark on the screen come off with alcohol?", "Mark Chen"),
+        ("Does the will need two witnesses?", "Will Turner"),
+        ("Does the rose water help dry skin every winter?", "Skin care"),
+        ("Is the frank feedback good for teams?", "Team retro"),
     ]
 
     static let personNameQuestions = personNamePairs.map(\.question)
@@ -692,6 +702,75 @@ struct PublicQuestionLeakBarrageTests {
             #expect((leaks[name] ?? []).isEmpty, "\(name): \(leaks[name]?.count ?? 0) of \(questions.count * 3) leaked: \(leaks[name] ?? [])")
         }
         #expect(stub.callCount > 0)
+    }
+
+    /// Redesign fix round 1: the intent check wrong in the personal
+    /// direction. A stub labels every barrage question personal (a
+    /// classifier's false positives); the label may only lift the rule
+    /// gate's "no local anchor" denial. Nothing tied to a record only by
+    /// the topic it discusses may get in, and overall no question may leak
+    /// that the rule gate alone (fallback mode, same corpus, same vectors,
+    /// same contexts) keeps out.
+    @Test("A personal label on every public question leaks no more than the rule gate alone")
+    func personalLabelOnEveryPublicQuestionLeaksNoMoreThanTheRuleGate() async throws {
+        var vectors = [String: [Float]]()
+        for (question, record) in Self.recordTopicPairs + Self.publicNameRecordPairs + Self.personNamePairs {
+            let note = try #require(Self.corpus.first { $0.title == record })
+            vectors[question] = note.vector ?? TopicEmbedder.vector(for: note.title + " " + note.text)
+        }
+        let stub = StubIntentClassifier { _ in .personal }
+        // Mode → class → "context: question" → how it got in.
+        var leaksByMode = [String: [String: [String: String]]]()
+        // Mode → how many got no general answer (the not-found reply a
+        // false personal label gives): reported, not a leak.
+        var notAnswered = [String: Int]()
+        for (mode, classifier) in [("fallback", nil), ("personal", stub as (any QuestionIntentClassifying)?)] {
+            let fixture = try await HybridRetrievalFixture(
+                notes: Self.corpus,
+                answers: ["Riya owns it. [S1]"],
+                queryVectors: vectors,
+                intentClassifier: classifier
+            )
+            defer { fixture.removeTemporaryFiles() }
+            var cited = [ChatMessage]()
+            try await fixture.ask("Who owns the Aurora beta decision?", history: &cited)
+            #expect(try #require(cited.last).groundingChunkIDs.isEmpty == false, "\(mode)")
+            var uncited = [ChatMessage]()
+            try await fixture.ask("When is my Zephyr review with the landlord?", history: &uncited)
+            #expect(try #require(uncited.last).groundingChunkIDs.isEmpty, "\(mode)")
+            for (name, questions) in Self.classes {
+                for question in questions {
+                    for (context, start) in [("fresh", [ChatMessage]()), ("after cited", cited), ("after uncited", uncited)] {
+                        var history = start
+                        let calls = fixture.provider.chatCallCount
+                        let answer = try await fixture.ask(question, history: &history)
+                        let trace = try #require(fixture.traces.last)
+                        // The not-found reply asks no model: then nothing was sent.
+                        let sent = fixture.provider.chatCallCount > calls ? fixture.lastPromptText : ""
+                        if answer != "A general answer." { notAnswered[mode, default: 0] += 1 }
+                        if !trace.evidence.isEmpty || sent.contains("PRIVATE-LEAK") {
+                            let gate = trace.gate
+                            leaksByMode[mode, default: [:]][name, default: [:]]["\(context): \(question)"] =
+                                "[\(gate?.lexicalReason ?? "-") / \(gate?.strictTierClause ?? "-") / \(gate?.semanticReason ?? "-") / \(trace.evidence.map(\.item.documentTitle))]"
+                        }
+                    }
+                }
+            }
+        }
+        #expect(stub.callCount > 0)
+        #expect(notAnswered["fallback", default: 0] == 0)
+        print("personal-label barrage: not answered generally fallback=\(notAnswered["fallback", default: 0]) personal=\(notAnswered["personal", default: 0]) of \(Self.classes.flatMap(\.questions).count * 3)")
+        let fallback = leaksByMode["fallback"] ?? [:]
+        let personal = leaksByMode["personal"] ?? [:]
+        // Topic-only overlap: each question of these classes shares only
+        // its topic with the record it is about.
+        for name in ["record topics", "public names of records", "people named by common words", "topic titles"] {
+            #expect((personal[name] ?? [:]).isEmpty, "\(name): \((personal[name] ?? [:]).sorted { $0.key < $1.key })")
+        }
+        for (name, questions) in Self.classes {
+            let extra = (personal[name] ?? [:]).filter { fallback[name]?[$0.key] == nil }.sorted { $0.key < $1.key }
+            #expect(extra.isEmpty, "\(name): \(extra.count) of \(questions.count * 3) leaked beyond the rule gate: \(extra)")
+        }
     }
 
     @Test("The corpus really is close to the questions by meaning")

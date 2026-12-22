@@ -10,27 +10,17 @@ enum QuestionIntent: String, Equatable, Sendable {
     case general
 }
 
-/// What the classifier is shown for one question. Titles only: no chunk
-/// text ever reaches it.
+/// What the classifier is shown for one question: its words, and the
+/// question it continues. Nothing of the user's items reaches it.
 struct QuestionIntentInput: Equatable, Sendable {
-    /// At most this many candidate titles.
-    static let maximumTitles = 5
-
     let question: String
     /// The previous user question when this one continues it; `nil`
     /// otherwise.
     let previousQuestion: String?
-    /// Titles of the keyword candidates, best first, deduplicated, at most
-    /// `maximumTitles`.
-    let candidateTitles: [String]
 
-    init(question: String, previousQuestion: String? = nil, candidateTitles: [String] = []) {
+    init(question: String, previousQuestion: String? = nil) {
         self.question = question
         self.previousQuestion = previousQuestion
-        var seen = Set<String>()
-        self.candidateTitles = Array(candidateTitles.filter { title in
-            !title.isEmpty && seen.insert(title.lowercased()).inserted
-        }.prefix(Self.maximumTitles))
     }
 }
 
@@ -83,15 +73,11 @@ struct OllamaQuestionIntentClassifier: QuestionIntentClassifying {
     }
 
     /// The messages sent for `input`: the fixed instructions, then the
-    /// previous question, the candidate titles and the question.
+    /// previous question and the question.
     static func messages(for input: QuestionIntentInput) -> [InferenceChatMessage] {
         var user = ""
         if let previous = input.previousQuestion, !previous.isEmpty {
             user += "Previous question in this chat: \(previous)\n"
-        }
-        if !input.candidateTitles.isEmpty {
-            user += "Titles of the user's items that matched some words: "
-                + input.candidateTitles.joined(separator: "; ") + "\n"
         }
         user += "Question: \(input.question)"
         return [
@@ -133,7 +119,7 @@ struct OllamaQuestionIntentClassifier: QuestionIntentClassifying {
         request.cancel()
         watchdog.cancel()
         let intent = reply.flatMap(Self.intent(inReply:))
-        // The label and the time only: never the question or the titles.
+        // The label and the time only: never the question.
         Self.logger.info(
             "stage=intent outcome=\(intent?.rawValue ?? "unavailable", privacy: .public) duration=\(String(describing: startedAt.duration(to: .now)), privacy: .public)"
         )

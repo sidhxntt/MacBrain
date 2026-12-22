@@ -119,8 +119,11 @@ struct HybridRetrievalFixture {
 
     /// Asks one question and extends `history` the way `ChatStore` does.
     @discardableResult
-    func ask(_ question: String, history: inout [ChatMessage]) async throws -> String {
-        let grounding = AnswerGroundingRecorder()
+    func ask(
+        _ question: String,
+        history: inout [ChatMessage],
+        grounding: AnswerGroundingRecorder = AnswerGroundingRecorder()
+    ) async throws -> String {
         var answer = ""
         for try await token in responder.stream(ChatRequest(
             question: question,
@@ -228,6 +231,11 @@ final class HybridProbeProvider: InferenceProvider, @unchecked Sendable {
 
     var lastMessages: [InferenceChatMessage] {
         lock.withLock { chatCalls.last ?? [] }
+    }
+
+    /// How many chat requests were made.
+    var chatCallCount: Int {
+        lock.withLock { chatCalls.count }
     }
 
     var lastSystemPrompt: String? {

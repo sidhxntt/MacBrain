@@ -312,11 +312,21 @@ struct StreamingChatResponder: ChatResponder {
                     var intentLatencyMs: Int?
                     if let classifier {
                         let startedAt = ContinuousClock.now
-                        intent = await classifier.classify(
-                            Self.intentInput(stage: stage, conversation: conversation),
-                            model: selectedModel
-                        )
+                        let input = Self.intentInput(stage: stage, conversation: conversation)
+                        // Cancelling the answer while the check runs stops
+                        // the search that runs beside it too.
+                        intent = await withTaskCancellationHandler {
+                            await classifier.classify(input, model: selectedModel)
+                        } onCancel: {
+                            hybridSearch?.cancel()
+                        }
                         intentLatencyMs = Self.milliseconds(startedAt.duration(to: .now))
+                        if intent == nil {
+                            // Decided by the rule gate only because the check
+                            // gave no label (a cold or busy model): the next
+                            // ask may get one, so this answer is not replayed.
+                            request.grounding?.markProvisional()
+                        }
                     }
                     let decision: HybridDecision
                     switch intent {
@@ -327,7 +337,7 @@ struct StreamingChatResponder: ChatResponder {
                         decision = HybridDecision(fresh: .empty, gate: stage.gateTrace, ending: .general)
                     case .personal:
                         let hybrid = await Self.awaiting(hybridSearch)
-                        decision = Self.personalDecision(stage: stage, hybrid: hybrid)
+                        decision = Self.personalDecision(stage: stage, hybrid: hybrid, unchanged: fresh)
                     case nil:
                         if stage.runsHybrid, let hybrid = await Self.awaiting(hybridSearch) {
                             decision = Self.ruleDecision(stage: stage, hybrid: hybrid)
@@ -650,17 +660,17 @@ struct StreamingChatResponder: ChatResponder {
         Int(duration.components.seconds * 1_000) + Int(duration.components.attoseconds / 1_000_000_000_000_000)
     }
 
-    /// What the intent check sees: the question, the previous user question
-    /// when this one continues it, and the titles of the keyword candidates.
+    /// What the intent check sees: the question, and the previous user
+    /// question when this one continues it. Nothing of the user's items:
+    /// the titles keyword search matched made the check call public
+    /// questions personal more often (controller experiment: 5 of 130
+    /// public and 8 of 20 generic-"I" questions with titles, 2 and 5
+    /// without).
     private static func intentInput(stage: RetrievalStage, conversation: [ChatMessage]) -> QuestionIntentInput {
         let previous = conversation.last(where: { $0.role == .user })?.text
         let continues = previous != nil && (stage.followUp != nil || stage.changedTopic || stage.continuesLookup
             || FollowUpResolver().continuesConversation(stage.question, after: previous))
-        return QuestionIntentInput(
-            question: stage.question,
-            previousQuestion: continues ? previous : nil,
-            candidateTitles: stage.lexical.evidence.map(\.sourceTitle)
-        )
+        return QuestionIntentInput(question: stage.question, previousQuestion: continues ? previous : nil)
     }
 
     /// The rule gate over a hybrid search's result: keyword evidence it
@@ -707,44 +717,31 @@ struct StreamingChatResponder: ChatResponder {
         return HybridDecision(fresh: fresh, gate: gate, hybrid: hybrid, semanticAccepted: semanticAccepted, ending: .rules)
     }
 
-    /// The intent check said the question is about the user's own records:
-    /// it is judged as a personal question is. Keyword evidence passes the
-    /// keyword checks a personal question gets
-    /// (`EvidenceAcceptancePolicy.evaluateAsPersonal`) and is enriched with
-    /// what meaning found; otherwise meaning alone may accept at
-    /// `semanticAcceptanceThreshold`.
-    private static func personalDecision(stage: RetrievalStage, hybrid: EvidenceSearchResult?) -> HybridDecision {
-        let policy = EvidenceAcceptancePolicy()
-        var gate = stage.gateTrace
-        gate.topCosine = hybrid?.topCosine
-        gate.semanticCoverageIncomplete = hybrid?.semanticCoverageIncomplete ?? false
-        let acceptance = stage.lexicalAcceptance.accepted ? stage.lexicalAcceptance : policy.evaluateAsPersonal(
+    /// The intent check said the question is about the user's own records.
+    /// The label is a vote, not a verdict: a public question it gets wrong
+    /// ("Is a credit card grace period usually 21 days?") must not reach
+    /// the user's records through it. So the rule gate decides first, as
+    /// with no label, and whatever it accepts stands. When it accepts
+    /// nothing, the label lifts only its reading that the question names
+    /// nothing local: a candidate tied to the question as the user's record
+    /// may still answer it (`EvidenceAcceptancePolicy.evaluateRecordTied`),
+    /// never one that only shares its topic or is close in meaning. When
+    /// nothing passes, the caller gives the not-found reply.
+    private static func personalDecision(stage: RetrievalStage, hybrid: EvidenceSearchResult?, unchanged: EvidenceSearchResult) -> HybridDecision {
+        let rules = hybrid.map { ruleDecision(stage: stage, hybrid: $0) }
+            ?? HybridDecision(fresh: unchanged, gate: stage.gateTrace, ending: .unchanged)
+        if !rules.fresh.evidence.isEmpty {
+            return HybridDecision(fresh: rules.fresh, gate: rules.gate, hybrid: rules.hybrid, semanticAccepted: rules.semanticAccepted, ending: .personal)
+        }
+        var gate = rules.gate
+        var (acceptance, fresh) = EvidenceAcceptancePolicy().evaluateRecordTied(
             prompt: stage.acceptancePrompt,
             lexical: stage.lexical,
-            overlapPrompt: stage.overlapPrompt,
-            changedTopic: stage.changedTopic
+            hybrid: hybrid
         )
-        var fresh = EvidenceSearchResult.empty
-        var semanticAccepted = false
-        if acceptance.accepted {
-            var accepted = stage.lexical
-            if acceptance.basis == .namedPerson {
-                accepted = policy.keepingChunksNaming(acceptance.names, in: accepted)
-            }
-            let enriched = hybrid.flatMap { $0.evidence.isEmpty ? nil : $0 } ?? accepted
-            fresh = acceptedEnrichment(enriched, stage: stage, acceptance: acceptance, accepted: accepted, keepsMeaningFound: true)
-            gate.semanticReason = "personal intent: " + acceptance.reason
-        } else if let hybrid {
-            var semantic = policy.evaluateSemantic(allowed: true, result: hybrid)
-            fresh = semantic.accepted ? policy.semanticallySupported(hybrid) : .empty
-            (fresh, semantic) = keepingPeopleAsked(fresh, semantic: semantic, stage: stage)
-            semanticAccepted = semantic.accepted
-            gate.semanticReason = semantic.reason
-            gate.semanticAccepted = semantic.accepted
-        } else {
-            gate.semanticReason = "personal intent: " + acceptance.reason
-        }
-        return HybridDecision(fresh: fresh, gate: gate, hybrid: hybrid, semanticAccepted: semanticAccepted, ending: .personal)
+        (fresh, acceptance) = keepingPeopleAsked(fresh, semantic: acceptance, stage: stage)
+        gate.semanticReason = "personal intent: " + acceptance.reason
+        return HybridDecision(fresh: fresh, gate: gate, hybrid: hybrid, semanticAccepted: false, ending: .personal)
     }
 
     /// Accepted keyword evidence and what the hybrid search adds to it,
@@ -753,8 +750,7 @@ struct StreamingChatResponder: ChatResponder {
         _ hybrid: EvidenceSearchResult,
         stage: RetrievalStage,
         acceptance: EvidenceAcceptance,
-        accepted: EvidenceSearchResult,
-        keepsMeaningFound: Bool? = nil
+        accepted: EvidenceSearchResult
     ) -> EvidenceSearchResult {
         let policy = EvidenceAcceptancePolicy()
         var fresh = hybrid
@@ -776,7 +772,7 @@ struct StreamingChatResponder: ChatResponder {
                 accepted: accepted,
                 in: range,
                 prompt: stage.question,
-                keepsMeaningFound: keepsMeaningFound ?? stage.isPersonalOrScoped
+                keepsMeaningFound: stage.isPersonalOrScoped
             )
         }
         return fresh
@@ -1233,6 +1229,8 @@ struct StreamingChatResponder: ChatResponder {
     }
 
     /// Runs one retrieval stage, giving up with `onTimeout` after `timeout`.
+    /// Cancelling the caller cancels the stage's work too (an embedding
+    /// request the intent check made unneeded) and returns `onTimeout`.
     private static func boundedRetrieval(
         stage: String,
         timeout: Duration,
@@ -1255,7 +1253,12 @@ struct StreamingChatResponder: ChatResponder {
                 return
             }
         }
-        let result = await race.wait()
+        let result = await withTaskCancellationHandler {
+            await race.wait()
+        } onCancel: {
+            work.cancel()
+            Task { await race.resolve(onTimeout) }
+        }
         watchdog.cancel()
         logger.info(
             "stage=\(stage, privacy: .public) evidence_count=\(result.evidence.count, privacy: .public) duration=\(String(describing: startedAt.duration(to: .now)), privacy: .public)"

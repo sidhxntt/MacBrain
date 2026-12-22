@@ -204,48 +204,63 @@ struct EvidenceAcceptancePolicy: Sendable {
         )
     }
 
-    /// The keyword checks a question about the user gets, for a question
-    /// the intent check labelled personal whatever its wording: an
-    /// identifier, a record named by its title, the question's terms
-    /// (`evaluateImplicit`, as for personal wording), or a person it names.
-    /// No general-knowledge-form rule applies: the label already says the
-    /// answer lives in the user's records.
-    func evaluateAsPersonal(
+    /// For a question the intent check labelled personal that the rule
+    /// gate accepted nothing for (`StreamingChatResponder`): the candidates
+    /// tied to it as the user's own record, by something that is not a
+    /// topic word both share. The label is a vote: it lifts the gate's
+    /// reading that the question names nothing local, never what the gate
+    /// requires of the evidence, since a public question the check gets
+    /// wrong ("Is a credit card grace period usually 21 days?") shares its
+    /// topic with the user's records as much as a personal one does.
+    ///
+    /// A candidate is kept when it is tied (`tiesToRecord(_:form:)`: a
+    /// person the question names as a person, a title it names as a
+    /// record's, a date of the user's time, a definite reference to the
+    /// user's life; inside a general-knowledge opener also the record's own
+    /// name with what is asked of it, `LocalAnchor.namesOwnRecordInPublicForm`;
+    /// for a definition only a person) and holds one of the question's distinctive words in its title, text
+    /// or metadata. Neither closeness in meaning nor keyword coverage counts:
+    /// cosine does not separate the two kinds of question, and a general
+    /// question can repeat a friend's message word for word.
+    ///
+    /// - Parameter hybrid: The hybrid search's result, whose order is kept;
+    ///   keyword candidates it lost follow it.
+    func evaluateRecordTied(
         prompt: String,
         lexical: EvidenceSearchResult,
-        overlapPrompt: String? = nil,
-        changedTopic: Bool = false
-    ) -> EvidenceAcceptance {
-        guard !lexical.evidence.isEmpty else {
-            return EvidenceAcceptance(accepted: false, reason: "no lexical evidence")
+        hybrid: EvidenceSearchResult?
+    ) -> (acceptance: EvidenceAcceptance, result: EvidenceSearchResult) {
+        let base = hybrid.flatMap { $0.evidence.isEmpty ? nil : $0 } ?? lexical
+        var seen = Set<UUID>()
+        let candidates = (base.evidence + lexical.evidence).filter { seen.insert($0.chunkID).inserted }
+        guard !candidates.isEmpty else {
+            return (EvidenceAcceptance(accepted: false, reason: "no lexical evidence"), .empty)
         }
-        if hasMatchingDistinctiveIdentifier(prompt: prompt, evidence: lexical.evidence) {
-            return EvidenceAcceptance(accepted: true, reason: "exact distinctive identifier matched", basis: .identifier)
+        let form = questionForm(prompt, evidence: candidates)
+        let words = distinctiveWords(in: prompt)
+        let tied = candidates.filter { item in
+            let isTied: Bool
+            if form.isPublic, form.isDefinitionOfANamedThing {
+                // "What is the Aurora beta?": a definition asks what the
+                // thing is in general, which no record of the user's says;
+                // only a person it names as a person ties it.
+                isTied = LocalAnchor.namesPersonOf(item, form: form)
+            } else {
+                isTied = tiesToRecord(item, form: form) || (form.isPublic
+                    && LocalAnchor(form: form, evidence: [item], context: candidates).namesOwnRecordInPublicForm)
+            }
+            guard isTied else { return false }
+            let held = distinctiveWords(in: ([item.sourceTitle, item.excerpt] + item.metadata.values).joined(separator: " "))
+            return !held.isDisjoint(with: words)
         }
-        let form = questionForm(prompt, evidence: lexical.evidence)
-        let anchor = LocalAnchor(form: form, evidence: lexical.evidence)
-        if namesLocalRecord(form, evidence: lexical.evidence, changedTopic: changedTopic) {
-            return EvidenceAcceptance(accepted: true, reason: "question names a local record by its title", basis: .keyword)
+        guard !tied.isEmpty else {
+            return (EvidenceAcceptance(accepted: false, reason: "no candidate tied to the question as the user's record"), .empty)
         }
-        let implicit = evaluateImplicit(
-            prompt: overlapPrompt ?? prompt,
-            evidence: lexical.evidence,
-            requiresSupportingTerm: changedTopic,
-            singleEntityNeedsTitle: false,
-            titleSupportsTerm: changedTopic,
-            recordNames: changedTopic ? [] : anchor.recordNames,
-            lifeReferences: form.lifeReferences
+        let result = base.replacing(
+            evidence: tied.enumerated().map { index, item in item.withCitationID("S\(index + 1)") },
+            isLowConfidence: base.semanticCoverageIncomplete
         )
-        let people = Array(Set(anchor.personNames + form.actorNames))
-        if !implicit.accepted, !people.isEmpty, lexical.evidence.contains(where: { Self.names(people, in: $0) }) {
-            return EvidenceAcceptance(
-                accepted: true,
-                reason: "question names a person in the evidence",
-                basis: .namedPerson,
-                names: people
-            )
-        }
-        return implicit
+        return (EvidenceAcceptance(accepted: true, reason: "candidate tied to the question as the user's record", basis: .keyword), result)
     }
 
     /// `namesLocalRecord(_:top:changedTopic:)` for any of `evidence`.
@@ -746,16 +761,22 @@ struct EvidenceAcceptancePolicy: Sendable {
     ///   deposit").
     ///
     /// Every name the question types with a capital mid-sentence must be
-    /// the record's ("Is the Kubernetes cluster free?" over a chat that
-    /// mentions it names a public thing). A mail from a service or a
+    /// the record's: in its title or metadata, or for a person or title
+    /// tie also in its text ("Is the Kubernetes cluster free?" over a chat
+    /// that mentions it names a public thing). A mail from a service or a
     /// newsletter is never tied. "Are mortgage rates up to 7 percent?" over
     /// a friend's chat that says so word for word is not tied either.
     func tiesToRecord(_ item: RetrievalEvidence, form: QuestionForm) -> Bool {
-        guard holdsEveryTypedName(item, form: form) else { return false }
         let isMail = item.sourceType == SourceConnectorKind.appleMail.rawValue
         if isMail, !LocalAnchor.isFromAPerson(item) { return false }
-        if LocalAnchor.namesPersonOf(item, form: form) { return true }
-        if LocalAnchor.namesRecordByTitle(item, form: form), asksOnlyWhatItHolds(item, form: form) { return true }
+        // A record tied by its person or its title may hold the other names
+        // the question types in its text ("Did Riya say Zephyr moved?" over
+        // Riya's chat that names Zephyr only in a message).
+        if holdsEveryTypedName(item, form: form, inText: true) {
+            if LocalAnchor.namesPersonOf(item, form: form) { return true }
+            if LocalAnchor.namesRecordByTitle(item, form: form), asksOnlyWhatItHolds(item, form: form) { return true }
+        }
+        guard holdsEveryTypedName(item, form: form) else { return false }
         if form.refersToUserTime, let range = Self.dateRange(of: form), isInRange(item, range, form: form) { return true }
         let held = Set(SourceVocabulary.normalize(Self.text(of: item)).tokens)
         return !form.lifeReferences.isDisjoint(with: held)
@@ -775,10 +796,11 @@ struct EvidenceAcceptancePolicy: Sendable {
     }
 
     /// Every name typed with a capital mid-sentence is in `item`'s title or
-    /// metadata (a participant, a sender).
-    private func holdsEveryTypedName(_ item: RetrievalEvidence, form: QuestionForm) -> Bool {
+    /// metadata (a participant, a sender), or with `inText` also in its
+    /// text.
+    private func holdsEveryTypedName(_ item: RetrievalEvidence, form: QuestionForm, inText: Bool = false) -> Bool {
         let itemNames = Set(SourceVocabulary.normalize(
-            ([item.sourceTitle] + item.metadata.values).joined(separator: " ")
+            ([item.sourceTitle] + item.metadata.values + (inText ? [item.excerpt] : [])).joined(separator: " ")
         ).tokens)
         return form.properNouns.filter { !$0.isSentenceInitial }.map(\.word).allSatisfy(itemNames.contains)
     }
@@ -1400,6 +1422,7 @@ struct EvidenceAcceptancePolicy: Sendable {
         guard !queryTokens.isEmpty else {
             return EvidenceAcceptance(accepted: false, reason: "no significant query terms")
         }
+        let form = QuestionForm(prompt)
         let reasons = evidence.compactMap { item in
             let title = Set(contentTokens(in: item.sourceTitle))
             return acceptanceReason(
@@ -1412,7 +1435,10 @@ struct EvidenceAcceptancePolicy: Sendable {
                 supportingTitle: titleSupportsTerm ? title : [],
                 // "When is Zephyr due?": the record's own name, in its title;
                 // "the deposit", wherever the chunk holds it.
-                recordNames: recordNames.intersection(title).union(lifeReferences)
+                recordNames: recordNames.intersection(title).union(lifeReferences),
+                // "a grace period" over a chat with Grace Lee: the word is
+                // that record's person only when the question names her.
+                notEntities: LocalAnchor.personWordsUsedAsCommonWords(of: item, form: form)
             )
         }
         if let reason = reasons.first {
@@ -1428,18 +1454,23 @@ struct EvidenceAcceptancePolicy: Sendable {
     ///     even when a supporting term is required.
     ///   - recordNames: Words that name this chunk's record by its title
     ///     (`LocalAnchor.recordNames`): one is enough at any length.
+    ///   - notEntities: Words of the question that name a person of this
+    ///     chunk's record, which the question does not use as that person
+    ///     (`LocalAnchor.personWordsUsedAsCommonWords`): a supporting term
+    ///     at most, never the distinctive entity.
     private func acceptanceReason(
         queryTokens: [String],
         evidenceText: String,
         title: Set<String>?,
         requiresSupportingTerm: Bool,
         supportingTitle: Set<String> = [],
-        recordNames: Set<String> = []
+        recordNames: Set<String> = [],
+        notEntities: Set<String> = []
     ) -> String? {
         let evidenceTokens = Set(contentTokens(in: evidenceText))
         let overlap = Set(queryTokens).intersection(evidenceTokens)
         let distinctiveOverlap = overlap.filter {
-            $0.count >= 4 && !Self.genericInternalTerms.contains($0)
+            $0.count >= 4 && !Self.genericInternalTerms.contains($0) && !notEntities.contains($0)
         }
 
         if !distinctiveOverlap.isEmpty && overlap.count >= 2 {
@@ -2386,6 +2417,12 @@ struct LocalAnchor: Sendable {
             let isConversation = item.sourceType == SourceConnectorKind.messages.rawValue
                 || (item.sourceType == SourceConnectorKind.appleMail.rawValue && !words.isEmpty)
             guard isConversation else { return false }
+            // "Is the grace period 21 days?" over a chat with Grace Lee,
+            // "Did gold price rise after the rate cut?" over one with Alex
+            // Price: a question that uses a name of the conversation's
+            // person as a common word does not point at that conversation,
+            // whatever phrase the two share.
+            guard Self.personWordsUsedAsCommonWords(of: item, form: form).isEmpty else { return false }
             let text = " " + SourceVocabulary.normalize(item.excerpt).text + " "
             // The phrase or its first words: "the version bump going out".
             return phrases.contains { phrase in
@@ -2799,6 +2836,20 @@ struct LocalAnchor: Sendable {
         return false
     }
 
+    /// The question's content words that are a name of one of `item`'s
+    /// people (`peopleOf`), when the question does not use any of them as
+    /// that person (`namesPersonOf`): "grace" in "Is the grace
+    /// period 21 days?" over a chat with Grace Lee, "price" in "Did gold
+    /// price rise?" over a chat with Alex Price. Empty when the question
+    /// names the person ("What did Grace say about the grace period?").
+    static func personWordsUsedAsCommonWords(of item: RetrievalEvidence, form: QuestionForm) -> Set<String> {
+        let people = peopleOf(item)
+        guard !people.isEmpty else { return [] }
+        let used = Set(form.tokens.filter { people.contains($0) && !FollowUpResolver.functionWords.contains($0) })
+        guard !used.isEmpty, !namesPersonOf(item, form: form) else { return [] }
+        return used
+    }
+
     /// What follows a person who did something the user asks about ("grace
     /// said", "did priya write").
     private static let personPositionVerbs: Set<String> = [
@@ -2867,7 +2918,11 @@ struct LocalAnchor: Sendable {
     /// such a definite reference ("the projector" for "Re: projector").
     static func namesRecordByTitle(_ item: RetrievalEvidence, form: QuestionForm) -> Bool {
         let title = Set(SourceVocabulary.normalize(item.sourceTitle).tokens)
+        // A title word that is a name of the record's person names the
+        // record only as that person ("the mark on the screen" never names
+        // the chat with Mark Chen, `personWordsUsedAsCommonWords`).
         let titleWords = title.subtracting(genericTitleWords).filter { $0.count > 1 }
+            .subtracting(personWordsUsedAsCommonWords(of: item, form: form))
         guard !titleWords.isEmpty else { return false }
         let isMail = item.sourceType == SourceConnectorKind.appleMail.rawValue
         if isMail { guard isFromAPerson(item) else { return false } } else if !isRecordTitle(item, title: title) { return false }

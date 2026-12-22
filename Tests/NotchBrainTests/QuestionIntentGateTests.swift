@@ -164,24 +164,36 @@ struct QuestionIntentGateTests {
         #expect(fixture.provider.lastMessages.isEmpty, "no model answer was asked for")
     }
 
-    @Test("A personal label reads a record the rule gate finds no tie to")
-    func personalLabelReadsWhatTheRulesMiss() async throws {
-        let question = "Which adapter is needed for the talk?"
-        let vectors = [question: Self.vector(of: "Re: projector")]
+    /// What the label lifts: the rule gate's reading that the question
+    /// names nothing local, or the strict tier's demand that meaning
+    /// confirm a tie. Each question names the mail as the user's record (by
+    /// its subject after "the", or by its sender as a person), and none is
+    /// close to it in meaning.
+    @Test("A personal label reads a record tied to the question that the rule gate turns down")
+    func personalLabelReadsTiedRecordsTheRulesMiss() async throws {
+        let questions = [
+            "Which adapter does the projector need?", "How long a cable for the projector?",
+            "Do we still need a long cable from Lina?", "Should I buy the hdmi adapter Lina mentioned?",
+        ]
+        let far = TopicEmbedder.vector(for: "photosynthesis biology cells")
+        let vectors = Dictionary(uniqueKeysWithValues: questions.map { ($0, far) })
         let rules = try await HybridRetrievalFixture(notes: Self.corpus, queryVectors: vectors)
         defer { rules.removeTemporaryFiles() }
-        try await rules.ask(question)
-        let ruled = rules.lastPromptText.contains("PRIV-PROJ")
-
         let fixture = try await HybridRetrievalFixture(
             notes: Self.corpus,
             queryVectors: vectors,
             intentClassifier: StubIntentClassifier { _ in .personal }
         )
         defer { fixture.removeTemporaryFiles() }
-        try await fixture.ask(question)
-        #expect(fixture.lastPromptText.contains("PRIV-PROJ"), "rules alone: \(ruled)")
-        #expect(!fixture.lastPromptText.contains("PRIVATE-LEAK"))
+        for question in questions {
+            try await rules.ask(question)
+            #expect(rules.traces.last?.evidence.isEmpty == true, "the rules alone: \(question)")
+            try await fixture.ask(question)
+            let trace = try #require(fixture.traces.last)
+            #expect(trace.evidence.map(\.item.documentTitle) == ["Re: projector"], "\(question)")
+            #expect(fixture.lastPromptText.contains("PRIV-PROJ"), "\(question)")
+            #expect(trace.gate?.semanticReason == "personal intent: candidate tied to the question as the user's record")
+        }
     }
 
     @Test("A personal label on a writing request with nothing found still gets a model answer")
@@ -202,21 +214,26 @@ struct QuestionIntentGateTests {
 
     @Test("A classifier that times out gives no label, and the rule gate decides")
     func timeoutFallsBackToTheRules() async throws {
-        let (client, _) = IntentChatURLProtocol.client(replying: .init(content: "GENERAL", delay: 3))
+        // The reply would come long after the timeout; the bounds below
+        // leave room for a machine busy with the whole suite.
+        let (client, _) = IntentChatURLProtocol.client(replying: .init(content: "GENERAL", delay: 12))
         let classifier = OllamaQuestionIntentClassifier(client: client, timeout: .milliseconds(150))
         let started = ContinuousClock.now
         let label = await classifier.classify(QuestionIntentInput(question: "What is Kubernetes?"), model: "qwen3:8b")
         #expect(label == nil)
-        #expect(started.duration(to: .now) < .seconds(2))
+        #expect(started.duration(to: .now) < .seconds(6))
 
         let fixture = try await HybridRetrievalFixture(notes: Self.corpus, intentClassifier: classifier)
         defer { fixture.removeTemporaryFiles() }
         // The rules read the note (a "GENERAL" that came in time would not).
-        try await fixture.ask("When is the Zephyr budget due?")
+        var history = [ChatMessage]()
+        let grounding = AnswerGroundingRecorder()
+        try await fixture.ask("When is the Zephyr budget due?", history: &history, grounding: grounding)
+        #expect(grounding.isProvisional, "decided without a label: not stored for replay")
         let gate = try #require(fixture.traces.last?.gate)
         #expect(fixture.lastPromptText.contains("PRIV-ZEPHYR"))
         #expect(gate.intent == .unavailable && gate.intentDecision == .fallback)
-        #expect((gate.intentLatencyMs ?? .max) < 2_000)
+        #expect((gate.intentLatencyMs ?? .max) < 6_000)
         // And keep a general question general.
         let answer = try await fixture.ask("What is Kubernetes?")
         #expect(answer == "A general answer.")
@@ -243,22 +260,83 @@ struct QuestionIntentGateTests {
         #expect(OllamaQuestionIntentClassifier.intent(inReply: "Personal") == .personal)
     }
 
+    @Test("An answer the rule gate decided only because the check gave no label is not cached")
+    func fallbackAnswerIsNotCached() async throws {
+        // A labelled answer is not provisional.
+        let labelled = try await HybridRetrievalFixture(notes: Self.corpus, intentClassifier: StubIntentClassifier { _ in .general })
+        defer { labelled.removeTemporaryFiles() }
+        var history = [ChatMessage]()
+        let grounding = AnswerGroundingRecorder()
+        try await labelled.ask("What is Kubernetes?", history: &history, grounding: grounding)
+        #expect(!grounding.isProvisional)
+
+        // The cache stores an answer unless the responder marked it.
+        for provisional in [false, true] {
+            let upstream = ProvisionalMarkingResponder(marksProvisional: provisional)
+            let responder = ResponseCachingResponder(
+                upstream: upstream,
+                cache: InMemoryResponseCache(),
+                sourceRevisionProvider: FixedRevision(),
+                selectedModel: { "qwen3:8b" }
+            )
+            for _ in 0..<2 {
+                for try await _ in responder.stream(ChatRequest(question: "Summarize the plan")) {}
+            }
+            #expect(await upstream.calls == (provisional ? 2 : 1), "provisional: \(provisional)")
+        }
+    }
+
+    @Test("A personal label never passes a record that shares only its topic with the question")
+    func personalLabelNeedsARecordTie() async throws {
+        let notes: [Note] = Self.corpus + [
+            .init(.messages, "Neha Kapoor", "Neha: mortgage rates are up to 7 percent, lock ours before the 20th. PRIVATE-LEAK-NEHA",
+                  metadata: ["chatName": "Neha Kapoor", "participants": "Neha Kapoor", "senderOrHandle": "Neha Kapoor"]),
+        ]
+        let questions = [
+            "Are mortgage rates up to 7 percent?", "Do Kubernetes pods restart nightly?",
+            "Kubernetes pods restart nightly why", "My friend says mortgage rates are up to 7 percent, true?",
+        ]
+        let vectors = Dictionary(uniqueKeysWithValues: questions.map { question in
+            (question, question.contains("mortgage")
+                ? TopicEmbedder.vector(for: notes.last!.title + " " + notes.last!.text)
+                : Self.vector(of: "Kubernetes notes"))
+        })
+        let fixture = try await HybridRetrievalFixture(
+            notes: notes,
+            queryVectors: vectors,
+            intentClassifier: StubIntentClassifier { _ in .personal }
+        )
+        defer { fixture.removeTemporaryFiles() }
+        for question in questions {
+            try await fixture.ask(question)
+            let trace = try #require(fixture.traces.last)
+            #expect(trace.evidence.isEmpty, "\(question): \(trace.evidence.map(\.item.documentTitle))")
+            #expect(!fixture.lastPromptText.contains("PRIVATE-LEAK"), "\(question)")
+            #expect(trace.gate?.intent == .personal)
+        }
+        // Tied by the person the question names, the same chat is read.
+        try await fixture.ask("Did Neha say mortgage rates are up to 7 percent?")
+        #expect(fixture.lastPromptText.contains("PRIVATE-LEAK-NEHA"))
+    }
+
     // MARK: What the check sees
 
-    @Test("The classifier is sent titles only, never chunk text, with the chat's settings")
-    func classifierPromptHoldsTitlesOnly() async throws {
+    @Test("The classifier is sent the question only, never a title or chunk text, with the chat's settings")
+    func classifierPromptHoldsTheQuestionOnly() async throws {
         let (client, port) = IntentChatURLProtocol.client(replying: .init(content: "PERSONAL"))
         let fixture = try await HybridRetrievalFixture(
             notes: Self.corpus,
             intentClassifier: OllamaQuestionIntentClassifier(client: client)
         )
         defer { fixture.removeTemporaryFiles() }
-        try await fixture.ask("When is the Zephyr budget due?")
+        try await fixture.ask("When is Zephyr due?")
         let body = try #require(IntentChatURLProtocol.requestBodies(port: port).last)
         let text = try #require(String(data: body, encoding: .utf8))
-        #expect(text.contains("Zephyr budget"), "the candidate's title")
-        for chunkText in ["PRIV-ZEPHYR", "40k", "Meera", "30 June"] {
-            #expect(!text.contains(chunkText), "\(chunkText) reached the classifier")
+        #expect(text.contains("Question: When is Zephyr due?"))
+        // Titles of the keyword candidates raise public questions labelled
+        // personal (redesign fix round 1): none is sent.
+        for itemText in ["Zephyr budget", "Kubernetes notes", "PRIV-ZEPHYR", "40k", "Meera", "30 June"] {
+            #expect(!text.contains(itemText), "\(itemText) reached the classifier")
         }
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
         let options = try #require(json["options"] as? [String: Any])
@@ -274,19 +352,13 @@ struct QuestionIntentGateTests {
         #expect(fixture.traces.last?.gate?.intentDecision == .classifier)
     }
 
-    @Test("The input carries at most five distinct titles, and the previous question only for a continuation")
-    func inputCarriesTitlesAndTheContinuedQuestion() async throws {
-        let input = QuestionIntentInput(
-            question: "q",
-            candidateTitles: ["A", "a", "B", "C", "", "D", "E", "F"]
-        )
-        #expect(input.candidateTitles == ["A", "B", "C", "D", "E"])
+    @Test("The input carries the previous question only for a continuation")
+    func inputCarriesTheContinuedQuestion() async throws {
         let messages = OllamaQuestionIntentClassifier.messages(for: QuestionIntentInput(
-            question: "And next week?", previousQuestion: "When is my dentist appointment?", candidateTitles: ["Dentist"]
+            question: "And next week?", previousQuestion: "When is my dentist appointment?"
         ))
         #expect(messages.count == 2 && messages[0].role == .system)
-        #expect(messages[1].content.contains("Previous question in this chat: When is my dentist appointment?"))
-        #expect(messages[1].content.contains("Dentist"))
+        #expect(messages[1].content == "Previous question in this chat: When is my dentist appointment?\nQuestion: And next week?")
 
         let stub = StubIntentClassifier { _ in .personal }
         let fixture = try await HybridRetrievalFixture(notes: Self.corpus, intentClassifier: stub)
@@ -343,17 +415,17 @@ struct QuestionIntentGateTests {
         let model = ProcessInfo.processInfo.environment["NOTCHBRAIN_LIVE_CHAT_MODEL"] ?? "qwen3:8b"
         let classifier = OllamaQuestionIntentClassifier(client: OllamaClient(), timeout: .seconds(30))
         let questions: [(QuestionIntentInput, QuestionIntent)] = [
-            (.init(question: "When is my dentist appointment?", candidateTitles: ["Dentist"]), .personal),
-            (.init(question: "What did Riya say about the venue?", candidateTitles: ["Riya Sharma", "Venue options"]), .personal),
-            (.init(question: "Which hotel did we book in Goa?", candidateTitles: ["Goa trip"]), .personal),
-            (.init(question: "Is the Zephyr budget approved?", candidateTitles: ["Zephyr budget"]), .personal),
+            (.init(question: "When is my dentist appointment?"), .personal),
+            (.init(question: "What did Riya say about the venue?"), .personal),
+            (.init(question: "Which hotel did we book in Goa?"), .personal),
+            (.init(question: "Is the Zephyr budget approved?"), .personal),
             (.init(question: "kal meeting kitne baje hai?"), .personal),
             (.init(question: "And who signs it off?", previousQuestion: "When does the mobile crew bump go out?"), .personal),
-            (.init(question: "What is Kubernetes?", candidateTitles: ["Kubernetes notes"]), .general),
+            (.init(question: "What is Kubernetes?"), .general),
             (.init(question: "How do I boil an egg?"), .general),
-            (.init(question: "What is the capital of Japan?", candidateTitles: ["Japan trip"]), .general),
-            (.init(question: "Does rice need soaking before cooking?", candidateTitles: ["Ben Rice"]), .general),
-            (.init(question: "Explain compound interest", candidateTitles: ["Compound interest"]), .general),
+            (.init(question: "What is the capital of Japan?"), .general),
+            (.init(question: "Does rice need soaking before cooking?"), .general),
+            (.init(question: "Explain compound interest"), .general),
             (.init(question: "Why is the sky blue?"), .general),
         ]
         // Loads the model; not counted.
@@ -395,4 +467,33 @@ struct QuestionIntentGateTests {
         #expect((gate.intentLatencyMs ?? .max) < 1_500)
         #expect(!provider.embeddingInputs.isEmpty)
     }
+}
+
+/// Answers every question, marking the answer provisional when asked to.
+private actor ProvisionalMarkingResponder: ChatResponder {
+    let marksProvisional: Bool
+    private(set) var calls = 0
+
+    init(marksProvisional: Bool) {
+        self.marksProvisional = marksProvisional
+    }
+
+    func respond(to prompt: String) async throws -> String { "An answer." }
+
+    nonisolated func stream(_ request: ChatRequest) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { continuation in
+            Task {
+                await self.count()
+                if self.marksProvisional { request.grounding?.markProvisional() }
+                continuation.yield("An answer.")
+                continuation.finish()
+            }
+        }
+    }
+
+    private func count() { calls += 1 }
+}
+
+private struct FixedRevision: SourceRevisionProviding {
+    func currentSourceRevision() async -> String { "sources-v1" }
 }

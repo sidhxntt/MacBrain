@@ -39,7 +39,8 @@ struct ResponseCacheKey: Sendable, Hashable {
     /// hash material without it, so none of them can match a key built now.
     /// 3: folder sources embed a ranked, budgeted subset (Task C4).
     /// 4: structured questions are answered by typed operations (Task 10).
-    static let pipelineVersion = 4
+    /// 5: the relevance gate asks the intent check first (Task 8).
+    static let pipelineVersion = 5
 
     let value: String
     let model: String
@@ -242,7 +243,10 @@ struct ResponseCachingResponder: ChatResponder {
                         response.append(token)
                         continuation.yield(token)
                     }
-                    if ResponseCachePolicy.mayStore(response) {
+                    // An answer the rule gate decided only because the
+                    // intent check gave no label is not replayed: the key
+                    // cannot tell it from one the check decided.
+                    if ResponseCachePolicy.mayStore(response), !grounding.isProvisional {
                         await cache.store(
                             CachedResponse(text: response, citedChunkIDs: grounding.chunkIDs),
                             for: key

@@ -287,6 +287,9 @@ permissions, or authority to change sources.
 An answer is not trustworthy merely because it sounds confident. Citation
 validation ensures a rendered citation maps to accepted evidence, while source
 cards retain the information needed to inspect or open the original material.
+A stronger check also compares the checkable facts of each cited sentence
+(numbers, dates, identifiers, names) with the excerpt it cites, and asks the
+model again, or shows the excerpts, when they are not there.
 Search-only mode can stop before generation and show evidence directly when a
 model is unnecessary or unavailable.
 
@@ -423,7 +426,18 @@ architecture relies on system-level safeguards:
 This architecture makes answers more inspectable and better grounded; it cannot
 prove every generated sentence is logically correct. A valid citation proves a
 cited excerpt exists and was accepted as evidence, not that the model drew the
-only possible conclusion from it.
+only possible conclusion from it. A support check that looks for a sentence's numbers,
+dates, and names in its excerpt catches invented details, not wrong
+reasoning over correct ones.
+
+Deciding whether a question is about the user's own data is itself hard.
+Word rules alone either let general questions pull a local note on the same
+topic or turn away personal questions phrased without "my". Asking a small
+local model for a one-word label separates the two far better, but it is a
+model: it can mislabel, and it must have a rule-based fallback for when it is
+slow or unavailable. Measure both kinds of error (general questions that read
+local content, personal questions that find nothing) on questions the
+implementation was never tuned against.
 
 Vector similarity is useful but not magic. Ranking quality depends on the
 corpus, embedding model, chunking policy, and question. A knowledge graph can
@@ -442,6 +456,22 @@ application supplies a macOS interface; its connectors normalize selected local
 sources; SQLite, FTS5, and local vectors support retrieval; its evidence and
 citation policies bound and validate answer-time context; and Ollama is the
 initial local `InferenceProvider` implementation.
+
+The concrete choices NotchBrain makes at each step:
+
+| Step | NotchBrain's implementation |
+| --- | --- |
+| Normalize | Connectors write dates as ISO 8601 with an offset at ingestion. Mail reads full message bodies from Mail's local `.emlx` files (text/plain preferred, HTML stripped, quoted-printable, base64, and charsets decoded, 64 KiB cap; Trash included and labelled, Junk and Drafts skipped). Messages decodes `attributedBody` text and groups messages into one document per conversation and day. Safari history comes from `History.db`; a locked browser database is read from a private temporary copy that is deleted afterwards. Calendar reads EventKit in one-year slices from two years back to one year ahead. |
+| Chunk | Structural chunker (headings, paragraphs, sentences; 1,200 characters). Folder sources skip lock files, minified and generated files, large data dumps, dependency and build folders, and duplicate Git worktrees, and cap chunks per file. |
+| Keyword index | FTS5 with stemming and accent folding over title, body, and metadata-value columns, ranked by a field-weighted BM25 (BM25F). |
+| Vector index | `nomic-embed-text` with its `search_document:` / `search_query:` prefixes and a title/date/kind header, truncated to 256 of 768 dimensions (Matryoshka), held in memory as 16-bit floats and scored with Accelerate. Batched, retried embedding with a backfill keeps coverage complete. |
+| Fuse | Reciprocal rank fusion (`k` = 60) of keyword and vector lists, raw scores kept per candidate; at most two chunks per document. |
+| Decide relevance | A one-word intent check by the local chat model (personal or general) in front of a rule-based relevance gate; the rule gate decides alone when the check gives no label within 1.5 s. Personal questions with nothing accepted get a fixed not-found reply; general questions never pull local content that merely shares their topic. |
+| Structured questions | Typed connector queries with named arguments answer date, person, and status questions from stored fields, with a date-phrase resolver driven by an injected clock and calendar. |
+| Generate | Today's date in the prompt, 8,192-token context, 1,024-token answers, a `NOT_IN_SOURCES` signal for answers the excerpts do not hold. |
+| Validate | Every `[S#]` must resolve to accepted evidence, and the web addresses, emails, dates, identifiers, numbers, and names of a cited sentence must appear in the blocks it cites; one corrective retry for a cited answer, then the excerpts are shown instead. |
+| Cache | Versioned response cache that never replays date-dependent, follow-up, or not-found answers. |
+| Measure | An opt-in real-data eval harness that runs the real pipeline over a private copy of the index and writes metrics only. |
 
 Those details are useful examples, but they are not requirements of the
 pattern. Another system could use a different operating system, interface,

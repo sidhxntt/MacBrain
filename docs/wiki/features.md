@@ -16,15 +16,17 @@ NotchBrain does not continuously read keystrokes, screens, clipboard history, br
 
 ## User-selected knowledge sources — implemented foundation
 
-The source library offers folders, Git repositories, Apple productivity data, browser profiles, Messages, Photos metadata, Apple Books, and meeting transcript files through individual connector records. Health describes access, item count, last successful sync, pause/resume, and failure state. Source content becomes searchable only after a successful local commit; one failed connector leaves other committed sources usable.
+The source library offers folders, Git repositories, Apple productivity data, browser profiles, Messages, Photos metadata, Apple Books, and meeting transcript files through individual connector records. Mail is indexed with full message bodies, Messages by conversation and day, Safari with its history, and Calendar across two years back and one ahead. Large folders skip lock, minified, generated, and data-dump files. Health describes access, item count, embedding coverage, excluded-file counts, last successful sync, pause/resume, and failure state. Source content becomes searchable only after a successful local commit; one failed connector leaves other committed sources usable.
 
 Availability is connector- and machine-dependent. Some sources require TCC, Automation, or Full Disk Access and report a recovery state instead of trying to bypass macOS.
 
 ## Evidence-grounded retrieval — implemented foundation
 
-`HybridEvidenceRetriever` combines lexical and semantic candidates, applies deduplication, source diversity, recency, graph-aware expansion where present, and an evidence budget. `EvidenceAcceptancePolicy` rejects unsuitable records; `CitationValidator` ensures rendered citations refer to accepted excerpts. Search-only mode returns the evidence without invoking a model.
+`HybridEvidenceRetriever` gathers keyword (BM25F) and semantic candidates together, fuses them by reciprocal rank fusion, removes near-duplicates, keeps at most two chunks per document, and applies an evidence budget. A local intent check labels each question personal or general before `EvidenceAcceptancePolicy` decides which records may be used, so "What is Kubernetes?" is answered from general knowledge even beside a local Kubernetes note, while "When is the dentist?" searches your data. A personal question with nothing found gets a plain "couldn't find this in your connected sources" reply rather than a guess. Date, person, and status questions ("meetings next week", "emails from Sam", "overdue reminders") are answered by typed queries over connector fields. `CitationValidator` ensures rendered citations refer to accepted excerpts, and `CitationSupportCheck` checks that each cited sentence's addresses, dates, identifiers, numbers, and names appear in the blocks it cites, retrying once before showing the excerpts instead. Search-only mode returns the evidence without invoking a model.
 
-This is a defense against unsupported claims, not a guarantee that a local model will never make an incorrect inference. The prompt requires uncertainty when support is weak or conflicting.
+This is a defense against unsupported claims, not a guarantee that a local model will never make an incorrect inference. The prompt carries today's date and requires uncertainty when support is weak or conflicting. Accuracy is measured on your own data with the opt-in `make eval` harness.
+
+<!-- NUMBERS:eval-overall -->
 
 ## Local inference, memories, and recovery — implemented foundation
 

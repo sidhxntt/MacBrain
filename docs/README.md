@@ -4,6 +4,12 @@
 
 NotchBrain uses Ollama only through `127.0.0.1`. It never needs a hosted AI account or API key. By default it also knows a bounded local system profile—current account display name, Mac/chip, memory, macOS, disk capacity, locale, and time zone—without indexing personal content. See [Phase 04 — Ollama and Local Model Setup](./MVP/04-ollama.md) for setup, privacy boundaries, and manual acceptance steps.
 
+## Answer accuracy
+
+Answers are built from local evidence through hybrid retrieval (BM25F keyword search and 256-dimension Matryoshka vectors fused by reciprocal rank fusion), a local intent check in front of the relevance gate, typed connector queries for date, person, and status questions, and a citation support check. [Architecture](./architecture.md) describes the pipeline and [Local-first RAG architecture](./local-first-rag-architecture.md#notchbrain-as-one-implementation) walks through it. Accuracy is measured on the user's own data with `make eval` and `make eval-prepared`; the questions file `eval/questions.local.json`, results, and snapshots are gitignored and stay on the Mac. See [eval/README.md](../eval/README.md) and [Beta metrics](./beta-metrics.md#real-data-answer-accuracy).
+
+<!-- NUMBERS:eval-overall -->
+
 This is the self-contained source of truth for NotchBrain, a native macOS, local-first AI memory and work assistant with a system-wide edge sidebar.
 
 Documentation path in this workspace: `docs/`
@@ -20,6 +26,8 @@ Documentation path in this workspace: `docs/`
 8. [NotchBrain and Siri AI](./siri-ai-comparison.md) — product positioning and scope comparison.
 9. [Post-MVP roadmap](./superpowers/plans/2026-08-23-notch-brain-post-mvp.md) — future work, not MVP requirements.
 10. [Agentic macOS action layer](./todos/agentic-action-layer.md) — post-MVP Phase 6 plan for user-authorized system and app actions.
+11. [Answer-accuracy plan](./plans/2026-12-20-answer-accuracy.md) and [handoff](./plans/answer-accuracy-handoff.md) — the retrieval, relevance-gate, connector, and eval work behind the current answer pipeline.
+12. [Real-data eval](../eval/README.md) — how to measure answer accuracy on your own data.
 
 ## Relative MVP difficulty
 
@@ -43,7 +51,7 @@ Difficulty is relative to this project’s current native macOS, local-only scop
 
 ## Authority and scope
 
-The MVP is the first shippable product: native SwiftUI/AppKit shell, Ollama, user-selected local sources, SQLite-backed hybrid retrieval, citations, local conversations, memories, and explicit current-context capture. Email, screenshots, calendar/reminder actions, autonomous coding actions, and bundled inference are post-MVP.
+The MVP is the first shippable product: native SwiftUI/AppKit shell, Ollama, user-selected local sources, SQLite-backed hybrid retrieval, citations, local conversations, memories, and explicit current-context capture. Screenshots, email/calendar/reminder write actions, autonomous coding actions, and bundled inference are post-MVP. Read-only Mail, Calendar, Reminders, Contacts, Messages, Photos metadata, Books, and browser-profile connectors exist as opt-in sources.
 
 When documents disagree, use this precedence:
 
@@ -60,6 +68,9 @@ All data stays on the Mac by default. No hosted model or silent whole-disk index
 - **Document**: normalized source metadata and content tracked by the index.
 - **Chunk**: bounded searchable text derived from a document.
 - **Evidence**: retrieved chunks passed to the answerer and mapped to citations.
+- **Relevance gate**: the rules (`EvidenceAcceptancePolicy`) that decide whether retrieved chunks may be used for a question at all, steered by the local intent check's personal or general label.
+- **Intent check**: one short request to the local chat model that labels a question personal (answered only from local evidence) or general (answered without the user's records).
+- **Typed connector query**: a date, person, or status operation over a connector's stored fields (events, mail, messages, reminders, notes) that answers structured questions directly.
 - **Memory**: assistant-created durable information, separate from indexed source content.
 - **Context capture**: one explicit, visible addition such as selected text, clipboard text, active app, or repository/branch metadata.
 
@@ -77,3 +88,6 @@ All data stays on the Mac by default. No hosted model or silent whole-disk index
 - [MVP implementation plan](./superpowers/plans/2026-08-23-notch-brain.md)
 - [Post-MVP implementation plan](./superpowers/plans/2026-08-23-notch-brain-post-mvp.md)
 - [Agentic macOS action layer](./todos/agentic-action-layer.md)
+- [Answer-accuracy plan](./plans/2026-12-20-answer-accuracy.md)
+- [Answer-accuracy handoff](./plans/answer-accuracy-handoff.md)
+- [Real-data eval](../eval/README.md)

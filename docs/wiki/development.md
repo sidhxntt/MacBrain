@@ -5,10 +5,25 @@
 NotchBrain is a Swift Package targeting macOS 14+. Run:
 
 ```bash
-swift test
+make test   # swift test --disable-sandbox with local module caches
 ```
 
-The suite covers panel geometry/activation, stores, migrations and SQLite transactions, chunking/indexing, connector lifecycle/health/query scope, browser profiles, hybrid evidence/citations, Ollama client/provider/setup, streaming, memory/context safeguards, live-Mac routing, graph extraction, and stress/real-backend acceptance paths.
+The suite covers panel geometry/activation, stores, migrations and SQLite transactions, chunking/indexing, BM25F ranking, embedding jobs and vector storage, connector lifecycle/health/query scope and the sync watchdog, Mail `.emlx` and Messages `attributedBody` parsing, browser profiles and Safari history, calendar slicing, folder size rules, hybrid evidence and fusion, the relevance gate and intent labels (scripted classifier), typed queries and date phrases, response-cache policy, citations, Ollama client/provider/setup, streaming, memory/context safeguards, live-Mac routing, graph extraction, and stress/real-backend acceptance paths. Some timing-sensitive tests can fail on a heavily loaded machine; re-run them alone before treating a failure as real.
+
+Opt-in suites, off by default:
+
+| Variable | Runs |
+|---|---|
+| `NOTCHBRAIN_LIVE_OLLAMA=1` | Live local-Ollama integration tests. |
+| `NOTCHBRAIN_LIVE_INTENT=1` | The intent check against the real local chat model on synthetic questions. |
+| `NOTCHBRAIN_REAL_BACKEND_QUESTIONS=1` | The user-approved local-data acceptance check (`NOTCHBRAIN_REAL_BACKEND_QUESTION_LIMIT` caps it). |
+| `NOTCHBRAIN_VECTOR_BENCH_ROWS`, `NOTCHBRAIN_VECTOR_BENCH_DIMENSION` | Size of the vector-search micro-benchmark (default 50,000 × 768). |
+
+## Real-data eval
+
+`make eval` scores the real answer pipeline against your own questions over a private copy of your index; `make eval-prepared` first re-chunks and re-embeds that copy so an older snapshot is measured in the current index format. The questions file `eval/questions.local.json` and everything under `eval/results/` and `eval/snapshots/` are gitignored. Quit NotchBrain and have Ollama running first. Variables (`NOTCHBRAIN_EVAL_DATA_DIR`, `NOTCHBRAIN_EVAL_PREPARE`, `NOTCHBRAIN_EVAL_INTENT=off`, and others) and every result column are described in `eval/README.md`.
+
+`scripts/index-diagnostics.sh` prints read-only aggregate counts for the live database (chunks against embeddings per index identifier, jobs by state) without any content.
 
 ## Evidence hierarchy
 

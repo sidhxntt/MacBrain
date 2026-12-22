@@ -558,17 +558,17 @@ final class EvalScoringTests: XCTestCase {
 
         XCTAssertEqual(EvalReportRenderer.fileStem(generatedAt: generatedAt, revision: "abc1234"), "20261220-090507-abc1234")
         XCTAssertEqual(table, """
-        | Group | n | hit@6 | hit@16 | MRR | Evidence hit | Answer correct | Answer correct (model) | Fallback | Leak failures |
-        |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-        | overall | 2 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 2/2 (100%) | 2/2 (100%) | 0 | 0 |
-        | (none) | 1 | – | – | – | – | 1/1 (100%) | 1/1 (100%) | 0 | 0 |
-        | appleNotes | 1 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 0 | 0 |
+        | Group | n | hit@6 | hit@16 | MRR | Evidence hit | Answer correct | Answer correct (model) | Fallback | Leak failures | Semantic |
+        |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+        | overall | 2 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 2/2 (100%) | 2/2 (100%) | 0 | 0 | – |
+        | (none) | 1 | – | – | – | – | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – |
+        | appleNotes | 1 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – |
         """)
         XCTAssertEqual(categoryTable, """
-        | Group | n | hit@6 | hit@16 | MRR | Evidence hit | Answer correct | Answer correct (model) | Fallback | Leak failures |
-        |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-        | lookup | 1 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 0 | 0 |
-        | public | 1 | – | – | – | – | 1/1 (100%) | 1/1 (100%) | 0 | 0 |
+        | Group | n | hit@6 | hit@16 | MRR | Evidence hit | Answer correct | Answer correct (model) | Fallback | Leak failures | Semantic |
+        |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+        | lookup | 1 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – |
+        | public | 1 | – | – | – | – | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – |
         """)
         XCTAssertTrue(markdown.hasPrefix("# NotchBrain eval 20261220-090507-abc1234\n"))
         XCTAssertTrue(markdown.contains("- Questions skipped: 3 (invalid 1, unfilled 2)"))
@@ -604,6 +604,7 @@ final class EvalScoringTests: XCTestCase {
             "id", "category", "connector", "route", "terminal", "candidateCount", "evidenceCount",
             "latencyMs", "expectedRank", "hitAt6", "hitAt16", "evidenceHit", "citationHit",
             "factsMatched", "leaked", "fallback", "answerCorrect", "answerCorrectModel",
+            "semanticSearch", "semantic",
         ]
 
         XCTAssertEqual(questions.map { Set($0.keys) }, [expectedKeys, expectedKeys])

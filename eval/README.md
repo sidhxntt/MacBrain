@@ -82,10 +82,63 @@ next run.
 | `NOTCHBRAIN_EVAL_RESULTS_DIR` | `eval/results` in this checkout |
 | `NOTCHBRAIN_LIVE_CHAT_MODEL` | `qwen3:8b` |
 | `NOTCHBRAIN_LIVE_EMBEDDING_MODEL` | `nomic-embed-text` |
+| `NOTCHBRAIN_EVAL_PREPARE` | empty (no preparation); `rechunk`, `embed`, or `rechunk,embed` — see below |
+| `NOTCHBRAIN_EVAL_PREPARE_BUDGET_MIN` | `30` (minutes the `embed` step may run) |
+| `NOTCHBRAIN_EVAL_PREPARED_CACHE` | `0`; `1` keeps the prepared copy for the next run |
+| `NOTCHBRAIN_EVAL_PREPARED_CACHE_DIR` | `eval/snapshots` in this checkout |
 
 To score against a fixed copy of your data (for example one taken before an
 index-format change), put the copy in `eval/snapshots/<name>/` and set
 `NOTCHBRAIN_EVAL_DATA_DIR` to that directory.
+
+### Measure the index the user gets after relaunch: `make eval-prepared`
+
+A copy of an older database is only *migrated* by the harness. Migrations do
+not re-chunk documents (that happens inside the app's next sync commit) and an
+index-format change can drop every stored vector (migration 25 does), so a
+plain `make eval` on such a copy measures the old chunks with no semantic
+search at all. `make eval-prepared` first brings the copy to the format the
+current build produces, then asks the questions:
+
+```sh
+make eval-prepared NOTCHBRAIN_EVAL_DATA_DIR="$PWD/eval/snapshots/<name>"
+```
+
+It sets `NOTCHBRAIN_EVAL_PREPARE=rechunk,embed` and
+`NOTCHBRAIN_EVAL_PREPARED_CACHE=1` (override either on the command line, e.g.
+`make eval-prepared NOTCHBRAIN_EVAL_PREPARE=rechunk`). The steps only ever run
+on the temporary copy; the data directory is never written to.
+
+- `rechunk`: every verified source that holds documents split by an older
+  chunker is committed again through the same database commit the app makes
+  after a file scan that found nothing new. That re-chunks the documents from
+  the text already stored in the database, in one verified transaction; no
+  connector (Mail, Notes, files, …) is read. A source whose index is not
+  verified is left as it is and counted.
+- `embed`: runs the app's embedding backfill (the same batches, retries and
+  set-aside rules as the app, current index identifier, Ollama at
+  `127.0.0.1`) until every live chunk has a vector, the budget
+  (`NOTCHBRAIN_EVAL_PREPARE_BUDGET_MIN`, default 30 minutes) runs out, or the
+  backfill stops making progress. It needs the embedding model installed
+  (`NOTCHBRAIN_LIVE_EMBEDDING_MODEL`); otherwise the eval skips. Progress is
+  printed as counts every 30 seconds, and the final coverage per connector
+  kind is printed and written to the results.
+
+With the cache on, the prepared copy is kept in
+`eval/snapshots/<data dir name>-prepared-<key>/` (`macbrain.sqlite`,
+`local-sources.json`, and `prepared.json` holding the key and the coverage it
+reached — counts only). The key is a short hash of the schema version, the
+`DocumentChunker` version, the embedding index identifier (model, prefixes,
+dimensions, header, storage format), the steps, and the size and modification
+time of the data directory's files. A build that changes any of them, or a
+new snapshot in the same directory, gets a new key, so a stale prepared copy
+is never reused. A later run with the same key starts from the cache and only
+does what is left — an `embed` that ran out of budget continues where it
+stopped — and updates the cache. Like the snapshot, the cache is your personal
+data: it is gitignored and readable by you only; delete the
+`*-prepared-*` directories whenever you like. When comparing commits from
+several worktrees, point `NOTCHBRAIN_EVAL_PREPARED_CACHE_DIR` at one shared
+directory so commits with the same index format reuse one prepared copy.
 
 To score an older commit, check it out in a worktree and point it at this
 checkout's questions and results:
@@ -115,6 +168,7 @@ per category. Both are also printed to the test log.
 | Answer correct (model) | The same, but an answer that fell back to raw evidence excerpts counts as wrong. |
 | Fallback | Answers that are raw evidence excerpts instead of a model answer (terminal `citation-fallback` or `lexical-fallback`). |
 | Leak failures | Public questions that failed the leak check. |
+| Semantic | Questions where vector search contributed at least one retrieval candidate, out of the questions for which a semantic (vector) step ran. `0/n` means vector search ran but found nothing — on a migrated copy without `embed`, usually because no vectors exist. |
 
 Which questions a column counts:
 
@@ -143,6 +197,20 @@ when a metric does not apply):
 | `factsMatched` | Every expected fact appears in the answer. |
 | `leaked` | Public questions only. |
 | `fallback`, `answerCorrect`, `answerCorrectModel` | As above. |
+| `semanticSearch` | What the semantic step of the last retrieval stage covered, counts only: `matches` (vector candidates), `searched` (sources scored), `pending` (sources still loading when the search stopped waiting), `skipped` (sources over the vector memory cap), `failed` (the question could not be embedded or searched). `null` when no semantic step ran. |
+| `semantic` | `matches` > 0; `null` when no semantic step ran. |
 
 The JSON also holds `summary` (overall and per connector), `categorySummary`,
-and `skipped` (question ID to reason).
+`skipped` (question ID to reason), and `preparation`:
+
+| Key | Meaning |
+|---|---|
+| `steps` | The preparation steps that ran, `[]` for none. |
+| `cacheKey`, `cacheReused` | The prepared-cache key (`null` without the cache) and whether this run started from it. |
+| `schemaVersion`, `chunkerVersion`, `indexIdentifier` | The index format the copy was measured in. |
+| `rechunk` | `sources`, `documents`, `chunksBefore`, `chunksAfter`, `unverifiedSources`; `null` when the step did not run. |
+| `embed` | `embeddedChunks` (this run), `elapsedSeconds`, `budgetSeconds`, `stopReason` (`complete`, `budget`, `stalled`); `null` when the step did not run. |
+| `coverage` | Per connector kind: `sources`, `embeddedChunks`, `liveChunks`, `setAsideChunks` (chunks the model could not embed), under `indexIdentifier`. Counted on every run, prepared or not. |
+
+The `.md` file ends with the same information as an "Index preparation"
+section, which is also printed to the test log.

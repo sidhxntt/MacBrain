@@ -22,6 +22,13 @@ struct RealDataEvalConfiguration: Sendable {
     var traceGracePeriod: Duration = .seconds(2)
     /// Where the temporary copy of the data directory is created.
     var workRoot: URL = FileManager.default.temporaryDirectory
+    /// Steps run on the copy before the questions (`NOTCHBRAIN_EVAL_PREPARE`).
+    var preparation: EvalPreparationOptions = .none
+    /// Where prepared copies are kept when `preparation.usesCache` is set
+    /// (`eval/snapshots`); `nil` disables the cache.
+    var preparedCacheRoot: URL?
+    /// Receives the counts-only preparation progress lines.
+    var log: @Sendable (String) -> Void = EvalProgressLog.write
 }
 
 struct RealDataEvalResult: Sendable {
@@ -44,14 +51,21 @@ struct RealDataEvalRunner {
         let plan = try loadPlan()
         try checkDataDirectory()
 
+        let cache = preparedCache()
+
         EvalWorkDirectory.sweepStale(in: configuration.workRoot)
         let workDirectory = try EvalWorkDirectory.create(in: configuration.workRoot)
         defer { try? FileManager.default.removeItem(at: workDirectory) }
-        try copyDataDirectory(to: workDirectory)
+        let reusesCache = cache?.isUsable == true
+        if let cache, reusesCache {
+            configuration.log("prepare: starting from prepared cache \(cache.key.digest)")
+            try copyDataDirectory(from: cache.directory, to: workDirectory)
+        } else {
+            try copyDataDirectory(from: configuration.dataDirectory, to: workDirectory)
+        }
 
-        let database = try NotchBrainDatabase(
-            url: workDirectory.appendingPathComponent(Self.databaseFileName)
-        )
+        let databaseURL = workDirectory.appendingPathComponent(Self.databaseFileName)
+        let database = try NotchBrainDatabase(url: databaseURL)
         let repository = LocalSourceRepository(
             fileURL: workDirectory.appendingPathComponent(Self.sourcesFileName),
             database: database
@@ -61,6 +75,13 @@ struct RealDataEvalRunner {
             throw RealDataEvalSkip(description: "The NotchBrain database copy has no connected sources.")
         }
         try await checkProvider()
+        let preparation = try await prepare(
+            database: database,
+            databaseURL: databaseURL,
+            workDirectory: workDirectory,
+            cache: cache,
+            reusesCache: reusesCache
+        )
 
         let chatModel = configuration.chatModel
         let embeddingModel = configuration.embeddingModel
@@ -103,7 +124,8 @@ struct RealDataEvalRunner {
             chatModel: chatModel,
             embeddingModel: embeddingModel,
             skipped: plan.skipped,
-            questions: scores
+            questions: scores,
+            preparation: preparation
         )
         return try write(report)
     }
@@ -137,12 +159,100 @@ struct RealDataEvalRunner {
         }
     }
 
-    private func copyDataDirectory(to destination: URL) throws {
+    /// The prepared cache this run may use: only when preparation steps are
+    /// requested with the cache on, and never the data directory itself.
+    private func preparedCache() -> EvalPreparedCache? {
+        let options = configuration.preparation
+        guard options.usesCache, !options.isEmpty, let root = configuration.preparedCacheRoot else {
+            return nil
+        }
+        let cache = EvalPreparedCache(
+            key: .current(
+                embeddingModel: configuration.embeddingModel,
+                steps: options.steps,
+                sourceFingerprint: EvalPreparedCacheKey.sourceFingerprint(of: configuration.dataDirectory)
+            ),
+            root: root,
+            snapshotName: configuration.dataDirectory.lastPathComponent
+        )
+        let dataPath = configuration.dataDirectory.standardizedFileURL.resolvingSymlinksInPath().path
+        guard cache.directory.standardizedFileURL.resolvingSymlinksInPath().path != dataPath else {
+            configuration.log("prepare: the data directory is the prepared cache itself; the cache is not used")
+            return nil
+        }
+        return cache
+    }
+
+    /// Runs the requested steps on the working copy, stores it in the cache
+    /// when that is on and the steps changed something, and counts coverage.
+    private func prepare(
+        database: NotchBrainDatabase,
+        databaseURL: URL,
+        workDirectory: URL,
+        cache: EvalPreparedCache?,
+        reusesCache: Bool
+    ) async throws -> EvalPreparationReport {
+        let options = configuration.preparation
+        let identifier = EmbeddingIndex.currentIdentifier(embeddingModel: configuration.embeddingModel)
+        var report = EvalPreparationReport(indexIdentifier: identifier)
+        report.steps = options.steps
+        report.cacheKey = cache?.key.digest
+        report.cacheReused = reusesCache
+
+        if options.steps.contains(.embed) {
+            try await checkEmbeddingModel()
+        }
+        let preparer = EvalIndexPreparer(
+            database: database,
+            databaseURL: databaseURL,
+            provider: provider,
+            embeddingModel: configuration.embeddingModel,
+            options: options,
+            log: configuration.log
+        )
+        for step in options.steps {
+            switch step {
+            case .rechunk: report.rechunk = try await preparer.rechunk()
+            case .embed: report.embed = try await preparer.embed()
+            }
+        }
+        report.coverage = try await EvalIndexPreparer.coverage(database: database, indexIdentifier: identifier)
+
+        let changed = (report.rechunk?.sources ?? 0) > 0 || (report.embed?.embeddedChunks ?? 0) > 0
+        if let cache, !reusesCache || changed {
+            let total = EvalConnectorCoverage.total(report.coverage)
+            // The questions still run on the prepared copy if the cache
+            // cannot be written; the next run then prepares again.
+            do {
+                try cache.store(
+                    workDirectory: workDirectory,
+                    coverage: report.coverage,
+                    complete: total.pendingChunks == 0
+                )
+                configuration.log("prepare: stored prepared cache \(cache.key.digest)")
+            } catch {
+                configuration.log("prepare: could not store prepared cache \(cache.key.digest): \(error)")
+            }
+        }
+        return report
+    }
+
+    private func checkEmbeddingModel() async throws {
+        let wanted = EmbeddingModelConfiguration.canonicalName(of: configuration.embeddingModel)
+        guard case let .ready(models) = await provider.status(),
+              models.contains(where: { EmbeddingModelConfiguration.canonicalName(of: $0.name) == wanted }) else {
+            throw RealDataEvalSkip(
+                description: "NOTCHBRAIN_EVAL_PREPARE includes embed, but \(configuration.embeddingModel) is not installed in Ollama at 127.0.0.1."
+            )
+        }
+    }
+
+    private func copyDataDirectory(from sourceDirectory: URL, to destination: URL) throws {
         try EvalDatabaseSnapshot.copy(
-            from: configuration.dataDirectory.appendingPathComponent(Self.databaseFileName),
+            from: sourceDirectory.appendingPathComponent(Self.databaseFileName),
             to: destination.appendingPathComponent(Self.databaseFileName)
         )
-        let sources = configuration.dataDirectory.appendingPathComponent(Self.sourcesFileName)
+        let sources = sourceDirectory.appendingPathComponent(Self.sourcesFileName)
         if FileManager.default.fileExists(atPath: sources.path) {
             try FileManager.default.copyItem(
                 at: sources,

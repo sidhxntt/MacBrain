@@ -76,9 +76,9 @@ struct PersonalRoutingTests {
     }
 
     @Test("General questions over the same corpus stay general", arguments: [
-        "What is Kubernetes?", "Why is the sky blue?", "What is the speed of light?", "What is Riya?",
+        "What is Kubernetes?", "Why is the sky blue?", "What is the speed of light?",
         "Who is the CEO of Apple?", "Why is Kubernetes so popular?", "Best time to visit Japan in spring?",
-        "Tokyo flight length", "What's a Kubernetes pod?", "Why do people use Docker?", "Explain Rust ownership",
+        "Tokyo flight length", "What is the Kubernetes cluster?", "What's a Kubernetes pod?", "Why do people use Docker?", "Explain Rust ownership",
         "What is the capital of Japan?",
     ])
     func generalQuestionsStayGeneral(question: String) async throws {
@@ -204,5 +204,124 @@ struct PersonalRoutingTests {
         #expect(trace.candidates.map(\.documentTitle).contains("Garden"), "The vector search did rank it.")
         #expect(trace.evidence.map(\.item.documentTitle) == ["Aurora beta decision"])
         #expect(!fixture.lastPromptText.contains("PRIV-BROAD"))
+    }
+
+    // MARK: Fix round 2
+
+    static let recordCorpus: [Note] = [
+        .init(.appleNotes, "Aurora beta decision", "Riya owns the Aurora beta decision. PRIV-A"),
+        .init(.appleNotes, "Packing list", "Beach trip packing: sunscreen, towels, snorkel. PRIV-PACK"),
+        .init(.appleNotes, "Lasagna recipe", "Lasagna: bake 45 minutes at 180, ricotta layer. PRIV-LAS"),
+        .init(.appleNotes, "Router reset", "How to reset the router: hold the button for ten seconds. PRIV-ROUTER"),
+        .init(.appleNotes, "Book club", "Book club reads The Overstory next; meets at Maya's. PRIV-BOOK"),
+        .init(.reminders, "Call the bank about the card", "Call the bank about the card. PRIV-BANK", metadata: ["list": "Errands", "completed": "false"]),
+        .init(.reminders, "Buy printer ink", "Buy printer ink. PRIV-INK", metadata: ["list": "Errands", "completed": "false"]),
+        .init(.reminders, "Renew passport", "Renew passport. PRIV-PASSPORT", metadata: ["list": "Admin", "completed": "false"]),
+    ]
+
+    @Test("A reminder asked about by the due date it does not have is found", arguments: [
+        ("When is printer ink due?", "PRIV-INK"), ("Printer ink due date?", "PRIV-INK"),
+        ("When is passport renewal due?", "PRIV-PASSPORT"), ("Bank card call deadline?", "PRIV-BANK"),
+        ("Is calling the bank due this week?", "PRIV-BANK"), ("What's the reminder about the bank?", "PRIV-BANK"),
+        ("When should I buy printer ink?", "PRIV-INK"), ("What's left to do for the passport?", "PRIV-PASSPORT"),
+    ])
+    func reminderWithoutDueDate(question: String, marker: String) async throws {
+        let fixture = try await HybridRetrievalFixture(notes: Self.recordCorpus)
+        defer { fixture.removeTemporaryFiles() }
+
+        try await fixture.ask(question)
+
+        #expect(fixture.lastPromptText.contains(marker), "\(question): \(fixture.traces.last?.gate?.lexicalReason ?? "")")
+    }
+
+    @Test("A question naming another note right after a cited answer reads that note", arguments: [
+        ("What about the packing list?", "PRIV-PACK"), ("What's on the packing list?", "PRIV-PACK"),
+        ("And the lasagna recipe?", "PRIV-LAS"), ("What's the lasagna recipe?", "PRIV-LAS"),
+        ("How to reset the router?", "PRIV-ROUTER"), ("What's in the book club note?", "PRIV-BOOK"),
+    ])
+    func noteNamedAfterACitedAnswer(question: String, marker: String) async throws {
+        let fixture = try await HybridRetrievalFixture(notes: Self.recordCorpus, answers: ["Riya owns it. [S1]"])
+        defer { fixture.removeTemporaryFiles() }
+        var history = [ChatMessage]()
+        try await fixture.ask("Who owns the Aurora beta decision?", history: &history)
+
+        try await fixture.ask(question, history: &history)
+
+        #expect(fixture.lastPromptText.contains(marker), "\(question): \(fixture.traces.last?.gate?.lexicalReason ?? "")")
+    }
+
+    @Test("A known person replying is personal; a named plan's cost is local")
+    func knownPersonAndNamedPlan() async throws {
+        #expect(EvidenceAcceptancePolicy.isPersonal(EvidenceAcceptancePolicy.canonicalTokens("Has Karan replied?")))
+        let fixture = try await HybridRetrievalFixture(notes: Self.corpus)
+        defer { fixture.removeTemporaryFiles() }
+        try await fixture.ask("What does the Aurora plan cost?")
+        #expect(try #require(fixture.traces.last).evidence.map(\.item.documentTitle).contains("Aurora launch"))
+    }
+
+    @Test("While vectors are built, a lookup gets the caveat and a request goes to the model with a note")
+    func backfillCaveatOnlyForLookups() async throws {
+        let pending = Self.corpus.map { note -> Note in
+            var note = note
+            note.vector = []
+            return note
+        }
+        let fixture = try await HybridRetrievalFixture(notes: pending)
+        defer { fixture.removeTemporaryFiles() }
+
+        for request in [
+            "Write a birthday message for my mom", "Help me plan my week", "What should I cook for my kids?",
+            "Can you check my grammar: I has a apple", "Translate my sentence to French: good morning",
+        ] {
+            let answer = try await fixture.ask(request)
+            let trace = try #require(fixture.traces.last)
+            #expect(trace.terminal == "ready", "\(request)")
+            #expect(answer != StreamingChatResponder.personalQuestionWhileIndexingMessage, "\(request)")
+            if trace.evidence.isEmpty, trace.gate?.semanticCoverageIncomplete == true {
+                #expect(fixture.provider.lastSystemPrompt?.contains(StreamingChatResponder.incompleteLocalSearchNote) == true, "\(request)")
+            }
+        }
+
+        let answer = try await fixture.ask("What did my landlord say about the heating?")
+        #expect(answer == StreamingChatResponder.personalQuestionWhileIndexingMessage)
+    }
+
+    @Test("Set-aside chunks and finished passes are not 'not indexed yet'; an open embedding job is")
+    func missingVectorsMeansStillBeingEmbedded() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let database = try NotchBrainDatabase(url: directory.appendingPathComponent("gaps.sqlite"))
+        let identifier = EmbeddingIndex.currentIdentifier(embeddingModel: HybridRetrievalFixture.embeddingModel)
+        let source = StoredSource(kind: "appleNotes", displayName: "Notes")
+        try await database.save(source: source)
+        func insert(_ text: String, vector: [Float]?) async throws -> StoredChunk {
+            let document = StoredDocument(sourceID: source.id, externalID: UUID().uuidString, title: text, text: text, sourceLabel: "Notes")
+            let chunk = StoredChunk(documentID: document.id, sourceID: source.id, text: text, startOffset: 0, endOffset: text.utf16.count)
+            try await database.replace(
+                document: document, chunks: [chunk],
+                embeddings: vector.map { [StoredEmbedding(chunkID: chunk.id, vector: $0, indexIdentifier: identifier)] } ?? []
+            )
+            return chunk
+        }
+
+        let missing = try await insert("No vector yet", vector: nil)
+        #expect(try await database.sourceIDsMissingVectors(indexIdentifier: identifier, sourceIDs: [source.id]) == [source.id],
+                "Nothing embedded yet: the initial backfill.")
+
+        _ = try await insert("Embedded", vector: [1, 0])
+        #expect(try await database.sourceIDsMissingVectors(indexIdentifier: identifier, sourceIDs: [source.id]).isEmpty,
+                "Some vectors and no open job: the last pass finished.")
+
+        try await database.save(job: IndexingJob(sourceID: source.id, kind: .embedding))
+        #expect(try await database.sourceIDsMissingVectors(indexIdentifier: identifier, sourceIDs: [source.id]) == [source.id],
+                "An open embedding job is still filling the gap.")
+
+        _ = try await database.recordEmbeddingFailure(
+            chunkID: missing.id, indexIdentifier: identifier, category: "test",
+            initialRetryDelay: 3_600, maximumRetryDelay: 3_600
+        )
+        #expect(try await database.sourceIDsMissingVectors(indexIdentifier: identifier, sourceIDs: [source.id]).isEmpty,
+                "A chunk the model could not embed is set aside, not pending.")
     }
 }

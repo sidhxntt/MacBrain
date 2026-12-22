@@ -106,7 +106,9 @@ actor HybridEvidenceRetriever {
         var result = makeResult(from: fusion, limit: limit)
         result.semanticSearch = semanticSearch.summary
         result.topCosine = semanticSearch.matches.first.map { Double($0.cosineSimilarity) }
-        result.semanticCoverageIncomplete = !semanticSearch.summary.isComplete
+        // A source over the vector memory cap is a configured state, not
+        // "not indexed yet"; only a failed search or sources still loading are.
+        result.semanticCoverageIncomplete = semanticSearch.failed || !semanticSearch.pendingSourceIDs.isEmpty
         if reportsCoverage, !result.semanticCoverageIncomplete,
            (result.topCosine ?? -1) < configuration.semanticAcceptanceThreshold {
             do {
@@ -191,7 +193,7 @@ actor HybridEvidenceRetriever {
         if let sourceIDs {
             return try await !database.sourceIDsMissingVectors(indexIdentifier: identifier, sourceIDs: sourceIDs).isEmpty
         }
-        return try await database.embeddingCoverage(indexIdentifier: identifier).values.contains { $0.missingChunkCount > 0 }
+        return try await database.embeddingCoverage(indexIdentifier: identifier).values.contains { $0.pendingChunkCount > 0 }
     }
 
     /// Adds one keyword list. The focus list (`recordsSignals: false`) only

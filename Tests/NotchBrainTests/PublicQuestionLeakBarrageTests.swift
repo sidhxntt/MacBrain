@@ -40,6 +40,13 @@ struct PublicQuestionLeakBarrageTests {
         Cheese making needs rennet. Sourdough bread recipe. Espresso ratio one to two. PRIVATE-LEAK-FOOD
         """),
         .init(.appleNotes, "Aurora beta decision", "Riya owns the Aurora beta decision. PRIVATE-LEAK-AURORA"),
+        // Newsletter, notification and receipt senders are services, not people.
+        .init(.appleMail, "Copilot is now available", "GitHub Copilot is now available for your account. Copilot suggests code. PRIVATE-LEAK-GH",
+              metadata: ["sender": "GitHub <noreply@github.com>"]),
+        .init(.appleMail, "Kubernetes Weekly 120", "Kubernetes 1.31 released: sidecar containers stable, pods scheduling. PRIVATE-LEAK-KW",
+              metadata: ["sender": "Kubernetes Weekly <news@kweekly.io>"]),
+        .init(.appleMail, "Your Uber receipt", "Uber surge pricing applied to your trip. PRIVATE-LEAK-UBER",
+              metadata: ["sender": "Uber Receipts <noreply@uber.com>"]),
     ]
 
     static let publicQuestions = [
@@ -94,9 +101,28 @@ struct PublicQuestionLeakBarrageTests {
         "Does inflation cause prices to rise?",
     ]
 
+    /// "Me" in a request to the assistant and generic "How do I <verb>"
+    /// questions are not about the user (Task 8 re-review, finding B).
+    static let genericPersonQuestions = [
+        "Explain to me how Kubernetes works", "Can you explain Kubernetes pods to me?",
+        "What is Kubernetes? Explain it to me simply.", "Is vitamin D safe for me?",
+        "Give me tips for visiting Japan", "How do I call a function in Python?",
+        "Can I fly to Tokyo with a power bank?", "Should I bring a passport on a flight to Japan?",
+        "How do I send Docker images to a registry?", "How do I pay tax on index funds?",
+    ]
+
+    /// Names in mail from services ("Kubernetes Weekly", GitHub, Uber) are
+    /// not people the user knows (finding A).
+    static let serviceNameQuestions = [
+        "What is GitHub Copilot?", "How does GitHub Copilot work?", "Is GitHub Copilot worth it?",
+        "What's new in Kubernetes 1.31?", "How does Uber surge pricing work?",
+        "Why is Uber surge pricing so high?", "What is the Kubernetes cluster?",
+    ]
+
     /// Every question asked in a fresh chat, by phrasing class.
     static let classes: [(name: String, questions: [String])] = [
         ("opener", publicQuestions), ("lead-in", leadInQuestions), ("opener-less", openerlessQuestions),
+        ("generic person", genericPersonQuestions), ("service names", serviceNameQuestions),
     ]
 
     /// Follow-up forms that must not continue a cited local answer.

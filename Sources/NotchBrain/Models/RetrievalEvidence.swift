@@ -139,6 +139,9 @@ struct EvidenceSearchResult: Equatable, Sendable {
     /// The raw keyword lists behind this result, so a later hybrid search of
     /// the same question does not run them again.
     var keywordMatches: KeywordMatches?
+    /// No evidence, and local search could not yet check everything: the
+    /// model is told so (`StreamingChatResponder.incompleteLocalSearchNote`).
+    var notesIncompleteLocalSearch = false
 
     static let empty = Self(evidence: [], isLowConfidence: true)
 
@@ -250,6 +253,7 @@ struct EvidenceSearchResult: Equatable, Sendable {
         result.topCosine = topCosine
         result.semanticCoverageIncomplete = semanticCoverageIncomplete
         result.keywordMatches = keywordMatches
+        result.notesIncompleteLocalSearch = notesIncompleteLocalSearch
         return result
     }
 

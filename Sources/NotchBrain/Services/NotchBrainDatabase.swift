@@ -1573,23 +1573,41 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
         )
     }
 
-    /// The sources among `sourceIDs` with at least one live chunk that has no
-    /// vector for `indexIdentifier`: meaning-based search cannot see all of
-    /// them. One existence probe per source, so it stops at the first gap.
+    /// The sources among `sourceIDs` that meaning-based search cannot see in
+    /// full yet: a live chunk has no vector for `indexIdentifier`, and the
+    /// source is still being embedded (an open embedding job, or no vector
+    /// at all yet). Chunks the model could not embed (set aside in
+    /// `embedding_failures`) are not a gap, and neither is a source whose
+    /// last pass finished with chunks still missing: neither is "not indexed
+    /// yet". One existence probe per source, so it stops at the first gap.
     func sourceIDsMissingVectors(indexIdentifier: String, sourceIDs: Set<UUID>) throws -> Set<UUID> {
         try ensureMigrated()
         var missing = Set<UUID>()
         for sourceID in sourceIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
-            let rows = try connection.rows(
+            let source = SQLiteValue.text(sourceID.uuidString)
+            let gaps = try connection.rows(
                 """
                 SELECT 1 AS gap FROM chunks c
                 LEFT JOIN embeddings e ON e.chunk_id = c.id AND e.index_identifier = ?
                 WHERE c.source_id = ? AND e.chunk_id IS NULL AND \(Self.liveChunkPredicate)
+                  AND NOT EXISTS (SELECT 1 FROM embedding_failures f WHERE f.chunk_id = c.id AND f.index_identifier = ?)
                 LIMIT 1
                 """,
-                [.text(indexIdentifier), .text(sourceID.uuidString)]
+                [.text(indexIdentifier), source, .text(indexIdentifier)]
             )
-            if !rows.isEmpty { missing.insert(sourceID) }
+            guard !gaps.isEmpty else { continue }
+            let open = try connection.integer(
+                "SELECT COUNT(*) FROM indexing_jobs WHERE source_id = ? AND kind = 'embedding' AND state IN ('pending', 'processing')",
+                [source]
+            )
+            let embedded = try connection.rows(
+                """
+                SELECT 1 AS any_vector FROM embeddings e JOIN chunks c ON c.id = e.chunk_id
+                WHERE c.source_id = ? AND e.index_identifier = ? LIMIT 1
+                """,
+                [source, .text(indexIdentifier)]
+            )
+            if open > 0 || embedded.isEmpty { missing.insert(sourceID) }
         }
         return missing
     }

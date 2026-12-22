@@ -287,11 +287,11 @@ struct StreamingChatResponder: ChatResponder {
                     trace.semanticSearch = hybrid.semanticSearch
                     trace.gate = gate
 
-                    if retrieval.evidence.isEmpty, evidenceScope != nil || (stage.allowsSemantic
-                        && !semanticAccepted && hybrid.semanticCoverageIncomplete) {
-                        // Nothing in the named sources; or a question about
-                        // the user that meaning-based search could not yet
-                        // check everywhere.
+                    let searchIncomplete = stage.allowsSemantic && !semanticAccepted && hybrid.semanticCoverageIncomplete
+                    if retrieval.evidence.isEmpty, evidenceScope != nil || (searchIncomplete && stage.isLookup) {
+                        // Nothing in the named sources; or a lookup about the
+                        // user that meaning-based search could not yet check
+                        // everywhere.
                         let response = evidenceScope != nil
                             ? Self.noEvidenceMessage(semanticIncomplete: hybrid.semanticCoverageIncomplete)
                             : Self.personalQuestionWhileIndexingMessage
@@ -300,6 +300,11 @@ struct StreamingChatResponder: ChatResponder {
                         continuation.finish()
                         Self.logTerminal("local-no-evidence", startedAt: requestStartedAt)
                         return
+                    }
+                    if retrieval.evidence.isEmpty, searchIncomplete {
+                        // "Write a birthday message for my mom": answered by
+                        // the model, which is told local search is incomplete.
+                        retrieval.notesIncompleteLocalSearch = true
                     }
                 }
 
@@ -405,6 +410,7 @@ struct StreamingChatResponder: ChatResponder {
         )
         let form = QuestionForm(stage.acceptancePrompt)
         stage.isPersonalOrScoped = stage.scope != nil || form.isLocalWording
+        stage.isLookup = form.isLookup || (form.isQuestionShaped && !stage.lexical.evidence.isEmpty)
         stage.isPublicForm = form.isPublic
         stage.allowsSemantic = policy.allowsSemanticAcceptance(
             prompt: stage.acceptancePrompt,
@@ -670,6 +676,11 @@ struct StreamingChatResponder: ChatResponder {
     static let groundedInstruction =
         "You are NotchBrain, a fast, capable assistant running entirely on this Mac. Answer only from the source blocks below. Each block's first line gives the record's title, source type, and its dates and people when known; CONTENT holds the record's text. Take facts from CONTENT, and use the first line to answer when, who, and which-record questions; a Reference line, when there is one, only locates the record and is not itself an answer. Answer every field the user requests and preserve identifiers, dates, email addresses, paths, capitalization, and punctuation verbatim. If the user asks for every exact fact, include every labeled CONTENT field except the lookup key; a field labeled Marker is a fact and must be included. If the source blocks do not contain the answer, reply with exactly \(NotFoundSentinel.token) and nothing else; never guess and never answer from general knowledge. If they contain part of the answer, give that part and say what is missing; if they conflict, say so explicitly. Work out relative dates such as today, tomorrow, or last week from the current local date given below. Use concise Markdown and do not reproduce the block labels. Every reply other than \(NotFoundSentinel.token) cites: end each sentence or bullet, including one that says what is missing, with its source block's exact bracketed citation ID, such as [S1], and never invent an ID."
 
+    /// Added to a general prompt when the question was about the user and
+    /// local search could not yet check every item.
+    static let incompleteLocalSearchNote =
+        "Local search is incomplete: some of the user's connected items are still being indexed. If the question is about the user's own records, say they may not be indexed yet instead of guessing."
+
     /// Closes a grounded system message. The citation rule is the one the
     /// model most often drops, in bulleted answers above all, so it is the
     /// last thing the model reads before the conversation. It gives no sample
@@ -692,7 +703,10 @@ struct StreamingChatResponder: ChatResponder {
             of: systemProfile.promptContext,
             maximumTokens: budget.maximumProfileTokens
         )
-        guard !context.isEmpty else { return "\(generalInstruction)\n\n\(profile)" }
+        guard !context.isEmpty else {
+            let note = retrieval.notesIncompleteLocalSearch ? "\n\n\(incompleteLocalSearchNote)" : ""
+            return "\(generalInstruction)\(note)\n\n\(profile)"
+        }
         let confidence = retrieval.isLowConfidence ? "low — clearly state uncertainty" : "sufficient"
         return "\(groundedInstruction)\n\nSelected local evidence:\n\(context)\n\nRetrieval confidence: \(confidence)\n\n\(profile)\n\n\(citationReminder)"
     }
@@ -982,6 +996,9 @@ private struct RetrievalStage {
     /// Scoped, or worded about the user ("my", "the wifi password").
     var isPersonalOrScoped = false
     var isPublicForm = false
+    /// Asks to look something up ("What did my landlord say …?"), not to
+    /// write or plan something (`QuestionForm.isLookup`).
+    var isLookup = false
     /// Accepted by identifier in a general-knowledge question: no hybrid.
     var skipsEnrichment = false
     var lexical = EvidenceSearchResult.empty

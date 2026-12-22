@@ -382,6 +382,11 @@ struct FollowUpResolver: Sendable {
            rest[(naming + 1)...].contains(where: isContentWord) {
             return true
         }
+        // "Is GitHub Copilot worth it?": `it` is the subject named before.
+        if index > 0, tokens[index - 1] == "worth", index == tokens.count - 1,
+           tokens[..<(index - 1)].contains(where: isContentWord) {
+            return true
+        }
         // "is it worth it to learn Rust": the second `it` is the clause too.
         if index > 0, tokens[index - 1] == "worth",
            let infinitive = rest.prefix(2).firstIndex(of: "to"), infinitive + 2 < rest.count {
@@ -446,7 +451,7 @@ struct FollowUpResolver: Sendable {
     ]
 
     /// Words that carry no topic. A question made only of these is elliptical.
-    private static let functionWords: Set<String> = [
+    static let functionWords: Set<String> = [
         "what", "when", "where", "who", "whom", "whose", "which", "why", "how",
         "is", "are", "was", "were", "be", "been", "do", "does", "did", "can", "could",
         "will", "would", "should", "shall", "may", "might", "must", "has", "have", "had",
@@ -461,12 +466,12 @@ struct FollowUpResolver: Sendable {
 
     /// The user and the assistant. Not topics, but a question about them
     /// ("what can you do") is not elliptical either.
-    private static let speakerWords: Set<String> = [
+    static let speakerWords: Set<String> = [
         "i", "me", "my", "mine", "we", "us", "our", "you", "your",
     ]
 
     /// What the user asks the assistant to do; not a topic.
-    private static let requestVerbs: Set<String> = [
+    static let requestVerbs: Set<String> = [
         "summarize", "summarise", "explain", "define", "describe", "translate", "rewrite",
         "write", "teach", "tell", "show", "list", "give", "find", "check", "compare", "read",
     ]
@@ -500,7 +505,7 @@ struct FollowUpResolver: Sendable {
 
     /// After these, a noun is the attribute asked for: "what time", "how many
     /// people".
-    private static let attributeQuestionWords: Set<String> = [
+    static let attributeQuestionWords: Set<String> = [
         "what", "which", "whose", "much", "many",
     ]
 
@@ -550,7 +555,7 @@ struct FollowUpResolver: Sendable {
     private static let topicShiftOpeners = ["what about", "how about"]
 
     /// Dates and times: they narrow a topic, they do not change it.
-    private static let timeWords: Set<String> = [
+    static let timeWords: Set<String> = [
         "today", "tomorrow", "tonight", "yesterday", "week", "weekend", "month", "year",
         "morning", "afternoon", "evening", "night", "next", "last", "earlier", "later",
         "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
@@ -559,7 +564,7 @@ struct FollowUpResolver: Sendable {
     ]
 
     /// Names of sources; a question that names one switches source, not topic.
-    private static let sourceWords: Set<String> = [
+    static let sourceWords: Set<String> = [
         "notes", "note", "mail", "email", "emails", "inbox", "calendar", "reminders",
         "reminder", "contacts", "contact", "messages", "message", "photos", "books",
         "files", "file", "folder", "documents", "repo", "repository", "browser",

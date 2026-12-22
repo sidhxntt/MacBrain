@@ -844,13 +844,16 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
         return try rows.map(StoredDocument.init(row:))
     }
 
-    /// Documents of `sourceIDs` that pass every condition of `filter`, in its
-    /// order, at most `limit` (1…100). The structured counterpart of
-    /// `documents(sourceIDs:metadataDateKey:…)` for typed operations.
-    func documents(
+    /// Every document of `sourceIDs` that passes the metadata conditions of
+    /// `filter` (not its `refinements`), in the filter's order, with an empty
+    /// text unless `includingText`. A typed operation refines, counts and
+    /// cuts this one list, so its count and its items come from one read.
+    /// At most `structuredCandidateLimit` rows.
+    func structuredCandidates(
         sourceIDs: Set<UUID>,
         matching filter: StructuredDocumentFilter,
-        limit: Int
+        includingText: Bool,
+        limit: Int = structuredCandidateLimit
     ) throws -> [StoredDocument] {
         try ensureMigrated()
         guard !sourceIDs.isEmpty else { return [] }
@@ -859,38 +862,39 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
         let rows = try connection.rows(
             """
             SELECT d.id AS id, d.source_id AS source_id, d.external_id AS external_id, d.title AS title,
-                   d.text AS text, d.source_label AS source_label, d.content_hash AS content_hash,
-                   d.created_at AS created_at, d.modified_at AS modified_at, d.is_deleted AS is_deleted,
-                   d.metadata AS metadata
+                   \(includingText ? "d.text" : "''") AS text, d.source_label AS source_label,
+                   d.content_hash AS content_hash, d.created_at AS created_at, d.modified_at AS modified_at,
+                   d.is_deleted AS is_deleted, d.metadata AS metadata
             FROM documents d
             WHERE \(whereSQL)
             ORDER BY \(orderSQL)
             LIMIT ?
             """,
-            whereBindings + orderBindings.map(SQLiteValue.text) + [.integer(min(max(limit, 1), 100))]
+            whereBindings + orderBindings.map(SQLiteValue.text) + [.integer(min(max(limit, 1), Self.structuredCandidateLimit))]
         )
         return try rows.map(StoredDocument.init(row:))
     }
 
-    /// How many documents of `sourceIDs` pass `filter`, and the total of its
-    /// `sumKey` over them (nil without one).
-    func documentTotals(
-        sourceIDs: Set<UUID>,
-        matching filter: StructuredDocumentFilter
-    ) throws -> (count: Int, sum: Int?) {
+    static let structuredCandidateLimit = 100_000
+
+    /// Live documents with these IDs, in the order given.
+    func documents(ids: [UUID]) throws -> [StoredDocument] {
         try ensureMigrated()
-        guard !sourceIDs.isEmpty else { return (0, filter.sumKey == nil ? nil : 0) }
-        let (whereSQL, whereBindings) = try structuredWhere(sourceIDs: sourceIDs, filter: filter)
-        let sumSQL = filter.sumKey == nil
-            ? "0"
-            : "COALESCE(SUM(CAST(\(StructuredDocumentFilter.field("")) AS INTEGER)), 0)"
-        let sumBindings: [SQLiteValue] = filter.sumKey.map { [.text("$.\($0)")] } ?? []
-        guard let row = try connection.row(
-            "SELECT COUNT(*) AS total, \(sumSQL) AS summed FROM documents d WHERE \(whereSQL)",
-            sumBindings + whereBindings
-        ) else { return (0, filter.sumKey == nil ? nil : 0) }
-        let count = try row.integer("total")
-        return (count, filter.sumKey == nil ? nil : (row.optionalInteger("summed") ?? 0))
+        guard !ids.isEmpty else { return [] }
+        let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
+        let rows = try connection.rows(
+            """
+            SELECT id, source_id, external_id, title, text, source_label, content_hash,
+                   created_at, modified_at, is_deleted, metadata
+            FROM documents WHERE is_deleted = 0 AND id IN (\(placeholders))
+            """,
+            ids.map { .text($0.uuidString) }
+        )
+        let byID = Dictionary(
+            try rows.map(StoredDocument.init(row:)).map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return ids.compactMap { byID[$0] }
     }
 
     private func structuredWhere(

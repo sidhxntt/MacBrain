@@ -270,6 +270,51 @@ actor LocalSourceRepository {
         await executeConnectorQuery(operation, scope: scope, now: now, timeZone: timeZone, retriesRemaining: 1)
     }
 
+    /// The sources a question may read, or why there are none. Shared by
+    /// every structured path (`executeConnectorQuery`, `structuredDocuments`).
+    private enum SourceEligibility {
+        case eligible([ConnectorRecord], health: [UUID: ConnectorIndexHealth])
+        case notConnected(requestedKinds: Set<SourceConnectorKind>)
+        case permissionNeeded(sourceKinds: Set<SourceConnectorKind>)
+        case indexUnavailable(sourceKinds: Set<SourceConnectorKind>)
+    }
+
+    /// Sources of the `kinds` (any kind when nil) that are not removed, are
+    /// authorised and have a verified, searchable index.
+    private func eligibleSources(kinds: Set<SourceConnectorKind>?) async -> SourceEligibility {
+        let matchingRecords = snapshot.records.filter { record in
+            !removedRecordIDs.contains(record.id) && (kinds == nil || kinds?.contains(record.kind) == true)
+        }
+        guard !matchingRecords.isEmpty else {
+            return .notConnected(requestedKinds: kinds ?? [])
+        }
+        let authorizedRecords = matchingRecords.filter { $0.status != .needsAuthorization }
+        guard !authorizedRecords.isEmpty else {
+            return .permissionNeeded(sourceKinds: Set(matchingRecords.map(\.kind)))
+        }
+        let verifiedHealth = await sourceHealth()
+        let eligibleRecords = authorizedRecords.filter { verifiedHealth[$0.id]?.isSearchable == true }
+        guard !eligibleRecords.isEmpty else {
+            return .indexUnavailable(sourceKinds: Set(authorizedRecords.map(\.kind)))
+        }
+        return .eligible(eligibleRecords, health: verifiedHealth)
+    }
+
+    /// Repository actor methods are reentrant while awaiting SQLite: true
+    /// when every one of `sourceIDs` is still present and authorised, so a
+    /// result read from them may be returned.
+    private func stillEligible(_ sourceIDs: Set<UUID>) -> Bool {
+        let current = Set(snapshot.records.compactMap { record -> UUID? in
+            guard sourceIDs.contains(record.id),
+                  !removedRecordIDs.contains(record.id),
+                  record.status != .needsAuthorization else {
+                return nil
+            }
+            return record.id
+        })
+        return current == sourceIDs
+    }
+
     private func executeConnectorQuery(
         _ operation: ConnectorQueryOperation,
         scope: Set<SourceConnectorKind>?,
@@ -278,23 +323,13 @@ actor LocalSourceRepository {
         retriesRemaining: Int
     ) async -> ConnectorQueryExecution {
         let effectiveScope = Self.effectiveScope(for: operation, requestedScope: scope)
-        let matchingRecords = snapshot.records.filter { record in
-            !removedRecordIDs.contains(record.id)
-                && (effectiveScope == nil || effectiveScope?.contains(record.kind) == true)
-        }
-        guard !matchingRecords.isEmpty else {
-            return .notConnected(requestedKinds: effectiveScope ?? [])
-        }
-
-        let authorizedRecords = matchingRecords.filter { $0.status != .needsAuthorization }
-        guard !authorizedRecords.isEmpty else {
-            return .permissionNeeded(sourceKinds: Set(matchingRecords.map(\.kind)))
-        }
-
-        let verifiedHealth = await sourceHealth()
-        let eligibleRecords = authorizedRecords.filter { verifiedHealth[$0.id]?.isSearchable == true }
-        guard !eligibleRecords.isEmpty else {
-            return .indexUnavailable(sourceKinds: Set(authorizedRecords.map(\.kind)))
+        let eligibleRecords: [ConnectorRecord]
+        let verifiedHealth: [UUID: ConnectorIndexHealth]
+        switch await eligibleSources(kinds: effectiveScope) {
+        case .notConnected(let kinds): return .notConnected(requestedKinds: kinds)
+        case .permissionNeeded(let kinds): return .permissionNeeded(sourceKinds: kinds)
+        case .indexUnavailable(let kinds): return .indexUnavailable(sourceKinds: kinds)
+        case .eligible(let records, let health): (eligibleRecords, verifiedHealth) = (records, health)
         }
 
         let eligibleIDs = Set(eligibleRecords.map(\.id))
@@ -331,18 +366,9 @@ actor LocalSourceRepository {
             return .failed(error.localizedDescription)
         }
 
-        // Repository actor methods are reentrant while awaiting SQLite. If a
-        // source is removed or loses authorization during the query, discard
-        // that result and resolve the operation once more against current state.
-        let currentEligibleIDs = Set(snapshot.records.compactMap { record -> UUID? in
-            guard eligibleIDs.contains(record.id),
-                  !removedRecordIDs.contains(record.id),
-                  record.status != .needsAuthorization else {
-                return nil
-            }
-            return record.id
-        })
-        guard currentEligibleIDs == eligibleIDs else {
+        // If a source is removed or loses authorization during the query,
+        // discard that result and resolve the operation once more.
+        guard stillEligible(eligibleIDs) else {
             guard retriesRemaining > 0 else {
                 let currentKinds = Set(snapshot.records.compactMap { record in
                     effectiveScope == nil || effectiveScope?.contains(record.kind) == true
@@ -390,68 +416,54 @@ actor LocalSourceRepository {
         retriesRemaining: Int
     ) async -> StructuredQueryExecution<ConnectorDocument> {
         let effectiveScope = scope.map { $0.intersection([kind]) } ?? [kind]
-        let matchingRecords = snapshot.records.filter { record in
-            !removedRecordIDs.contains(record.id) && effectiveScope.contains(record.kind)
-        }
-        guard !matchingRecords.isEmpty else {
-            return .notConnected(requestedKinds: effectiveScope)
-        }
-        let authorizedRecords = matchingRecords.filter { $0.status != .needsAuthorization }
-        guard !authorizedRecords.isEmpty else {
-            return .permissionNeeded(sourceKinds: Set(matchingRecords.map(\.kind)))
-        }
-        let verifiedHealth = await sourceHealth()
-        let eligibleRecords = authorizedRecords.filter { verifiedHealth[$0.id]?.isSearchable == true }
-        guard !eligibleRecords.isEmpty else {
-            return .indexUnavailable(sourceKinds: Set(authorizedRecords.map(\.kind)))
+        let eligibleRecords: [ConnectorRecord]
+        let verifiedHealth: [UUID: ConnectorIndexHealth]
+        switch await eligibleSources(kinds: effectiveScope) {
+        case .notConnected(let kinds): return .notConnected(requestedKinds: kinds)
+        case .permissionNeeded(let kinds): return .permissionNeeded(sourceKinds: kinds)
+        case .indexUnavailable(let kinds): return .indexUnavailable(sourceKinds: kinds)
+        case .eligible(let records, let health): (eligibleRecords, verifiedHealth) = (records, health)
         }
         let eligibleIDs = Set(eligibleRecords.map(\.id))
         let boundedLimit = min(max(limit, 1), StructuredQueryLimits.maximumItems)
 
         let result: StructuredQueryResult<ConnectorDocument>
         do {
+            // One list of candidates gives both the count and the items.
+            let matches: [ConnectorDocument]
+            var items: [ConnectorDocument]
             if let database {
-                let documents = try await database.documents(
-                    sourceIDs: eligibleIDs, matching: filter, limit: boundedLimit
-                )
-                let totals = try await database.documentTotals(sourceIDs: eligibleIDs, matching: filter)
-                result = StructuredQueryResult(
-                    items: documents.map(ConnectorDocument.init),
-                    totalCount: totals.count,
-                    totalMessages: totals.sum,
-                    capturedAt: now
-                )
+                let candidates = try await database.structuredCandidates(
+                    sourceIDs: eligibleIDs, matching: filter, includingText: filter.sumsMessagesByMe
+                ).map(ConnectorDocument.init)
+                matches = filter.refine(candidates)
+                let shown = Array(matches.prefix(boundedLimit))
+                items = filter.sumsMessagesByMe
+                    ? shown
+                    : try await database.documents(ids: shown.map(\.id)).map(ConnectorDocument.init)
             } else {
                 let eligible = snapshot.documents.filter { eligibleIDs.contains($0.connectorID) }
                 let externalIDs = Dictionary(grouping: eligible, by: \.connectorID)
                     .mapValues { Set($0.map(\.externalID)) }
-                let matches = filter.sorted(eligible.filter { document in
+                matches = filter.refine(filter.sorted(eligible.filter { document in
                     filter.matches(document, externalIDs: externalIDs[document.connectorID] ?? [])
-                })
-                result = StructuredQueryResult(
-                    items: Array(matches.prefix(boundedLimit)),
-                    totalCount: matches.count,
-                    totalMessages: filter.sumKey.map { key in
-                        matches.reduce(0) { $0 + (Int($1.metadata[key] ?? "") ?? 0) }
-                    },
-                    capturedAt: now
-                )
+                }))
+                items = Array(matches.prefix(boundedLimit))
             }
+            result = StructuredQueryResult(
+                items: items,
+                totalCount: matches.count,
+                totalMessages: filter.total(of: matches),
+                capturedAt: now,
+                coverage: try await coverage(
+                    kind: kind, records: eligibleRecords, health: verifiedHealth, now: now
+                )
+            )
         } catch {
             return .failed(error.localizedDescription)
         }
 
-        // As in `executeConnectorQuery`: a source removed or revoked while
-        // SQLite was reading invalidates the result.
-        let currentEligibleIDs = Set(snapshot.records.compactMap { record -> UUID? in
-            guard eligibleIDs.contains(record.id),
-                  !removedRecordIDs.contains(record.id),
-                  record.status != .needsAuthorization else {
-                return nil
-            }
-            return record.id
-        })
-        guard currentEligibleIDs == eligibleIDs else {
+        guard stillEligible(eligibleIDs) else {
             guard retriesRemaining > 0 else {
                 return .indexUnavailable(sourceKinds: effectiveScope)
             }
@@ -461,6 +473,70 @@ actor LocalSourceRepository {
             )
         }
         return .result(result, sourceKinds: Set(eligibleRecords.map(\.kind)))
+    }
+
+    /// What the index of `kind` can be trusted to hold, so an empty or
+    /// counted answer never claims more.
+    ///
+    /// - Calendar is synced for `CalendarSyncWindow` around each sync, and a
+    ///   repeating event only has a document per occurrence near that sync.
+    /// - Mail keeps its newest `messageLimit` messages; once it holds that
+    ///   many, older mail is not indexed.
+    /// - A source with a sync under way may not hold everything yet.
+    private func coverage(
+        kind: SourceConnectorKind,
+        records: [ConnectorRecord],
+        health: [UUID: ConnectorIndexHealth],
+        now: Date
+    ) async throws -> StructuredCoverage {
+        var coverage = StructuredCoverage()
+        coverage.mayBeIncomplete = records.contains { $0.status == .syncing }
+        switch kind {
+        case .calendar:
+            let window = CalendarSyncWindow()
+            // The window moves with every sync: only what every source's
+            // last sync covered is known.
+            let anchors = records.map { $0.lastSuccessfulSync ?? health[$0.id]?.lastSuccessfulSync ?? now }
+            let calendar = Calendar.current
+            let spans = anchors.compactMap { anchor -> DateInterval? in
+                let slices = window.slices(around: anchor, calendar: calendar)
+                guard let first = slices.first, let last = slices.last else { return nil }
+                return DateInterval(start: first.start, end: last.end)
+            }
+            if let start = spans.map(\.start).max(), let end = spans.map(\.end).min(), start < end {
+                coverage.indexed = DateInterval(start: start, end: end)
+            }
+            let details = anchors.map { window.recurringDetailRange(around: $0, calendar: calendar) }
+            if let start = details.map(\.lowerBound).max(), let end = details.map(\.upperBound).min(), start < end {
+                coverage.recurringDetail = DateInterval(start: start, end: end)
+            }
+        case .appleMail:
+            let limit = AppleMailLocalStoreConnector.Options().messageLimit
+            let atCap = records.contains { (health[$0.id]?.documentCount ?? 0) >= limit }
+            if atCap {
+                let oldest = StructuredDocumentFilter(
+                    predicates: [.instant(key: "sentDate", atOrAfter: nil, before: nil)],
+                    orderKey: "sentDate", order: .oldestFirst
+                )
+                let first: ConnectorDocument?
+                if let database {
+                    first = try await database.structuredCandidates(
+                        sourceIDs: Set(records.map(\.id)), matching: oldest, includingText: false, limit: 1
+                    ).first.map(ConnectorDocument.init)
+                } else {
+                    first = oldest.sorted(snapshot.documents.filter { document in
+                        records.contains { $0.id == document.connectorID }
+                            && StructuredDocumentFilter.instantValue(document.metadata["sentDate"]) != nil
+                    }).first
+                }
+                if let start = first.flatMap({ ConnectorMetadataDate.instant($0.metadata["sentDate"]) }) {
+                    coverage.indexed = DateInterval(start: start, end: .distantFuture)
+                }
+            }
+        default:
+            break
+        }
+        return coverage
     }
 
     func documents(for connectorID: UUID) async -> [ConnectorDocument] {

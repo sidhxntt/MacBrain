@@ -8,8 +8,9 @@ import Foundation
 /// sees only sources that are authorised, verified and inside an explicit
 /// `scope`, like every other question path.
 extension LocalSourceRepository {
-    /// Calendar events overlapping `range` (all of them when nil) whose
-    /// attendees or title mention every word of `attendee`.
+    /// Calendar events overlapping `range` (all of them when nil) with an
+    /// attendee named `attendee`, or with that name as whole words of the
+    /// title ("1:1 Riya").
     func events(
         in range: StructuredDateFilter?,
         attendee: String? = nil,
@@ -26,19 +27,19 @@ extension LocalSourceRepository {
                 lowerDay: range.lowerDay,
                 upperDayExclusive: range.upperDayExclusive
             ))
-        } else {
-            predicates.append(.instant(key: "start", atOrAfter: nil, before: nil))
         }
-        if let words = Self.words(attendee) {
-            predicates.append(.mentions(words: words, keys: ["attendees"], title: true))
-        }
-        let filter = StructuredDocumentFilter(predicates: predicates, orderKey: "start", order: order)
+        let filter = StructuredDocumentFilter(
+            predicates: predicates,
+            refinements: Self.names(attendee, keys: ["attendees"], titleTokens: true),
+            orderKey: "start",
+            order: order
+        )
         return await structuredDocuments(kind: .calendar, scope: scope, filter: filter, limit: limit, now: now)
             .mapItems(CalendarEventItem.init)
     }
 
-    /// Emails sent in `range` from a sender and to a recipient whose name or
-    /// address mention every word given.
+    /// Emails sent in `range` (any time when nil) from a sender and to a
+    /// recipient with the names or addresses given.
     func mail(
         from sender: String?,
         to recipient: String? = nil,
@@ -48,61 +49,64 @@ extension LocalSourceRepository {
         scope: Set<SourceConnectorKind>? = nil,
         now: Date = .now
     ) async -> StructuredQueryExecution<MailItem> {
-        var predicates = [Self.instant("sentDate", in: range)]
-        if let words = Self.words(sender) {
-            predicates.append(.mentions(words: words, keys: ["sender", "senderName"], title: false))
-        }
-        if let words = Self.words(recipient) {
-            predicates.append(.mentions(words: words, keys: ["recipients"], title: false))
-        }
-        let filter = StructuredDocumentFilter(predicates: predicates, orderKey: "sentDate", order: order)
+        let filter = StructuredDocumentFilter(
+            predicates: Self.instant("sentDate", in: range),
+            refinements: Self.names(sender, keys: ["sender", "senderName"])
+                + Self.names(recipient, keys: ["recipients"]),
+            orderKey: "sentDate",
+            order: order
+        )
         return await structuredDocuments(kind: .appleMail, scope: scope, filter: filter, limit: limit, now: now)
             .mapItems(MailItem.init)
     }
 
-    /// Conversation days from `range` with a person whose name or handle
-    /// mentions every word of `person`.
+    /// Conversation days from `range` with a person named `person`. With
+    /// `byMe`, only conversations the user wrote in, and the total counts
+    /// the user's own messages.
     func messages(
         from person: String?,
         in range: StructuredDateFilter?,
+        byMe: Bool = false,
         order: StructuredOrder = .newestFirst,
         limit: Int = StructuredQueryLimits.defaultItems,
         scope: Set<SourceConnectorKind>? = nil,
         now: Date = .now
     ) async -> StructuredQueryExecution<MessageConversationItem> {
-        var predicates = [Self.instant("date", in: range)]
-        if let words = Self.words(person) {
-            predicates.append(.mentions(
-                words: words,
-                keys: ["senderOrHandle", "senders", "participants", "chatName"],
-                title: false
-            ))
-        }
         let filter = StructuredDocumentFilter(
-            predicates: predicates, orderKey: "date", order: order, sumKey: "messageCount"
+            predicates: Self.instant("date", in: range),
+            refinements: Self.names(person, keys: ["senderOrHandle", "senders", "participants", "chatName"])
+                + (byMe ? [.writtenByMe] : []),
+            orderKey: "date",
+            order: order,
+            sumKey: "messageCount",
+            sumsMessagesByMe: byMe
         )
         return await structuredDocuments(kind: .messages, scope: scope, filter: filter, limit: limit, now: now)
             .mapItems(MessageConversationItem.init)
     }
 
     /// Reminders with `status` whose due date is in `range`; for
-    /// `.completed` the range applies to the completion date.
+    /// `.completed` the range applies to the completion date. A reminder
+    /// with a date and no time (due at local midnight) is overdue only from
+    /// the next day.
     func reminders(
         status: ReminderStatus,
         dueIn range: StructuredDateFilter?,
         order: StructuredOrder = .oldestFirst,
         limit: Int = StructuredQueryLimits.defaultItems,
         scope: Set<SourceConnectorKind>? = nil,
-        now: Date = .now
+        now: Date = .now,
+        timeZone: TimeZone = .current
     ) async -> StructuredQueryExecution<ReminderItem> {
         var predicates: [StructuredDocumentPredicate] = []
+        var refinements: [StructuredRefinement] = []
         var orderKey = "due"
         switch status {
         case .any:
-            if let range { predicates.append(Self.instant("due", in: range)) }
+            predicates += Self.instant("due", in: range)
         case .incomplete:
             predicates.append(.equals(key: "completed", value: "false"))
-            if let range { predicates.append(Self.instant("due", in: range)) }
+            predicates += Self.instant("due", in: range)
         case .overdue:
             predicates.append(.equals(key: "completed", value: "false"))
             let nowInstant = ConnectorMetadataDate.instantString(now)
@@ -113,18 +117,22 @@ extension LocalSourceRepository {
                 atOrAfter: range?.lowerBound.map(ConnectorMetadataDate.instantString),
                 before: upper
             ))
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = timeZone
+            refinements.append(.notDateOnlyFrom(startOfToday: calendar.startOfDay(for: now), timeZone: timeZone))
         case .completed:
             predicates.append(.equals(key: "completed", value: "true"))
             orderKey = "completedAt"
-            if let range { predicates.append(Self.instant("completedAt", in: range)) }
+            predicates += Self.instant("completedAt", in: range)
         }
-        let filter = StructuredDocumentFilter(predicates: predicates, orderKey: orderKey, order: order)
+        let filter = StructuredDocumentFilter(
+            predicates: predicates, refinements: refinements, orderKey: orderKey, order: order
+        )
         return await structuredDocuments(kind: .reminders, scope: scope, filter: filter, limit: limit, now: now)
             .mapItems(ReminderItem.init)
     }
 
-    /// Notes last modified in `range`, in a folder whose name mentions every
-    /// word of `folder`.
+    /// Notes last modified in `range`, in a folder named `folder`.
     func notes(
         modifiedIn range: StructuredDateFilter?,
         folder: String? = nil,
@@ -133,29 +141,31 @@ extension LocalSourceRepository {
         scope: Set<SourceConnectorKind>? = nil,
         now: Date = .now
     ) async -> StructuredQueryExecution<NoteItem> {
-        var predicates: [StructuredDocumentPredicate] = []
-        if let range { predicates.append(Self.instant("modified", in: range)) }
-        if let words = Self.words(folder) {
-            predicates.append(.mentions(words: words, keys: ["folder"], title: false))
-        }
-        let filter = StructuredDocumentFilter(predicates: predicates, orderKey: "modified", order: order)
+        let filter = StructuredDocumentFilter(
+            predicates: Self.instant("modified", in: range),
+            refinements: Self.names(folder, keys: ["folder"]),
+            orderKey: "modified",
+            order: order
+        )
         return await structuredDocuments(kind: .appleNotes, scope: scope, filter: filter, limit: limit, now: now)
             .mapItems(NoteItem.init)
     }
 
-    /// A UTC instant under `key`, inside `range` when there is one.
-    private static func instant(_ key: String, in range: StructuredDateFilter?) -> StructuredDocumentPredicate {
-        .instant(
+    /// A UTC instant under `key` inside `range`. Without a range nothing is
+    /// required, so items whose date is not yet in the UTC form still list.
+    private static func instant(_ key: String, in range: StructuredDateFilter?) -> [StructuredDocumentPredicate] {
+        guard let range else { return [] }
+        return [.instant(
             key: key,
-            atOrAfter: range?.lowerBound.map(ConnectorMetadataDate.instantString),
-            before: range?.upperBound.map(ConnectorMetadataDate.instantString)
-        )
+            atOrAfter: range.lowerBound.map(ConnectorMetadataDate.instantString),
+            before: range.upperBound.map(ConnectorMetadataDate.instantString)
+        )]
     }
 
-    /// The words of a person or folder filter, or nil when there are none.
-    private static func words(_ text: String?) -> [String]? {
-        let words = (text ?? "").split(whereSeparator: \.isWhitespace).map(String.init).filter { !$0.isEmpty }
-        return words.isEmpty ? nil : words
+    /// A name refinement, or none when there is no name.
+    private static func names(_ text: String?, keys: [String], titleTokens: Bool = false) -> [StructuredRefinement] {
+        guard let text, !StructuredNameMatcher.tokens(text).isEmpty else { return [] }
+        return [.names(query: text, keys: keys, titleTokens: titleTokens)]
     }
 }
 
@@ -168,7 +178,8 @@ extension StructuredQueryExecution where Item == ConnectorDocument {
                     items: result.items.map(transform),
                     totalCount: result.totalCount,
                     totalMessages: result.totalMessages,
-                    capturedAt: result.capturedAt
+                    capturedAt: result.capturedAt,
+                    coverage: result.coverage
                 ),
                 sourceKinds: kinds
             )

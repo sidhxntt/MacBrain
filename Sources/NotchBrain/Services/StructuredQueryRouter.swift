@@ -41,7 +41,21 @@ struct StructuredQueryRouter: Sendable {
         let preference: DatePhrasePreference = Self.historyKinds.contains(kind)
             || normalized.containsAnyPhrase(Self.pastCues)
             ? .past : .upcoming
-        let match = dateResolver.bestMatch(in: prompt, preferring: preference)
+        var match = dateResolver.bestMatch(in: prompt, preferring: preference)
+        // "meetings since June", "since Monday": a start in the past.
+        if match?.bound == .since, preference == .upcoming {
+            match = dateResolver.bestMatch(in: prompt, preferring: .past)
+        }
+        // "emails from June": a sender called June first; the month only if
+        // no one of that name wrote.
+        var monthIfNoSender: StructuredDateFilter?
+        if kind == .appleMail || kind == .messages, let found = match,
+           Self.nameMonths.contains(found.phrase.lowercased()),
+           let index = words.firstIndex(where: { $0.range.lowerBound == found.phraseRange.lowerBound }),
+           index > 0, (kind == .appleMail ? ["from"] : ["from", "with"]).contains(words[index - 1].lowercased) {
+            monthIfNoSender = StructuredDateFilter(match: found, timeZone: dateResolver.timeZone)
+            match = nil
+        }
         var consumed = IndexSet()
         if let match {
             for (index, word) in words.enumerated()
@@ -118,11 +132,16 @@ struct StructuredQueryRouter: Sendable {
         case .appleMail:
             return .mail(MailQuery(
                 sender: people["sender"], recipient: people["recipient"], range: range,
+                monthIfNoSender: people["sender"] == nil ? nil : monthIfNoSender,
                 order: order ?? .newestFirst, limit: limit, presentation: presentation
             ))
         case .messages:
+            // "messages to Riya", "how many messages did I send": the user's own.
+            let byMe = people["recipient"] != nil || normalized.containsAnyPhrase(Self.sentByMeCues)
+            let person = people["person"] ?? people["recipient"]
             return .messages(MessageQuery(
-                person: people["person"], range: range,
+                person: person, range: range, byMe: byMe,
+                monthIfNoSender: person == nil ? nil : monthIfNoSender,
                 order: order ?? .newestFirst, limit: limit, presentation: presentation
             ))
         case .reminders:
@@ -300,10 +319,19 @@ struct StructuredQueryRouter: Sendable {
 
     private static let countCues = ["how many", "number of", "count", "total number"]
 
+    /// Month names that are also given names, read as a sender first after
+    /// "from" (or, for Messages, "with").
+    private static let nameMonths: Set<String> = ["april", "may", "june", "august"]
+
+    private static let sentByMeCues = [
+        "i sent", "did i send", "have i sent", "i texted", "did i text", "i messaged",
+        "did i message", "sent by me",
+    ]
+
     /// Who a preposition names, per connector, in the order tried.
     private static let personPrepositions: [SourceConnectorKind: [(String, String)]] = [
         .appleMail: [("from", "sender"), ("to", "recipient")],
-        .messages: [("from", "person"), ("with", "person"), ("to", "person")],
+        .messages: [("from", "person"), ("with", "person"), ("to", "recipient")],
         .calendar: [("with", "attendee")],
     ]
 
@@ -359,7 +387,7 @@ struct StructuredQueryRouter: Sendable {
             "after", "until", "till", "about", "and", "or", "so", "far", "up", "out", "off", "as",
             // requests
             "show", "list", "tell", "give", "find", "see", "look", "check", "display", "pull",
-            "bring", "please", "know", "need", "want", "like", "remind", "summarise", "summarize",
+            "bring", "please", "know", "need", "want", "like", "remind",
             // time and status words
             "now", "currently", "already", "again", "ever", "still", "yet", "left", "right",
             "scheduled", "upcoming", "coming", "planned", "booked", "happening", "happen", "happened",

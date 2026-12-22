@@ -490,9 +490,13 @@ struct DatePhraseResolverTests {
         #expect(year.phrase == "2024")
         #expect(year.bound == .since)
         #expect([year.range.firstDay, year.range.lastDay] == ["2024-01-01", "2024-12-31"])
-        let by = try #require(resolver.bestMatch(in: "reminders due by Friday"))
-        #expect(by.bound == .until)
-        #expect(by.range.firstDay == "2026-12-25")
+        let until = try #require(resolver.bestMatch(in: "reminders due until Friday"))
+        #expect(until.bound == .until)
+        #expect(until.range.firstDay == "2026-12-25")
+        // "by" is not a cue: "a song by June", "written by May".
+        #expect(resolver.bestMatch(in: "reminders due by Friday")?.bound == nil)
+        #expect(resolver.allMatches(in: "a song by June").isEmpty)
+        #expect(resolver.allMatches(in: "written by May").isEmpty)
         #expect(resolver.bestMatch(in: "notes until 3/4")?.bound == .until)
         // The bounding word is found but is not part of the phrase.
         let question = "anything since last week?"

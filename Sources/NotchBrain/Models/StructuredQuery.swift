@@ -116,6 +116,9 @@ struct MailQuery: Equatable, Sendable {
     var sender: String?
     var recipient: String?
     var range: StructuredDateFilter?
+    /// "emails from June": `sender` is the name, and when no sender matches
+    /// it this month is used as the range instead, which the answer says.
+    var monthIfNoSender: StructuredDateFilter?
     var order: StructuredOrder = .newestFirst
     var limit: Int = StructuredQueryLimits.defaultItems
     var presentation: StructuredPresentation = .list
@@ -125,6 +128,11 @@ struct MailQuery: Equatable, Sendable {
 struct MessageQuery: Equatable, Sendable {
     var person: String?
     var range: StructuredDateFilter?
+    /// Only conversations the user wrote in, counting the user's messages:
+    /// "how many messages did I send", "messages to Riya".
+    var byMe = false
+    /// As `MailQuery.monthIfNoSender`.
+    var monthIfNoSender: StructuredDateFilter?
     var order: StructuredOrder = .newestFirst
     var limit: Int = StructuredQueryLimits.defaultItems
     var presentation: StructuredPresentation = .list
@@ -214,14 +222,28 @@ struct NoteItem: Equatable, Sendable {
     var folder: String? { document.metadata["folder"]?.nonEmpty }
 }
 
+/// What the index of one connector can be trusted to hold.
+struct StructuredCoverage: Equatable, Sendable {
+    /// Items outside this span are not indexed (Calendar's sync window, the
+    /// oldest mail kept once Mail is at its cap). Nil: no limit is known.
+    var indexed: DateInterval?
+    /// Repeating events have one document per occurrence only inside this
+    /// span, and one series document beyond it.
+    var recurringDetail: DateInterval?
+    /// A sync is under way, so recent items may still be missing.
+    var mayBeIncomplete = false
+}
+
 /// What a typed operation found: the first `items` in the requested order
 /// and how many matched in all.
 struct StructuredQueryResult<Item: Equatable & Sendable>: Equatable, Sendable {
     let items: [Item]
     let totalCount: Int
-    /// For messages, the messages in every matching conversation part.
+    /// For messages, the messages in every matching conversation part (the
+    /// user's own messages for `MessageQuery.byMe`).
     let totalMessages: Int?
     let capturedAt: Date
+    var coverage = StructuredCoverage()
 }
 
 /// The outcome of a typed operation, with the same source states as

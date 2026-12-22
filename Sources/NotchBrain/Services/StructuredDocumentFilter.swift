@@ -1,8 +1,11 @@
 import Foundation
 
-/// One metadata condition of a typed operation. Each condition is evaluated
-/// the same way by SQLite (`sqlCondition`) and in memory (`matches`), so the
-/// database-backed and in-memory repositories return the same documents.
+/// One metadata condition of a typed operation that SQLite can decide. Each
+/// condition is evaluated the same way by SQLite (`sqlCondition`) and in
+/// memory (`matches`), so the database-backed and in-memory repositories
+/// return the same documents. Conditions SQLite cannot decide the same way
+/// (names, which need Unicode folding) are `StructuredRefinement`s, applied
+/// in Swift on both paths.
 ///
 /// Dates are compared as text, which is only correct for the UTC instant form
 /// every connector now writes (`2026-12-14T09:30:00Z`). A value in any other
@@ -16,23 +19,103 @@ enum StructuredDocumentPredicate: Equatable, Sendable {
     /// stored local days (`startDay` … `endDay`), a timed one by its `start`
     /// and `end` instants. Each bound is optional.
     case eventOverlaps(lower: String?, upper: String?, lowerDay: String?, upperDayExclusive: String?)
-    /// Every word appears, ignoring ASCII case, in the title or one of `keys`.
-    case mentions(words: [String], keys: [String], title: Bool)
     case equals(key: String, value: String)
     /// Leaves out a repeating event's series document when the occurrence it
     /// describes has its own document (same event identifier and start).
     case notDuplicateSeries
 }
 
+/// A condition applied in Swift after the metadata conditions, on the
+/// database-backed and the in-memory path alike.
+enum StructuredRefinement: Equatable, Sendable {
+    /// A person or folder the question named, matched by
+    /// `StructuredNameMatcher` against `keys` and, whole tokens only, the
+    /// title when `titleTokens` is set. Only the best-matching tier is kept.
+    case names(query: String, keys: [String], titleTokens: Bool)
+    /// Leaves out a reminder whose `due` is a local midnight (a reminder with
+    /// a date and no time) on or after `startOfToday`: due today is not
+    /// overdue yet.
+    case notDateOnlyFrom(startOfToday: Date, timeZone: TimeZone)
+    /// Conversations in which the user wrote (`senders` includes "Me").
+    case writtenByMe
+}
+
 /// The conditions, order and limit of one typed operation.
 struct StructuredDocumentFilter: Equatable, Sendable {
     var predicates: [StructuredDocumentPredicate]
+    var refinements: [StructuredRefinement] = []
     /// The metadata instant the results are ordered by. Documents without a
     /// UTC instant there come last.
     var orderKey: String
     var order: StructuredOrder
     /// An integer metadata value to total over every match (`messageCount`).
     var sumKey: String?
+    /// Total the user's own messages (lines from "Me" in the text) instead
+    /// of `sumKey`. Needs each match's text.
+    var sumsMessagesByMe = false
+
+    init(
+        predicates: [StructuredDocumentPredicate],
+        refinements: [StructuredRefinement] = [],
+        orderKey: String,
+        order: StructuredOrder,
+        sumKey: String? = nil,
+        sumsMessagesByMe: Bool = false
+    ) {
+        self.predicates = predicates
+        self.refinements = refinements
+        self.orderKey = orderKey
+        self.order = order
+        self.sumKey = sumKey
+        self.sumsMessagesByMe = sumsMessagesByMe
+    }
+
+    /// Applies `refinements` to documents that passed `predicates`, in order.
+    func refine(_ documents: [ConnectorDocument]) -> [ConnectorDocument] {
+        var documents = documents
+        for refinement in refinements {
+            switch refinement {
+            case let .names(query, keys, titleTokens):
+                documents = StructuredNameMatcher.bestMatches(documents) { document in
+                    StructuredNameMatcher.tier(
+                        query: query,
+                        fields: keys.map { document.metadata[$0] ?? "" },
+                        exactOnlyFields: titleTokens ? [document.title] : []
+                    )
+                }
+            case let .notDateOnlyFrom(startOfToday, timeZone):
+                var calendar = Calendar(identifier: .gregorian)
+                calendar.timeZone = timeZone
+                documents = documents.filter { document in
+                    guard let due = ConnectorMetadataDate.instant(document.metadata["due"]) else { return true }
+                    return !(due >= startOfToday && calendar.startOfDay(for: due) == due)
+                }
+            case .writtenByMe:
+                documents = documents.filter { document in
+                    (document.metadata["senders"] ?? "")
+                        .split(separator: ",")
+                        .contains { $0.trimmingCharacters(in: .whitespaces) == "Me" }
+                }
+            }
+        }
+        return documents
+    }
+
+    /// The total `sumKey` or `sumsMessagesByMe` asks for over `documents`.
+    func total(of documents: [ConnectorDocument]) -> Int? {
+        if sumsMessagesByMe {
+            return documents.reduce(0) { $0 + Self.messagesByMe(in: $1.text) }
+        }
+        return sumKey.map { key in documents.reduce(0) { $0 + (Int($1.metadata[key] ?? "") ?? 0) } }
+    }
+
+    /// Lines of a conversation document the user wrote: `[HH:mm] Me: …`.
+    static func messagesByMe(in text: String) -> Int {
+        text.split(separator: "\n").reduce(0) { count, line in
+            guard line.hasPrefix("["), let close = line.firstIndex(of: "]") else { return count }
+            return line[line.index(after: close)...].hasPrefix(" Me: ") ? count + 1 : count
+        }
+    }
 
     /// Every metadata key the filter names. A key must be letters, digits or
     /// `_`, as `NotchBrainDatabase` requires of structured keys.
@@ -42,7 +125,6 @@ struct StructuredDocumentFilter: Equatable, Sendable {
         for predicate in predicates {
             switch predicate {
             case .instant(let key, _, _), .equals(let key, _): keys.append(key)
-            case .mentions(_, let names, _): keys += names
             case .eventOverlaps, .notDuplicateSeries: keys += ["allDay", "startDay", "endDay", "start", "end", "series"]
             }
         }
@@ -100,12 +182,6 @@ struct StructuredDocumentFilter: Equatable, Sendable {
             let end = instantValue(metadata["end"])
             return (upper.map { start < $0 } ?? true)
                 && (lower.map { lower in start >= lower || (end.map { $0 > lower } ?? false) } ?? true)
-        case let .mentions(words, keys, title):
-            let fields = keys.map { metadata[$0] ?? "" } + (title ? [document.title] : [])
-            return words.allSatisfy { word in
-                let word = asciiLowercased(word)
-                return fields.contains { asciiLowercased($0).contains(word) }
-            }
         case let .equals(key, value):
             return metadata[key] == value
         case .notDuplicateSeries:
@@ -115,14 +191,6 @@ struct StructuredDocumentFilter: Equatable, Sendable {
             let base = document.externalID.dropLast(suffix.count)
             return !externalIDs.contains("\(base)|\(start)")
         }
-    }
-
-    /// SQLite's `lower()` folds ASCII letters only; matching in memory folds
-    /// the same letters so both paths agree.
-    private static func asciiLowercased(_ text: String) -> String {
-        String(String.UnicodeScalarView(text.unicodeScalars.map { scalar in
-            ("A"..."Z").contains(scalar) ? Unicode.Scalar(scalar.value + 32)! : scalar
-        }))
     }
 
     /// The value when it is a UTC instant (`yyyy-MM-ddTHH:mm:ssZ`), else nil.
@@ -229,22 +297,6 @@ struct StructuredDocumentFilter: Equatable, Sendable {
                 "((" + dayParts.joined(separator: " AND ") + ") OR (" + timedParts.joined(separator: " AND ") + "))",
                 dayValues + timedValues
             )
-
-        case let .mentions(words, keys, title):
-            var parts: [String] = []
-            var values: [String] = []
-            for word in words {
-                var fields = keys.map { "instr(lower(\(field($0))), lower(?)) > 0" }
-                var wordValues = keys.flatMap { ["$.\($0)", word] }
-                if title {
-                    fields.append("instr(lower(d.title), lower(?)) > 0")
-                    wordValues.append(word)
-                }
-                guard !fields.isEmpty else { return ("0", []) }
-                parts.append("(" + fields.joined(separator: " OR ") + ")")
-                values += wordValues
-            }
-            return parts.isEmpty ? ("1", []) : ("(" + parts.joined(separator: " AND ") + ")", values)
 
         case let .equals(key, value):
             return ("\(field(key)) = ?", ["$.\(key)", value])

@@ -580,3 +580,114 @@ extension SourceAccessRetrievalTests {
         #expect(revoked.contains("needs permission"))
     }
 }
+
+// MARK: - Typed structured operations, fix round 1
+
+extension SourceAccessRetrievalTests {
+    @Test("Typed operations on the in-memory repository drop revoked and unverified sources")
+    func typedOperationsInMemoryHonourEligibility() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NotchBrainSourceAccessInMemory-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let repository = LocalSourceRepository(fileURL: directory.appendingPathComponent("sources.json"), database: nil)
+        try await repository.bootstrap()
+
+        var revoked = ConnectorRecord(
+            kind: .appleMail, displayName: "Revoked Mail", configuration: .init(initialSyncCompleted: true),
+            status: .ready, lastSuccessfulSync: Self.typedNow
+        )
+        let kept = ConnectorRecord(
+            kind: .appleMail, displayName: "Kept Mail", configuration: .init(initialSyncCompleted: true),
+            status: .ready, lastSuccessfulSync: Self.typedNow
+        )
+        _ = try await repository.commitSourceGeneration(record: revoked, documents: [
+            Self.typedMail(revoked.id, "mem-revoked", subject: "TYPED-MEM-REVOKED-114", sender: "riya@example.com"),
+        ])
+        _ = try await repository.commitSourceGeneration(record: kept, documents: [
+            Self.typedMail(kept.id, "mem-kept", subject: "TYPED-MEM-KEPT-115", sender: "riya@example.com"),
+        ])
+        let unverified = ConnectorRecord(kind: .appleNotes, displayName: "Unverified Notes", configuration: .init(), status: .ready)
+        try await repository.save(unverified)
+        _ = try await repository.replaceDocuments(for: unverified.id, with: [
+            ConnectorDocument(
+                connectorID: unverified.id, externalID: "mem-note", title: "TYPED-MEM-UNVERIFIED-116",
+                text: "TYPED-MEM-UNVERIFIED-116", sourceLabel: "Notes",
+                metadata: ["modified": "2026-12-21T09:00:00Z"]
+            ),
+        ])
+
+        revoked.status = .needsAuthorization
+        try await repository.save(revoked)
+        guard case .result(let mail, _) = await repository.mail(from: "riya", in: nil, now: Self.typedNow) else {
+            Issue.record("no mail result")
+            return
+        }
+        #expect(mail.items.map(\.subject) == ["TYPED-MEM-KEPT-115"])
+        let notes = await repository.notes(modifiedIn: nil, now: Self.typedNow)
+        guard case .indexUnavailable = notes else {
+            Issue.record("unverified in-memory notes were readable: \(notes)")
+            return
+        }
+    }
+
+    @Test("Calendar, Messages and Notes operations honour authorization and explicit scope")
+    func typedCalendarMessagesNotesIsolation() async throws {
+        let fixture = try SourceAccessFixture()
+        defer { fixture.removeTemporaryFiles() }
+
+        var calendar = ConnectorRecord(kind: .calendar, displayName: "Iso Calendar", configuration: .init())
+        let messages = ConnectorRecord(kind: .messages, displayName: "Iso Messages", configuration: .init())
+        let notes = ConnectorRecord(kind: .appleNotes, displayName: "Iso Notes", configuration: .init())
+        try await fixture.commitVerified(calendar, documents: [
+            ConnectorDocument(
+                connectorID: calendar.id, externalID: "iso-event", title: "TYPED-ISO-EVENT-301", text: "event",
+                sourceLabel: "Calendar",
+                metadata: ["start": "2026-12-23T09:00:00Z", "end": "2026-12-23T10:00:00Z", "attendees": "Riya"]
+            ),
+        ])
+        try await fixture.commitVerified(messages, documents: [
+            ConnectorDocument(
+                connectorID: messages.id, externalID: "iso-chat", title: "TYPED-ISO-CHAT-302", text: "[09:00] Riya: hi",
+                sourceLabel: "Messages",
+                metadata: ["chatName": "Riya", "senderOrHandle": "Riya", "date": "2026-12-21T09:00:00Z", "messageCount": "1"]
+            ),
+        ])
+        try await fixture.commitVerified(notes, documents: [
+            ConnectorDocument(
+                connectorID: notes.id, externalID: "iso-note", title: "TYPED-ISO-NOTE-303", text: "note",
+                sourceLabel: "Notes", metadata: ["modified": "2026-12-21T09:00:00Z", "folder": "Work"]
+            ),
+        ])
+
+        // Each operation reads its own source only when the scope allows it.
+        let eventsInNotesScope = await fixture.repository.events(
+            in: nil, attendee: "Riya", scope: [.appleNotes], now: Self.typedNow
+        )
+        guard case .notConnected = eventsInNotesScope else {
+            Issue.record("events read outside the named scope: \(eventsInNotesScope)")
+            return
+        }
+        let messagesInMailScope = await fixture.repository.messages(
+            from: "Riya", in: nil, scope: [.appleMail], now: Self.typedNow
+        )
+        guard case .notConnected = messagesInMailScope else {
+            Issue.record("messages read outside the named scope: \(messagesInMailScope)")
+            return
+        }
+        guard case .result(let folder, _) = await fixture.repository.notes(
+            modifiedIn: nil, folder: "Work", scope: [.appleNotes], now: Self.typedNow
+        ) else {
+            Issue.record("no notes result")
+            return
+        }
+        #expect(folder.items.map(\.title) == ["TYPED-ISO-NOTE-303"])
+
+        calendar.status = .needsAuthorization
+        try await fixture.repository.save(calendar)
+        let revoked = await fixture.repository.events(in: nil, attendee: "Riya", now: Self.typedNow)
+        guard case .permissionNeeded = revoked else {
+            Issue.record("revoked calendar was readable: \(revoked)")
+            return
+        }
+    }
+}

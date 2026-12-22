@@ -337,8 +337,11 @@ struct StructuredAnswerTests {
             for: try #require(structured("What meetings do I have next Friday?")),
             scope: nil
         )
-        // Nothing is on 1 January, so the operation hands over to search.
-        #expect(answer.fallbackScope == .init(kinds: [.calendar]))
+        // Nothing is on 1 January, and the Calendar index covers that day:
+        // the empty list is the answer, with the reading it used.
+        #expect(answer.fallbackScope == nil)
+        #expect(answer.text.hasPrefix("You have no events on Fri 1 Jan 2027."))
+        #expect(answer.text.contains("I read “next Friday” as Fri 1 Jan 2027"))
 
         let renderer = StructuredAnswerRenderer(now: tuesday, timeZone: london)
         let nextFriday = try #require(resolver().bestMatch(in: "next Friday"))
@@ -404,16 +407,34 @@ struct StructuredResponderTests {
     }
 
     @Test
-    func anOperationThatFindsNothingFallsBackToEvidenceSearch() async throws {
+    func aNameThatMatchesNothingFallsBackToEvidenceSearch() async throws {
         let fixture = try await OperationFixture.make(backing: .database)
         let traces = StructuredTraceBox()
         let responder = fixture.responder(trace: traces.sink)
-        // No Calendar event is on Wednesday 23 December.
-        _ = try await responder.respond(to: "What meetings do I have tomorrow?")
-        let trace = try #require(traces.traces.first)
-        #expect(trace.route == "structured-fallback")
-        #expect(trace.plan == .evidenceSearch(scope: [.calendar]))
-        #expect(trace.retrievalRan)
+        // "emails" names Mail, so the search stays in Mail.
+        _ = try await responder.respond(to: "emails from Zed last week")
+        let named = try #require(traces.traces.last)
+        #expect(named.route == "structured-fallback")
+        #expect(named.plan == .evidenceSearch(scope: [.appleMail]))
+        #expect(named.retrievalRan)
+
+        // "meetings" only implies Calendar: the search is not narrowed, so
+        // acceptance decides as for any question.
+        _ = try await responder.respond(to: "meetings with Zed tomorrow")
+        let implied = try #require(traces.traces.last)
+        #expect(implied.route == "structured-fallback")
+        #expect(implied.plan == .evidenceSearch(scope: nil))
+        #expect(!implied.answer.contains(StreamingChatResponder.scopedNoEvidenceMessage))
+    }
+
+    @Test
+    func anEmptyDayInsideTheCalendarWindowIsItselfTheAnswer() async throws {
+        let fixture = try await OperationFixture.make(backing: .database)
+        let traces = StructuredTraceBox()
+        let responder = fixture.responder(trace: traces.sink)
+        let answer = try await responder.respond(to: "What meetings do I have tomorrow?")
+        #expect(answer == "You have no events on Wed 23 Dec.")
+        #expect(traces.traces.last?.terminal == "connector-query")
     }
 }
 

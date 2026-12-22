@@ -61,7 +61,7 @@ enum DatePhraseBound: Equatable, Sendable {
     case after
     /// "before": up to the start of the range.
     case before
-    /// "until", "till", "by": up to the end of the range.
+    /// "until", "till": up to the end of the range.
     case until
 }
 
@@ -77,7 +77,7 @@ struct DatePhraseMatch: Equatable, Sendable {
     /// date or a span). `bestMatch` prefers the highest.
     let specificity: Int
     /// The bounding word just before `phrase` ("since", "after", "before",
-    /// "until", "till", "by"), which is not part of `phrase`. Nil when the
+    /// "until", "till"), which is not part of `phrase`. Nil when the
     /// phrase names the range itself ("in June", "from June", "last week").
     var bound: DatePhraseBound? = nil
     /// Where the bounding word is in the question, when there is one.
@@ -114,22 +114,31 @@ enum DatePhrasePreference: Equatable, Sendable {
 /// - a year after "in" or "during": "in 2025";
 /// - "between X and Y" and "from X to/until/through Y", from the start of X
 ///   to the end of Y. A Y that would fall before X ("between Friday and
-///   Monday") moves to its next occurrence after X.
+///   Monday") moves to its next occurrence after X;
+/// - compounds as one range: "June last year", "Friday next week",
+///   "24 December last year".
 ///
 /// Scanning a question (`allMatches`, `bestMatch`) is stricter than
 /// `resolve`, because many date words are also ordinary words. There:
+/// - a cue word just before a phrase ("since", "after", "before", "until",
+///   "till", "from") counts like "in" for months, years and numeric dates,
+///   and all but "from" are reported as the match's `bound`;
 /// - a weekday abbreviation ("sun", "sat", "wed") needs "on" or
-///   this/next/last: "photos in the sun" names no Sunday;
-/// - "May", "March" and month abbreviations need "in" or "during", a day
-///   number or a year, never a bare this/next/last: "This may take a while"
-///   names no month;
-/// - "April", "June" and "August", which are also given names, need "in",
-///   "during" or this/next/last, or a day number or a year: "emails from
-///   June" is about a person;
+///   this/next/last, and never follows "the": "photos in the sun" and
+///   "lunch on the sun deck" name no Sunday;
+/// - "May", "March" and month abbreviations alone need a cue, a day number
+///   or a year; with this/next/last they are months ("last May", "next
+///   March") except "this may", "may" before a verb or pronoun ("next may
+///   be better") and a modifier after "the" ("the last march");
+/// - "May" or "March" before a bare number needs a cue, a year or an
+///   ordinal: "May 5 people join?" names no date, "May 5th" does;
+/// - "April", "June" and "August", which are also given names, need a cue,
+///   this/next/last, a day number or a year: "June called" names no month,
+///   "emails from June" does (the typed operations try a sender first);
 /// - a possessive is never a month or a weekday abbreviation ("Jan's
 ///   laptop", "May's plan"), while "today's", "Friday's" and "last week's"
 ///   stay dates;
-/// - a year or a numeric date without a year needs a preposition.
+/// - a year or a numeric date without a year needs a preposition or a cue.
 ///
 /// Month and weekday names are English, and dates are Gregorian whatever
 /// calendar the user displays, like the ISO dates in connector metadata.
@@ -207,7 +216,7 @@ struct DatePhraseResolver: Sendable {
     /// the notes of August.
     private static let boundCues: [String: DatePhraseBound?] = [
         "since": .since, "after": .after, "before": .before,
-        "until": .until, "till": .until, "by": .until, "from": nil,
+        "until": .until, "till": .until, "from": nil,
     ]
 
     /// Words that follow "may" the verb: "next may be better", "this may take a while".

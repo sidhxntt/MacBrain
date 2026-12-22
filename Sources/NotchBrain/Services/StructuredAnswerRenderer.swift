@@ -6,6 +6,14 @@ import Foundation
 struct StructuredAnswerRenderer: Sendable {
     let now: Date
     let timeZone: TimeZone
+    /// Sentences added after the list: how a word was read, what the index
+    /// covers.
+    var notes: [String] = []
+
+    init(now: Date, timeZone: TimeZone) {
+        self.now = now
+        self.timeZone = timeZone
+    }
 
     /// A rendered answer and the evidence its citation IDs refer to.
     struct Rendered: Sendable {
@@ -20,9 +28,11 @@ struct StructuredAnswerRenderer: Sendable {
         let noun = Self.plural(result.totalCount, "event", "events")
         let scope = [rangeText(query.range), query.attendee.map { "with \($0)" }]
             .compactMap { $0 }.joined(separator: " ")
+        // "You had 3 events on Fri 18 Dec" once the whole range has passed.
+        let verb = isPast(query.range) ? "You had" : "You have"
         return render(
-            headline: headline(count: result.totalCount, noun: noun, qualifier: scope, verb: "You have"),
-            emptyLine: "You have no events\(Self.prefixed(scope)).",
+            headline: headline(count: result.totalCount, noun: noun, qualifier: scope, verb: verb),
+            emptyLine: "\(verb) no events\(Self.prefixed(scope)).",
             documents: result.items.map(\.document),
             totalCount: result.totalCount,
             range: query.range,
@@ -112,7 +122,10 @@ struct StructuredAnswerRenderer: Sendable {
             if item.isCompleted {
                 parts.append(item.completedAt.map { "completed \(dateTime($0))" } ?? "completed")
             } else if let due = item.due {
-                parts.append("\(due < now ? "was due" : "due") \(dateTime(due))")
+                // A reminder with a date and no time is stored at local midnight.
+                let isDateOnly = calendar.startOfDay(for: due) == due
+                let overdue = isDateOnly ? due < calendar.startOfDay(for: now) : due < now
+                parts.append("\(overdue ? "was due" : "due") \(isDateOnly ? dayText(due) : dateTime(due))")
             } else {
                 parts.append("no due date")
             }
@@ -184,6 +197,7 @@ struct StructuredAnswerRenderer: Sendable {
         }
         if !lines.isEmpty { paragraphs.append(lines.joined(separator: "\n")) }
         if let note = ambiguityNote(range) { paragraphs.append(note) }
+        paragraphs += notes
         var text = paragraphs.joined(separator: "\n\n")
         let sources = CitationValidator.renderedSources(for: evidence)
         if !sources.isEmpty { text += "\n\n" + sources }
@@ -206,6 +220,58 @@ struct StructuredAnswerRenderer: Sendable {
         case .upcoming: "coming up"
         }
         return verb.map { "\($0) \(text)" } ?? text
+    }
+
+    /// The answer when `range` lies wholly outside what the index covers,
+    /// in place of an empty list that would claim there is nothing.
+    func outsideCoverage(_ range: StructuredDateFilter?, coverage: StructuredCoverage, kind: SourceConnectorKind) -> String? {
+        guard let indexed = coverage.indexed else { return nil }
+        let lower = range?.lowerBound ?? .distantPast
+        let upper = range?.upperBound ?? .distantFuture
+        guard upper <= indexed.start || lower >= indexed.end else { return nil }
+        return "\(coveredSpan(indexed, kind: kind)) That period is outside it, so I can’t tell what it held."
+    }
+
+    /// Notes for a range that reaches past what the index covers in full.
+    func coverageNotes(_ range: StructuredDateFilter?, coverage: StructuredCoverage, kind: SourceConnectorKind) -> [String] {
+        var notes: [String] = []
+        let lower = range?.lowerBound ?? .distantPast
+        let upper = range?.upperBound ?? .distantFuture
+        if let indexed = coverage.indexed, lower < indexed.start || upper > indexed.end {
+            notes.append("\(coveredSpan(indexed, kind: kind)) Anything outside it is not included.")
+        }
+        if kind == .calendar, let detail = coverage.recurringDetail,
+           range != nil, lower < detail.start || upper > detail.end {
+            let last = detail.end.addingTimeInterval(-1)
+            notes.append(
+                "Repeating events are listed by occurrence only from \(dayText(detail.start)) to \(dayText(last)); "
+                    + "outside that each one appears once, at its next occurrence."
+            )
+        }
+        if coverage.mayBeIncomplete {
+            notes.append("A sync is still running, so the newest items may be missing.")
+        }
+        return notes
+    }
+
+    private func coveredSpan(_ indexed: DateInterval, kind: SourceConnectorKind) -> String {
+        if indexed.end == .distantFuture {
+            return "Only \(kind.displayName) items from \(dayText(indexed.start)) on are indexed."
+        }
+        let last = indexed.end.addingTimeInterval(-1)
+        return "\(kind.displayName) is indexed from \(dayText(indexed.start)) to \(dayText(last))."
+    }
+
+    /// The whole range is before now.
+    private func isPast(_ range: StructuredDateFilter?) -> Bool {
+        guard let range, let upper = range.upperBound else { return false }
+        return upper <= now
+    }
+
+    private var calendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        return calendar
     }
 
     /// Which reading of an ambiguous weekday phrase the answer used.

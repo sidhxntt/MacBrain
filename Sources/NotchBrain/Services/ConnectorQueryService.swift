@@ -132,69 +132,111 @@ struct ConnectorQueryService: Sendable {
     /// arguments, and renders what it returns.
     ///
     /// `scope` is the scope the question named explicitly (nil when only its
-    /// nouns pointed at the connector). When nothing matches, or the noun's
-    /// connector is not connected, the answer asks for evidence search
-    /// instead (`fallbackScope`). A count with only date or status filters is
-    /// answered even when it is zero: the index is complete for those.
+    /// nouns pointed at the connector). When nothing matches:
+    /// - a question with only date or status filters, inside what the index
+    ///   covers, is answered: the empty list or zero count is the answer;
+    /// - a period the index does not cover is answered with what it covers;
+    /// - a person or folder that matched nothing, or a source still syncing,
+    ///   goes to evidence search (`fallbackScope`): in the named scope, or
+    ///   unscoped (acceptance applies) when only a noun implied the source.
     func answer(for operation: StructuredOperation, scope: Set<SourceConnectorKind>?) async -> Answer {
         let now = now()
-        let renderer = StructuredAnswerRenderer(now: now, timeZone: timeZone())
-        let fallback = FallbackScope(kinds: scope.map { $0.intersection([operation.kind]) } ?? [operation.kind])
+        let timeZone = timeZone()
+        var renderer = StructuredAnswerRenderer(now: now, timeZone: timeZone)
+        let fallback = FallbackScope(kinds: scope.map { $0.intersection([operation.kind]) })
+        let kind = operation.kind
         switch operation {
         case .events(let query):
             let execution = await repository.events(
                 in: query.range, attendee: query.attendee, order: query.order,
                 limit: query.limit, scope: scope, now: now
             )
-            return finish(execution, presentation: query.presentation, definitiveWhenEmpty: query.attendee == nil,
-                          scope: scope, fallback: fallback) { renderer.events($0, query: query) }
-        case .mail(let query):
-            let execution = await repository.mail(
+            return finish(execution, kind: kind, range: query.range, hasNames: query.attendee != nil,
+                          scope: scope, fallback: fallback, renderer: renderer) { $0.events($1, query: query) }
+        case .mail(var query):
+            var execution = await repository.mail(
                 from: query.sender, to: query.recipient, in: query.range, order: query.order,
                 limit: query.limit, scope: scope, now: now
             )
-            return finish(execution, presentation: query.presentation,
-                          definitiveWhenEmpty: query.sender == nil && query.recipient == nil,
-                          scope: scope, fallback: fallback) { renderer.mail($0, query: query) }
-        case .messages(let query):
-            let execution = await repository.messages(
-                from: query.person, in: query.range, order: query.order,
+            if let month = query.monthIfNoSender, let sender = query.sender, Self.isEmpty(execution) {
+                // No one called "June" wrote: it was the month.
+                query.sender = nil
+                query.range = month
+                execution = await repository.mail(
+                    from: nil, to: query.recipient, in: month, order: query.order,
+                    limit: query.limit, scope: scope, now: now
+                )
+                renderer.notes.append("No email is from anyone called “\(sender)”, so I read it as the month.")
+            }
+            return finish(execution, kind: kind, range: query.range,
+                          hasNames: query.sender != nil || query.recipient != nil,
+                          scope: scope, fallback: fallback, renderer: renderer) { $0.mail($1, query: query) }
+        case .messages(var query):
+            var execution = await repository.messages(
+                from: query.person, in: query.range, byMe: query.byMe, order: query.order,
                 limit: query.limit, scope: scope, now: now
             )
-            return finish(execution, presentation: query.presentation, definitiveWhenEmpty: query.person == nil,
-                          scope: scope, fallback: fallback) { renderer.messages($0, query: query) }
+            if let month = query.monthIfNoSender, let person = query.person, Self.isEmpty(execution) {
+                query.person = nil
+                query.range = month
+                execution = await repository.messages(
+                    from: nil, in: month, byMe: query.byMe, order: query.order,
+                    limit: query.limit, scope: scope, now: now
+                )
+                renderer.notes.append("No conversation is with anyone called “\(person)”, so I read it as the month.")
+            }
+            return finish(execution, kind: kind, range: query.range, hasNames: query.person != nil,
+                          scope: scope, fallback: fallback, renderer: renderer) { $0.messages($1, query: query) }
         case .reminders(let query):
             let execution = await repository.reminders(
                 status: query.status, dueIn: query.range, order: query.order,
-                limit: query.limit, scope: scope, now: now
+                limit: query.limit, scope: scope, now: now, timeZone: timeZone
             )
-            return finish(execution, presentation: query.presentation, definitiveWhenEmpty: true,
-                          scope: scope, fallback: fallback) { renderer.reminders($0, query: query) }
+            return finish(execution, kind: kind, range: query.range, hasNames: false,
+                          scope: scope, fallback: fallback, renderer: renderer) { $0.reminders($1, query: query) }
         case .notes(let query):
             let execution = await repository.notes(
                 modifiedIn: query.range, folder: query.folder, order: query.order,
                 limit: query.limit, scope: scope, now: now
             )
-            return finish(execution, presentation: query.presentation, definitiveWhenEmpty: query.folder == nil,
-                          scope: scope, fallback: fallback) { renderer.notes($0, query: query) }
+            return finish(execution, kind: kind, range: query.range, hasNames: query.folder != nil,
+                          scope: scope, fallback: fallback, renderer: renderer) { $0.notes($1, query: query) }
         }
+    }
+
+    private static func isEmpty<Item>(_ execution: StructuredQueryExecution<Item>) -> Bool {
+        if case .result(let result, _) = execution { return result.totalCount == 0 }
+        return false
     }
 
     private func finish<Item>(
         _ execution: StructuredQueryExecution<Item>,
-        presentation: StructuredPresentation,
-        definitiveWhenEmpty: Bool,
+        kind: SourceConnectorKind,
+        range: StructuredDateFilter?,
+        hasNames: Bool,
         scope: Set<SourceConnectorKind>?,
         fallback: FallbackScope,
-        render: (StructuredQueryResult<Item>) -> StructuredAnswerRenderer.Rendered
+        renderer: StructuredAnswerRenderer,
+        render: (StructuredAnswerRenderer, StructuredQueryResult<Item>) -> StructuredAnswerRenderer.Rendered
     ) -> Answer {
         let status: String
         switch execution {
         case .result(let result, _):
-            if result.items.isEmpty, !(presentation == .count && definitiveWhenEmpty) {
-                return Answer(text: "", documents: [], fallbackScope: fallback)
+            var renderer = renderer
+            let coverage = result.coverage
+            if result.items.isEmpty {
+                // A name that matched nothing may be spelled differently in
+                // the source, and a source that is still syncing may not
+                // hold the item yet: search instead.
+                if hasNames || coverage.mayBeIncomplete {
+                    return Answer(text: "", documents: [], fallbackScope: fallback)
+                }
+                if let outside = renderer.outsideCoverage(range, coverage: coverage, kind: kind) {
+                    return Answer(text: outside, documents: [])
+                }
             }
-            let rendered = render(result)
+            renderer.notes += renderer.coverageNotes(range, coverage: coverage, kind: kind)
+            let rendered = render(renderer, result)
             return Answer(text: rendered.text, documents: rendered.documents, evidence: rendered.evidence)
         case .notConnected(let kinds):
             // A noun ("meetings") is not a request for that connector: when
@@ -208,7 +250,7 @@ struct ConnectorQueryService: Sendable {
         case .indexUnavailable(let kinds):
             status = "\(Self.kindList(kinds)) is still building its first searchable index. I can answer after that index is verified."
         case .failed(let message):
-            guard scope != nil else { return Answer(text: "", documents: [], fallbackScope: fallback) }
+            guard scope != nil else { return Answer(text: "", documents: [], fallbackScope: FallbackScope(kinds: nil)) }
             status = "I couldn’t read the verified local index: \(message)"
         }
         return Answer(text: status, documents: [])

@@ -246,6 +246,32 @@ final class StreamingChatResponderTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(seen.filter { $0 == .writing }.count, 5, "One report per model token.")
     }
 
+    /// Loading the model and reading a long prompt can take most of a
+    /// minute before the first token; the caller keeps hearing it is alive.
+    func testWaitForTheFirstTokenReportsActivity() async throws {
+        let repository = try await seededRepository(
+            title: "Quartz decision",
+            text: "Lookup: AUDITNOTES417\nDecision owner: Nila Quill",
+            path: "/tmp/quartz.md"
+        )
+        let responder = StreamingChatResponder(
+            provider: SlowFirstTokenProvider(delay: .milliseconds(400), tokens: ["Nila Quill [S1]."]),
+            repository: repository,
+            selectedModel: { "qwen3:8b" },
+            fallback: FallbackResponder(),
+            firstTokenHeartbeat: .milliseconds(50)
+        )
+        let activities = ActivityLog()
+        let reporter = ResponseActivityReporter(minimumInterval: .zero) { activities.append($0) }
+
+        for try await _ in responder.stream(ChatRequest(
+            question: "Search my folder for AUDITNOTES417: who owns the decision?",
+            activity: reporter
+        )) {}
+
+        XCTAssertGreaterThanOrEqual(activities.values.filter { $0 == .writing }.count, 5)
+    }
+
     func testGroundedResponseDoesNotPreemptivelyRenderRawEvidence() async throws {
         let repository = LocalSourceRepository(fileURL: try temporaryRepositoryURL())
         let record = ConnectorRecord(kind: .folder, displayName: "Aurora", configuration: .init())
@@ -293,9 +319,9 @@ final class StreamingChatResponderTests: XCTestCase {
 
         let systemPrompt = try XCTUnwrap(provider.messages.first(where: { $0.role == .system })?.content)
         XCTAssertTrue(systemPrompt.contains("BEGIN SOURCE [S1] | Title: Quartz decision | Source type: folder"))
-        XCTAssertTrue(systemPrompt.contains("Reference (locates the record; not an answer): /tmp/quartz.md"))
-        XCTAssertTrue(systemPrompt.contains("the Reference line only locates the record and is not itself an answer"))
-        XCTAssertTrue(systemPrompt.contains("CONTENT (the facts you must answer from)"))
+        XCTAssertTrue(systemPrompt.contains("Reference (not an answer): /tmp/quartz.md"))
+        XCTAssertTrue(systemPrompt.contains("a Reference line, when there is one, only locates the record and is not itself an answer"))
+        XCTAssertTrue(systemPrompt.contains("\nCONTENT\nLookup: AUDITNOTES417"))
         XCTAssertTrue(systemPrompt.contains("Marker: NOTESQUARTZ417"))
         XCTAssertTrue(systemPrompt.contains("any other reply without a bracketed citation ID is discarded"))
         XCTAssertTrue(systemPrompt.contains("include every labeled CONTENT field except the lookup key"))
@@ -804,6 +830,28 @@ private final class ActivityLog: @unchecked Sendable {
 
     func append(_ activity: ResponseActivity) {
         lock.withLock { recorded.append(activity) }
+    }
+}
+
+private struct SlowFirstTokenProvider: InferenceProvider {
+    let delay: Duration
+    let tokens: [String]
+
+    func status() async -> InferenceProviderStatus {
+        .ready(models: [.init(name: "qwen3:8b", size: nil, parameterSize: "8B", quantization: "Q4_K_M")])
+    }
+    func embeddings(model: String, input: [String]) async throws -> [InferenceEmbedding] { [] }
+    func pull(model: String) -> AsyncThrowingStream<OllamaPullProgress, Error> { AsyncThrowingStream { $0.finish() } }
+
+    func streamChat(model: String, messages: [InferenceChatMessage]) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                try? await Task.sleep(for: delay)
+                for token in tokens { continuation.yield(token) }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
     }
 }
 

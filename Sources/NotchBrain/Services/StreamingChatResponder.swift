@@ -19,6 +19,9 @@ struct StreamingChatResponder: ChatResponder {
     let systemQueryService: SystemQueryService
     /// Opt-in, in-memory record of each answer for evaluation. `nil` in the app.
     let retrievalTrace: RetrievalTraceSink?
+    /// How often a request waiting for its first token tells the caller it
+    /// is alive (`ResponseActivity.writing`).
+    let firstTokenHeartbeat: Duration
 
     init(
         provider: any InferenceProvider,
@@ -34,7 +37,8 @@ struct StreamingChatResponder: ChatResponder {
         queryPlanner: LocalQueryPlanner = LocalQueryPlanner(),
         connectorQueryService: ConnectorQueryService? = nil,
         systemQueryService: SystemQueryService? = nil,
-        retrievalTrace: RetrievalTraceSink? = nil
+        retrievalTrace: RetrievalTraceSink? = nil,
+        firstTokenHeartbeat: Duration = .seconds(5)
     ) {
         self.provider = provider
         self.repository = repository
@@ -54,6 +58,7 @@ struct StreamingChatResponder: ChatResponder {
             liveContextProvider: liveContextProvider
         )
         self.retrievalTrace = retrievalTrace
+        self.firstTokenHeartbeat = firstTokenHeartbeat
     }
 
     func respond(to prompt: String) async throws -> String {
@@ -330,24 +335,39 @@ struct StreamingChatResponder: ChatResponder {
         let budget = PromptBudgetPolicy.standard
         var assembly = budget.assemble(parts)
         var answer = ""
+        var completion = ChatCompletion.unknown
         do {
             var hasRetried = false
             while true {
+                answer = ""
+                completion = .unknown
                 request.activity?.report(.writing)
+                // Loading the model and reading a long prompt can take tens of
+                // seconds before the first token; the caller hears that the
+                // request is alive meanwhile.
+                let heartbeat = Self.heartbeat(request.activity, every: firstTokenHeartbeat)
                 do {
-                    for try await token in provider.streamChat(model: model, messages: assembly.messages) {
+                    for try await event in provider.streamChatEvents(model: model, messages: assembly.messages) {
                         try Task.checkCancellation()
-                        answer.append(token)
-                        if assembly.evidence.isEmpty {
-                            continuation.yield(token)
-                        } else {
-                            // A grounded answer is held back until it can be
-                            // checked; the caller still learns it is coming.
-                            request.activity?.report(.writing)
+                        switch event {
+                        case .token(let token):
+                            heartbeat?.cancel()
+                            answer.append(token)
+                            if assembly.evidence.isEmpty {
+                                continuation.yield(token)
+                            } else {
+                                // A grounded answer is held back until it can
+                                // be checked; the caller still learns it is
+                                // coming.
+                                request.activity?.report(.writing)
+                            }
+                        case .finished(let finished):
+                            completion = finished
                         }
                     }
-                    break
+                    heartbeat?.cancel()
                 } catch let error as OllamaClientError where error.isContextOverflow && answer.isEmpty && !hasRetried {
+                    heartbeat?.cancel()
                     hasRetried = true
                     guard let smaller = budget.shrinking(
                         assembly,
@@ -358,7 +378,29 @@ struct StreamingChatResponder: ChatResponder {
                         "stage=prompt-overflow outcome=retry estimated_tokens=\(assembly.estimatedTokens, privacy: .public) retry_tokens=\(smaller.estimatedTokens, privacy: .public) evidence_count=\(smaller.evidence.count, privacy: .public)"
                     )
                     assembly = smaller
+                    continue
+                } catch {
+                    heartbeat?.cancel()
+                    throw error
                 }
+                // A held-back answer that ran into the end of the context
+                // window (the prompt was longer than estimated) is asked
+                // again, once, with a smaller prompt; nothing of it was shown.
+                if !assembly.evidence.isEmpty, !hasRetried,
+                   completion.filledWindow(budget.contextWindowTokens),
+                   let smaller = budget.shrinking(
+                       assembly,
+                       parts: parts,
+                       reportedPromptTokens: completion.promptTokens
+                   ) {
+                    hasRetried = true
+                    Self.logger.notice(
+                        "stage=answer-cut-by-window outcome=retry prompt_tokens=\(completion.promptTokens ?? -1, privacy: .public) retry_tokens=\(smaller.estimatedTokens, privacy: .public) evidence_count=\(smaller.evidence.count, privacy: .public)"
+                    )
+                    assembly = smaller
+                    continue
+                }
+                break
             }
             let evidence = assembly.evidence
             var terminal = "ready"
@@ -377,6 +419,7 @@ struct StreamingChatResponder: ChatResponder {
                     terminal = "local-not-found"
                 } else if isCited, isComplete {
                     returnedAnswer = NotFoundSentinel.redacting(answer)
+                        + (completion.wasCut ? Self.cutAnswerNote : "")
                     continuation.yield(returnedAnswer)
                     let sources = CitationValidator.renderedSources(for: answer, evidence: evidence)
                     if !sources.isEmpty {
@@ -388,6 +431,10 @@ struct StreamingChatResponder: ChatResponder {
                     continuation.yield(returnedAnswer)
                     terminal = "citation-fallback"
                 }
+            }
+            if evidence.isEmpty, completion.wasCut {
+                continuation.yield(Self.cutAnswerNote)
+                returnedAnswer += Self.cutAnswerNote
             }
             Self.recordGrounding(of: returnedAnswer, evidence: evidence, in: request)
             trace.emit(terminal: terminal, answer: returnedAnswer, evidence: evidence)
@@ -401,6 +448,25 @@ struct StreamingChatResponder: ChatResponder {
             trace.emit(terminal: "failed", answer: answer, evidence: assembly.evidence)
             continuation.finish(throwing: error)
             Self.logTerminal("failed", startedAt: startedAt)
+        }
+    }
+
+    /// Ends an answer the model stopped before finishing it.
+    static let cutAnswerNote =
+        "\n\n_This answer was cut short: the local model reached its length limit._"
+
+    /// Reports `.writing` every `interval` until cancelled.
+    private static func heartbeat(
+        _ activity: ResponseActivityReporter?,
+        every interval: Duration
+    ) -> Task<Void, Never>? {
+        guard let activity else { return nil }
+        return Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval)
+                guard !Task.isCancelled else { return }
+                activity.report(.writing)
+            }
         }
     }
 
@@ -469,7 +535,7 @@ struct StreamingChatResponder: ChatResponder {
     /// Instructions for a question answered from the source blocks that
     /// `EvidencePromptFormatter` renders after them.
     static let groundedInstruction =
-        "You are NotchBrain, a fast, capable assistant running entirely on this Mac. Answer only from the source blocks below. Each block's first line gives the record's title, source type, and its dates and people when known; CONTENT holds the record's text. Take facts from CONTENT, and use the first line to answer when, who, and which-record questions; the Reference line only locates the record and is not itself an answer. Answer every field the user requests and preserve identifiers, dates, email addresses, paths, capitalization, and punctuation verbatim. If the user asks for every exact fact, include every labeled CONTENT field except the lookup key; a field labeled Marker is a fact and must be included. If the source blocks do not contain the answer, reply with exactly \(NotFoundSentinel.token) and nothing else; never guess and never answer from general knowledge. If they contain part of the answer, give that part and say what is missing; if they conflict, say so explicitly. Work out relative dates such as today, tomorrow, or last week from the current local date given below. Use concise Markdown and do not reproduce the block labels. Every reply other than \(NotFoundSentinel.token) cites: end each sentence or bullet, including one that says what is missing, with its source block's exact bracketed citation ID, such as [S1], and never invent an ID."
+        "You are NotchBrain, a fast, capable assistant running entirely on this Mac. Answer only from the source blocks below. Each block's first line gives the record's title, source type, and its dates and people when known; CONTENT holds the record's text. Take facts from CONTENT, and use the first line to answer when, who, and which-record questions; a Reference line, when there is one, only locates the record and is not itself an answer. Answer every field the user requests and preserve identifiers, dates, email addresses, paths, capitalization, and punctuation verbatim. If the user asks for every exact fact, include every labeled CONTENT field except the lookup key; a field labeled Marker is a fact and must be included. If the source blocks do not contain the answer, reply with exactly \(NotFoundSentinel.token) and nothing else; never guess and never answer from general knowledge. If they contain part of the answer, give that part and say what is missing; if they conflict, say so explicitly. Work out relative dates such as today, tomorrow, or last week from the current local date given below. Use concise Markdown and do not reproduce the block labels. Every reply other than \(NotFoundSentinel.token) cites: end each sentence or bullet, including one that says what is missing, with its source block's exact bracketed citation ID, such as [S1], and never invent an ID."
 
     /// Closes a grounded system message. The citation rule is the one the
     /// model most often drops, in bulleted answers above all, so it is the

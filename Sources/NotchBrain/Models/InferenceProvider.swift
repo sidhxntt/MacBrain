@@ -46,9 +46,41 @@ enum InferenceProviderStatus: Sendable, Equatable {
     case ready(models: [InferenceModel])
 }
 
+/// How a chat answer ended, as the model reports it.
+struct ChatCompletion: Sendable, Equatable {
+    /// Ollama's `done_reason`: "stop", or "length" when the answer hit
+    /// `num_predict` or the end of the context window. `nil` when unknown.
+    let doneReason: String?
+    let promptTokens: Int?
+    let answerTokens: Int?
+
+    static let unknown = ChatCompletion(doneReason: nil, promptTokens: nil, answerTokens: nil)
+
+    /// The answer stopped before the model finished it.
+    var wasCut: Bool { doneReason == "length" }
+
+    /// The answer stopped because prompt and answer filled `contextWindow`,
+    /// not because it reached its own length limit. True when the counts
+    /// are unknown: the prompt is then the only thing that can be smaller.
+    func filledWindow(_ contextWindow: Int) -> Bool {
+        guard wasCut else { return false }
+        guard let promptTokens, let answerTokens else { return true }
+        return promptTokens + answerTokens >= contextWindow
+    }
+}
+
+/// One element of a chat answer: a piece of its text, or how it ended.
+enum ChatStreamEvent: Sendable, Equatable {
+    case token(String)
+    case finished(ChatCompletion)
+}
+
 protocol InferenceProvider: Sendable {
     func status() async -> InferenceProviderStatus
     func streamChat(model: String, messages: [InferenceChatMessage]) -> AsyncThrowingStream<String, Error>
+    /// The answer's text with how it ended. Providers that cannot tell end
+    /// with `ChatCompletion.unknown`.
+    func streamChatEvents(model: String, messages: [InferenceChatMessage]) -> AsyncThrowingStream<ChatStreamEvent, Error>
     func embeddings(model: String, input: [String]) async throws -> [InferenceEmbedding]
     func pull(model: String) -> AsyncThrowingStream<OllamaPullProgress, Error>
     func unload(model: String) async
@@ -57,4 +89,20 @@ protocol InferenceProvider: Sendable {
 extension InferenceProvider {
     /// Providers that cannot explicitly unload retain their existing lifecycle behavior.
     func unload(model: String) async {}
+
+    func streamChatEvents(model: String, messages: [InferenceChatMessage]) -> AsyncThrowingStream<ChatStreamEvent, Error> {
+        let tokens = streamChat(model: model, messages: messages)
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    for try await token in tokens { continuation.yield(.token(token)) }
+                    continuation.yield(.finished(.unknown))
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
 }

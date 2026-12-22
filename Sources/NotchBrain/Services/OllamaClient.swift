@@ -30,12 +30,16 @@ struct OllamaClient: Sendable {
     private let retryDelay: Duration
     private let firstTokenTimeout: Duration
 
+    /// - Parameter firstTokenTimeout: How long a chat may take to send its
+    ///   first line. It covers loading the model and evaluating the whole
+    ///   prompt: 6–7k tokens took 14 s warm on an M-series Mac, so a cold
+    ///   load or a slower Mac needs well over that.
     init(
         baseURL: URL = URL(string: "http://127.0.0.1:11434")!,
         session: URLSession = .shared,
         retryLimit: Int = 2,
         retryDelay: Duration = .milliseconds(250),
-        firstTokenTimeout: Duration = .seconds(15)
+        firstTokenTimeout: Duration = .seconds(60)
     ) {
         self.baseURL = baseURL
         self.session = session
@@ -77,6 +81,42 @@ struct OllamaClient: Sendable {
             firstTokenTimeout: firstTokenTimeout
         ) { data in
             try decode(OllamaChatEvent.self, from: data).message?.content ?? ""
+        }
+    }
+
+    /// `streamChat` with how the answer ended, from the last line's
+    /// `done_reason` and token counts.
+    func streamChatEvents(model: String, messages: [InferenceChatMessage]) -> AsyncThrowingStream<ChatStreamEvent, Error> {
+        let lines = stream(
+            path: "/api/chat",
+            body: OllamaChatRequest(model: model, messages: messages, stream: true, think: false),
+            firstTokenTimeout: firstTokenTimeout
+        ) { data in
+            try decode(OllamaChatEvent.self, from: data)
+        }
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    var completion = ChatCompletion.unknown
+                    for try await line in lines {
+                        if let content = line.message?.content, !content.isEmpty {
+                            continuation.yield(.token(content))
+                        }
+                        if line.done == true {
+                            completion = ChatCompletion(
+                                doneReason: line.doneReason,
+                                promptTokens: line.promptEvalCount,
+                                answerTokens: line.evalCount
+                            )
+                        }
+                    }
+                    continuation.yield(.finished(completion))
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
         }
     }
 
@@ -143,7 +183,13 @@ struct OllamaClient: Sendable {
         onFirstElement: @escaping @Sendable () async -> Void
     ) async throws {
         let encodedBody = try JSONEncoder().encode(body)
-        let request = makeRequest(path: path, method: "POST", body: encodedBody)
+        var request = makeRequest(path: path, method: "POST", body: encodedBody)
+        // URLSession's timeout is the longest wait between bytes; before the
+        // first line it must outlast the first-token watchdog.
+        request.timeoutInterval = max(
+            request.timeoutInterval,
+            Double(firstTokenTimeout.components.seconds) + 15
+        )
 
         for attempt in 0...retryLimit {
             do {
@@ -388,8 +434,19 @@ struct OllamaChatOptions: Encodable {
     }
 }
 
-private struct OllamaChatEvent: Decodable {
+private struct OllamaChatEvent: Decodable, Sendable {
     let message: InferenceChatMessage?
+    let done: Bool?
+    let doneReason: String?
+    let promptEvalCount: Int?
+    let evalCount: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case message, done
+        case doneReason = "done_reason"
+        case promptEvalCount = "prompt_eval_count"
+        case evalCount = "eval_count"
+    }
 }
 
 private struct OllamaPullRequest: Encodable {

@@ -5,30 +5,30 @@ import Foundation
 ///
 /// Sizes are in tokens as `PromptTokenEstimator` estimates them, never in
 /// characters: the same 1,200 characters are about 200 tokens of English and
-/// about 1,100 of digits or Devanagari. The arithmetic, with every part at its
-/// maximum:
+/// about 1,100 of digits or Devanagari. The arithmetic:
 ///
 ///     context window (`num_ctx`)                          8,192 tokens
 ///     − answer (`num_predict`)                            1,024
 ///     − headroom                                            512
 ///     = prompt                                            6,656 tokens
 ///
-///     instructions, evidence frame and citation reminder ≤   700
-///     date and Mac profile                                ≤   500
-///     evidence blocks                                     ≤ 3,800
-///     attached context with its label and note            ≤ 1,050
-///     question                                              300 reserved
-///     template, system and user messages                     10
+///     instructions, evidence frame and citation reminder ≤ maximumInstructionTokens
+///     date and Mac profile                                ≤ maximumProfileTokens
+///     attached context with its label and note            ≤ maximumAttachedTurnTokens
+///     question                                              reservedQuestionTokens
+///     template, system and user messages                  2 × messageOverheadTokens
+///     history                                             ≤ maximumHistoryTokens
 ///     ---------------------------------------------------------
-///     left for the history in the worst case              ≥   296
+///     evidence blocks: everything left, in the worst case ≥ minimumEvidenceTokens
 ///
-/// Every message also costs `messageOverheadTokens` for the chat template;
-/// history messages are counted with it. The history normally gets
-/// `maximumHistoryTokens`; it shrinks only when the other parts leave less.
-/// Evidence comes before the history: blocks are dropped whole, lowest ranked
-/// first, only when they exceed their own share or the question and attached
-/// context leave less. `assemble` enforces the total, so an assembled prompt
-/// never exceeds `promptTokens` whatever its parts are.
+/// (`testBudgetArithmeticInTokens` holds the figures.) Evidence takes what
+/// the other parts leave, so a question with no history or attached context
+/// gets several more blocks. Blocks are dropped whole, lowest ranked first;
+/// only a best block that alone does not fit is cut, and marked. The history
+/// may not take the evidence below `reservedEvidenceTokens`, and a long
+/// question below `minimumEvidenceFloorTokens`. `assemble` enforces the
+/// total, so an assembled prompt never exceeds `promptTokens` whatever its
+/// parts are.
 ///
 /// The headroom covers the 5% the estimate can fall short of the real count
 /// (about 330 tokens of 6,656). Should the model still find the prompt too
@@ -56,17 +56,20 @@ struct PromptBudgetPolicy: Sendable {
 
     /// The grounded or general instructions with everything around the
     /// evidence blocks and profile.
-    let maximumInstructionTokens = 700
+    let maximumInstructionTokens = 900
     /// `SystemProfile.promptContext`: current date and Mac profile.
-    let maximumProfileTokens = 500
+    let maximumProfileTokens = 600
     /// Evidence blocks in one prompt.
     let maximumEvidenceItems = 6
     /// Evidence text one retrieval selects: `maximumEvidenceItems` whole
     /// chunks of `DocumentChunker`'s 1,200-character limit. The prompt then
-    /// keeps as many of them as `maximumEvidenceTokens` allows.
+    /// keeps as many of them as the token budget leaves room for.
     let maximumEvidenceCharacters = 7_200
-    /// Evidence blocks in one prompt, headers included.
-    let maximumEvidenceTokens = 3_800
+    /// Evidence tokens the history may not take.
+    let reservedEvidenceTokens = 2_000
+    /// Evidence tokens a long question may not take: the question is cut
+    /// instead.
+    let minimumEvidenceFloorTokens = 400
     /// Everything in one evidence block except its text: citation ID, title,
     /// source type, dates, reference and block labels.
     let maximumEvidenceBlockOverheadCharacters = 600
@@ -105,16 +108,16 @@ struct PromptBudgetPolicy: Sendable {
             + 3
     }
 
-    /// History tokens left when every other part is at its maximum and the
+    /// Evidence tokens left when every other part is at its maximum and the
     /// question is within its reserve.
-    var minimumHistoryTokens: Int {
+    var minimumEvidenceTokens: Int {
         promptTokens
             - maximumInstructionTokens
             - maximumProfileTokens
-            - maximumEvidenceTokens
             - maximumAttachedTurnTokens
             - reservedQuestionTokens
             - 2 * messageOverheadTokens
+            - maximumHistoryTokens
     }
 
     func tokens(_ text: some StringProtocol) -> Int {
@@ -222,41 +225,64 @@ struct PromptBudgetPolicy: Sendable {
     ///
     /// Order of precedence: the system message's instructions and profile;
     /// the attached context, up to `maximumContextTokens`; the question, whole
-    /// unless the system message with its best evidence block and the
-    /// attached context leave less; the evidence, whole blocks in rank order
-    /// up to `maximumEvidenceTokens`, lowest ranked dropped first; the
-    /// history, up to `maximumHistoryTokens`, with what is left.
+    /// unless the system message, the attached context and
+    /// `minimumEvidenceFloorTokens` of evidence leave less; the history, up to
+    /// `maximumHistoryTokens` and leaving the evidence
+    /// `reservedEvidenceTokens`; the evidence, whole blocks in rank order with
+    /// everything that is left, lowest ranked dropped first. A best block
+    /// that alone does not fit has its excerpt cut and marked.
     func assemble(_ parts: PromptParts) -> PromptAssembly {
         let attached = boundedContext(parts.attachedContext)
         let attachedCost = attached.isEmpty
             ? 0
             : tokens(ChatRequest(question: "", attachedContext: attached).modelPrompt)
-        let minimalSystem = parts.systemMessage(Array(parts.evidence.prefix(1)))
+        var evidence = Array(parts.evidence.prefix(maximumEvidenceItems))
+        // Each block also costs the blank line that joins it to the next.
+        let blockCosts = evidence.map { tokens(parts.evidenceBlock($0)) + 2 }
+        let frameCost = evidence.first.map { best in
+            tokens(parts.systemMessage([best])) - tokens(parts.evidenceBlock(best))
+        } ?? tokens(parts.systemMessage([]))
+
         let questionBudget = promptTokens
-            - tokens(minimalSystem)
+            - frameCost
             - attachedCost
             - 2 * messageOverheadTokens
+            - min(blockCosts.first ?? 0, minimumEvidenceFloorTokens)
         let userTurn = ChatRequest(
             question: cut(parts.question, toTokens: max(0, questionBudget)),
             attachedContext: attached
         ).modelPrompt
         let userCost = tokens(userTurn) + messageOverheadTokens
 
-        // Lowest-ranked blocks are dropped whole until the rest fit.
-        var evidence = Array(parts.evidence.prefix(maximumEvidenceItems))
+        let history = boundedHistory(
+            parts.history,
+            tokenBudget: min(
+                maximumHistoryTokens,
+                promptTokens - frameCost - messageOverheadTokens - userCost
+                    - min(blockCosts.reduce(0, +), reservedEvidenceTokens)
+            )
+        )
+        let othersCost = cost(of: history) + userCost + messageOverheadTokens
+
+        // Evidence takes the rest; lowest-ranked blocks are dropped whole.
         var system = parts.systemMessage(evidence)
-        while evidence.count > 1,
-              evidence.reduce(0, { $0 + tokens(parts.evidenceBlock($1)) }) > maximumEvidenceTokens
-                || tokens(system) + messageOverheadTokens + userCost > promptTokens {
+        while evidence.count > 1, tokens(system) + othersCost > promptTokens {
             evidence.removeLast()
             system = parts.systemMessage(evidence)
         }
-        let systemCost = tokens(system) + messageOverheadTokens
+        if let best = evidence.first, evidence.count == 1, tokens(system) + othersCost > promptTokens {
+            var room = tokens(best.excerpt) - (tokens(system) + othersCost - promptTokens)
+            repeat {
+                let excerpt = PromptTokenEstimator.prefix(
+                    of: best.excerpt,
+                    maximumTokens: max(0, room - tokens(Self.truncationMarker))
+                ) + Self.truncationMarker
+                evidence = [best.replacingExcerpt(with: excerpt)]
+                system = parts.systemMessage(evidence)
+                room -= 5
+            } while tokens(system) + othersCost > promptTokens && room > 0
+        }
 
-        let history = boundedHistory(
-            parts.history,
-            tokenBudget: min(maximumHistoryTokens, promptTokens - systemCost - userCost)
-        )
         let messages = [InferenceChatMessage.system(system)]
             + history.map { message in
                 InferenceChatMessage(

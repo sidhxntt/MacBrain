@@ -137,16 +137,21 @@ final class ChatStore: ObservableObject {
             // Preserve already-streamed text; cancellation is an expected local action.
         } catch {
             if activeResponseID == responseID, streamedText.isEmpty {
-                let message = ChatMessage(
-                    role: .assistant,
-                    text: "I couldn't complete that local response. Check Ollama in Settings, then try again."
-                )
+                let message = ChatMessage(role: .assistant, text: Self.failureMessage(for: error))
                 if activeResponseUsesEphemeralContext {
                     ephemeralContextResponseMessageIDs.insert(message.id)
                 }
                 messages.append(message)
             }
         }
+    }
+
+    /// What the user is told when a response fails before showing any text.
+    static func failureMessage(for error: Error) -> String {
+        if let error = error as? OllamaClientError, error.isContextOverflow {
+            return "That question and the sources it needs were too long for the local model, even after shortening them. Try a narrower question, or start a new chat."
+        }
+        return "I couldn't complete that local response. Check Ollama in Settings, then try again."
     }
 
     func startSendingDraft() {

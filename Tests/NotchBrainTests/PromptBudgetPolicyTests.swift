@@ -16,17 +16,18 @@ final class PromptBudgetPolicyTests: XCTestCase {
         XCTAssertEqual(budget.contextWindowTokens, 8_192)
         XCTAssertEqual(budget.answerTokens, 1_024)
         XCTAssertEqual(budget.promptTokens, 6_656)
-        XCTAssertEqual(budget.maximumAttachedTurnTokens, 1_050)
+        XCTAssertEqual(budget.maximumAttachedTurnTokens, 1_065)
         XCTAssertEqual(
-            budget.minimumHistoryTokens, 296,
-            "Even the worst case keeps room for a short previous exchange."
+            budget.minimumEvidenceTokens, 2_281,
+            "Even with every other part at its maximum, two or three blocks fit."
         )
         XCTAssertEqual(
-            budget.maximumInstructionTokens + budget.maximumProfileTokens + budget.maximumEvidenceTokens
-                + budget.maximumAttachedTurnTokens + budget.reservedQuestionTokens
-                + 2 * budget.messageOverheadTokens + budget.minimumHistoryTokens,
+            budget.maximumInstructionTokens + budget.maximumProfileTokens + budget.maximumAttachedTurnTokens
+                + budget.reservedQuestionTokens + 2 * budget.messageOverheadTokens
+                + budget.maximumHistoryTokens + budget.minimumEvidenceTokens,
             budget.promptTokens
         )
+        XCTAssertGreaterThanOrEqual(budget.minimumEvidenceTokens, budget.reservedEvidenceTokens)
         // The headroom covers an estimate 5% short of the real count.
         XCTAssertGreaterThanOrEqual(Double(budget.headroomTokens), Double(budget.promptTokens) * 0.05)
     }
@@ -84,6 +85,46 @@ final class PromptBudgetPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(budget.assemble(parts).evidence.count, 6)
+    }
+
+    /// Evidence takes what the history and attached context leave: with
+    /// neither, more blocks of dense text fit than beside a full history.
+    func testDenseEvidenceUsesTheRoomHistoryLeaves() {
+        let numbers = String(repeating: "2026-12-21 | INV-48213 | 1250.00 | +91 98765 43210\n", count: 30)
+        let evidence = Self.evidence(count: 6, excerpt: String(numbers.prefix(1_200)))
+        let alone = budget.assemble(Self.parts(evidence: evidence, history: [], question: "Which invoice is due?", attachedContext: ""))
+        let withHistory = budget.assemble(Self.parts(
+            evidence: evidence,
+            history: Self.exchanges(4, questionTokens: 400, answerTokens: 400),
+            question: "Which invoice is due?",
+            attachedContext: ""
+        ))
+
+        XCTAssertTrue((4...5).contains(alone.evidence.count), "\(alone.evidence.count) blocks")
+        XCTAssertLessThan(withHistory.evidence.count, alone.evidence.count)
+        XCTAssertFalse(withHistory.history.isEmpty)
+        for assembly in [alone, withHistory] {
+            XCTAssertLessThanOrEqual(assembly.estimatedTokens, budget.promptTokens)
+        }
+    }
+
+    func testBestBlockThatAloneDoesNotFitIsCutInsteadOfTheQuestion() throws {
+        let question = String(repeating: "ab ", count: 4_800)
+        let digits = String(repeating: "0123456789", count: 120)
+        let assembly = budget.assemble(Self.parts(
+            evidence: Self.evidence(count: 2, excerpt: digits),
+            history: [],
+            question: question,
+            attachedContext: ""
+        ))
+
+        XCTAssertEqual(assembly.messages.last, .user(question), "The question is whole.")
+        let only = try XCTUnwrap(assembly.evidence.first)
+        XCTAssertEqual(assembly.evidence.count, 1)
+        XCTAssertTrue(only.excerpt.hasSuffix(PromptBudgetPolicy.truncationMarker))
+        XCTAssertTrue(digits.hasPrefix(only.excerpt.dropLast(PromptBudgetPolicy.truncationMarker.count)))
+        XCTAssertTrue(try XCTUnwrap(assembly.messages.first?.content).contains(only.excerpt))
+        XCTAssertLessThanOrEqual(assembly.estimatedTokens, budget.promptTokens)
     }
 
     func testModelOptionsUseTheBudgetedWindowAndAnswerLength() {
@@ -242,7 +283,7 @@ final class PromptBudgetPolicyTests: XCTestCase {
     }
 
     func testLongQuestionIsSentWholeAndTakesItsExtraFromTheHistory() {
-        let question = String(repeating: "abcd ", count: 4_000)
+        let question = String(repeating: "ab ", count: 4_000)
         let assembly = budget.assemble(Self.parts(
             evidence: Self.evidence(count: 6, excerpt: String(repeating: "word ", count: 240)),
             history: Self.exchanges(4, questionTokens: 300, answerTokens: 300),
@@ -393,7 +434,7 @@ final class PromptBudgetPolicyTests: XCTestCase {
         let trace = try XCTUnwrap(traces.last)
         let blockCount = system.components(separatedBy: "BEGIN SOURCE [").count - 1
         XCTAssertGreaterThanOrEqual(blockCount, 1)
-        XCTAssertLessThan(blockCount, 6, "Six blocks of digits do not fit 3,800 tokens.")
+        XCTAssertLessThan(blockCount, 6, "Six blocks of digits do not fit beside a full history.")
         XCTAssertEqual(trace.evidence.map(\.citationID), (1...blockCount).map { "S\($0)" })
         XCTAssertEqual(texts.filter { system.contains($0) }.count, blockCount)
         for evidence in trace.evidence {
@@ -476,6 +517,49 @@ final class PromptBudgetPolicyTests: XCTestCase {
         XCTAssertEqual(traces.last?.terminal, "failed")
     }
 
+    func testAnswerCutByTheWindowIsAskedAgainWithASmallerPrompt() async throws {
+        let (repository, _) = try await makeLedgerRepository(text: Self.proseLedger)
+        let provider = BudgetProbeProvider(completions: [
+            ChatCompletion(doneReason: "length", promptTokens: 7_700, answerTokens: 492),
+        ])
+        let traces = EvalTraceBox()
+        let responder = Self.responder(provider, repository, traces)
+
+        let answer = try await Self.answer(responder)
+
+        XCTAssertEqual(provider.requests.count, 2)
+        XCTAssertLessThan(budget.tokens(of: provider.requests[1]), budget.tokens(of: provider.requests[0]))
+        XCTAssertFalse(answer.contains(StreamingChatResponder.cutAnswerNote))
+        let blocks = (provider.requests[1].first?.content ?? "").components(separatedBy: "BEGIN SOURCE [").count - 1
+        XCTAssertEqual(traces.last?.evidence.count, blocks, "The trace names what the answered request carried.")
+    }
+
+    func testAnswerStillCutAfterTheRetryIsShownMarked() async throws {
+        let (repository, _) = try await makeLedgerRepository(text: Self.proseLedger)
+        let cut = ChatCompletion(doneReason: "length", promptTokens: 7_700, answerTokens: 492)
+        let provider = BudgetProbeProvider(completions: [cut, cut])
+        let responder = Self.responder(provider, repository, EvalTraceBox())
+
+        let answer = try await Self.answer(responder)
+
+        XCTAssertEqual(provider.requests.count, 2, "One retry, not more.")
+        XCTAssertTrue(answer.hasPrefix("The balances are listed. [S1]" + StreamingChatResponder.cutAnswerNote))
+        XCTAssertEqual(ChatCitationCard.parse(from: answer).map(\.citationID), ["S1"])
+    }
+
+    func testAnswerThatReachedItsOwnLengthLimitIsMarkedWithoutARetry() async throws {
+        let (repository, _) = try await makeLedgerRepository(text: Self.proseLedger)
+        let provider = BudgetProbeProvider(completions: [
+            ChatCompletion(doneReason: "length", promptTokens: 3_100, answerTokens: 1_024),
+        ])
+        let responder = Self.responder(provider, repository, EvalTraceBox())
+
+        let answer = try await Self.answer(responder)
+
+        XCTAssertEqual(provider.requests.count, 1, "A smaller prompt would not make room for a longer answer.")
+        XCTAssertTrue(answer.contains(StreamingChatResponder.cutAnswerNote))
+    }
+
     func testEvidenceFromARepositoryWithoutAnIndexIsCutBeforeThePromptAndTheTrace() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("notchbrain-budget-" + UUID().uuidString, isDirectory: true)
@@ -520,13 +604,36 @@ final class PromptBudgetPolicyTests: XCTestCase {
         XCTAssertEqual(system.components(separatedBy: "BEGIN SOURCE [").count - 1, 4)
         XCTAssertFalse(system.contains("[S5]"))
         let excerptCharacters = system
-            .components(separatedBy: "CONTENT (the facts you must answer from)\n")
+            .components(separatedBy: "\nCONTENT\n")
             .dropFirst()
             .map { $0.components(separatedBy: "\nEND SOURCE [")[0].count }
         XCTAssertEqual(excerptCharacters, [1_500, 1_500, 1_500, 1_500], "Whole excerpts; none cut mid-text.")
     }
 
     // MARK: - Fixtures
+
+    private static func responder(
+        _ provider: BudgetProbeProvider,
+        _ repository: LocalSourceRepository,
+        _ traces: EvalTraceBox
+    ) -> StreamingChatResponder {
+        StreamingChatResponder(
+            provider: provider,
+            repository: repository,
+            selectedModel: { "qwen3:8b" },
+            fallback: LocalMockChatResponder(),
+            systemProfileProvider: FixedProfileProvider(profile: oversizedProfile),
+            retrievalTrace: { traces.record($0) }
+        )
+    }
+
+    private static func answer(_ responder: StreamingChatResponder) async throws -> String {
+        var answer = ""
+        for try await token in responder.stream(ChatRequest(
+            question: "Search my notes for the harbor ledger entries and list each closing balance."
+        )) { answer += token }
+        return answer
+    }
 
     private static func proseLedger(_ index: Int) -> String {
         let opening = "Harbor ledger entry \(index) records the quarterly mooring fees. "
@@ -595,8 +702,8 @@ final class PromptBudgetPolicyTests: XCTestCase {
     private static func exchanges(_ count: Int, questionTokens: Int, answerTokens: Int) -> [ChatMessage] {
         (0..<count).flatMap { _ in
             [
-                ChatMessage(role: .user, text: String(repeating: "abcd ", count: questionTokens)),
-                ChatMessage(role: .assistant, text: String(repeating: "efgh ", count: answerTokens)),
+                ChatMessage(role: .user, text: String(repeating: "ab ", count: questionTokens)),
+                ChatMessage(role: .assistant, text: String(repeating: "ef ", count: answerTokens)),
             ]
         }
     }
@@ -655,14 +762,17 @@ private struct FixedProfileProvider: SystemProfileProviding {
 }
 
 /// Records the messages of every request. Refuses the first requests with
-/// `refusals`, then answers with a cited sentence.
+/// `refusals`, then answers with a cited sentence, ending each answer as the
+/// next of `completions` says (a normal stop when they run out).
 private final class BudgetProbeProvider: InferenceProvider, @unchecked Sendable {
     private let lock = NSLock()
     private var recorded = [[InferenceChatMessage]]()
     private var refusals: [OllamaClientError]
+    private var completions: [ChatCompletion]
 
-    init(refusals: [OllamaClientError] = []) {
+    init(refusals: [OllamaClientError] = [], completions: [ChatCompletion] = []) {
         self.refusals = refusals
+        self.completions = completions
     }
 
     var requests: [[InferenceChatMessage]] { lock.withLock { recorded } }
@@ -672,16 +782,25 @@ private final class BudgetProbeProvider: InferenceProvider, @unchecked Sendable 
     }
 
     func streamChat(model: String, messages: [InferenceChatMessage]) -> AsyncThrowingStream<String, Error> {
-        let refusal = lock.withLock { () -> OllamaClientError? in
+        AsyncThrowingStream { $0.finish(throwing: OllamaClientError.malformedResponse) }
+    }
+
+    func streamChatEvents(model: String, messages: [InferenceChatMessage]) -> AsyncThrowingStream<ChatStreamEvent, Error> {
+        let (refusal, completion) = lock.withLock { () -> (OllamaClientError?, ChatCompletion) in
             recorded.append(messages)
-            return refusals.isEmpty ? nil : refusals.removeFirst()
+            if !refusals.isEmpty { return (refusals.removeFirst(), .unknown) }
+            let completion = completions.isEmpty
+                ? ChatCompletion(doneReason: "stop", promptTokens: 3_000, answerTokens: 12)
+                : completions.removeFirst()
+            return (nil, completion)
         }
         return AsyncThrowingStream { continuation in
             if let refusal {
                 continuation.finish(throwing: refusal)
                 return
             }
-            continuation.yield("The balances are listed. [S1]")
+            continuation.yield(.token("The balances are listed. [S1]"))
+            continuation.yield(.finished(completion))
             continuation.finish()
         }
     }

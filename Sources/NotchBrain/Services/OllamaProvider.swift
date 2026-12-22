@@ -27,6 +27,10 @@ struct OllamaProvider: InferenceProvider {
         client.streamChat(model: model, messages: messages)
     }
 
+    func streamChatEvents(model: String, messages: [InferenceChatMessage]) -> AsyncThrowingStream<ChatStreamEvent, Error> {
+        client.streamChatEvents(model: model, messages: messages)
+    }
+
     func embeddings(model: String, input: [String]) async throws -> [InferenceEmbedding] {
         try await client.embeddings(model: model, input: input).map(InferenceEmbedding.init(values:))
     }

@@ -7,11 +7,15 @@ import Foundation
 /// "who" and "which" from what the connector knows about the record as well
 /// as from the excerpt:
 ///
-///     BEGIN SOURCE [S1] | Title: Kitchen quote | Source type: appleMail | Sent: 2026-12-18 (Friday) 09:14 | From: Dana
-///     Reference (locates the record; not an answer): message://…
-///     CONTENT (the facts you must answer from)
+///     BEGIN SOURCE [S1] | Title: Kitchen quote | Source type: folder | Modified: 2026-12-18 (Friday) 09:14
+///     Reference (not an answer): /Users/…/Kitchen quote.md
+///     CONTENT
 ///     …
 ///     END SOURCE [S1]
+///
+/// The Reference line appears only for a reference the model can read, a
+/// file path or web address; an opaque one (`message://…`, a raw record ID)
+/// would only cost tokens.
 ///
 /// Everything except the excerpt is bounded, so one block adds at most
 /// `PromptBudgetPolicy.maximumEvidenceBlockOverheadCharacters` to the prompt.
@@ -42,13 +46,26 @@ struct EvidencePromptFormatter: Sendable {
     ///   the brackets become parentheses, so the model cannot echo a citation
     ///   it did not take from a block's first line.
     func block(for evidence: RetrievalEvidence, citationIDs: Set<String>) -> String {
-        """
+        let reference = Self.isReadableReference(evidence.sourcePath)
+            ? "\(Self.referenceLabel) \(Self.field(Self.tail(of: evidence.sourcePath, limit: Self.maximumReferenceCharacters)))\n"
+            : ""
+        return """
         \(header(for: evidence))
-        Reference (locates the record; not an answer): \(Self.field(Self.tail(of: evidence.sourcePath, limit: Self.maximumReferenceCharacters)))
-        CONTENT (the facts you must answer from)
+        \(reference)\(Self.contentLabel)
         \(Self.neutralizingCitations(in: evidence.excerpt, citationIDs: citationIDs))
         END SOURCE [\(evidence.citationID)]
         """
+    }
+
+    static let referenceLabel = "Reference (not an answer):"
+    static let contentLabel = "CONTENT"
+
+    /// A file path or web address. Mail, Notes, Messages and Reminders
+    /// references are record IDs that say nothing to the model.
+    static func isReadableReference(_ reference: String) -> Bool {
+        let lowered = reference.lowercased()
+        return reference.hasPrefix("/") || reference.hasPrefix("~/")
+            || ["file://", "http://", "https://"].contains { lowered.hasPrefix($0) }
     }
 
     /// Citation ID, title and source type, then as many record details as fit
@@ -76,7 +93,10 @@ struct EvidencePromptFormatter: Sendable {
         var dates = Self.dateFields.compactMap { field -> Detail? in
             let text = isAllDay && Self.allDayKeys.contains(field.key)
                 ? allDayDate(evidence.metadata[field.key + "Day"])
-                : value(of: field.key, in: evidence).flatMap(displayDate)
+                : value(of: field.key, in: evidence).flatMap { value in
+                    displayDate(value)
+                        ?? (Self.localTextKeys.contains(field.key) ? Self.localDateText(value) : nil)
+                }
             return text.map { Detail(label: field.label, value: $0) }
         }
         if dates.isEmpty, let date = evidence.sourceDate {
@@ -145,6 +165,22 @@ struct EvidencePromptFormatter: Sendable {
         timeZone: utc
     ).year().month().day().time(includingFractionalSeconds: false)
     private static let dayStrategy = Date.ISO8601FormatStyle(timeZone: utc).year().month().day()
+
+    /// Date keys a connector may fill with the date as local text: Notes and
+    /// Mail through AppleScript's `date as text`, in the user's own locale.
+    private static let localTextKeys: Set<String> = ["modified", "sentDate"]
+
+    /// `value` shown as stored, marked as local time, when it reads as a
+    /// date: it names a year and has a time or a word (a month or weekday)
+    /// in it. Anything else is junk and is left out.
+    static func localDateText(_ value: String) -> String? {
+        // A machine format that did not parse is broken, not local text.
+        guard value.prefixMatch(of: /\d{4}-\d{2}-\d{2}/) == nil,
+              value.firstMatch(of: /(^|\D)(19|20|21)\d{2}(\D|$)/) != nil,
+              value.firstMatch(of: /\d{1,2}[:.]\d{2}|\p{L}{3,}/) != nil
+        else { return nil }
+        return "\(field(value)) (local time)"
+    }
 
     /// Date keys that an all-day event (`allDay` = "true") also stores as a
     /// local day under `<key>Day`.

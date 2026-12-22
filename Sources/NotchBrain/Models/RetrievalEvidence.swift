@@ -171,6 +171,13 @@ struct EvidenceSearchResult: Equatable, Sendable {
     }
 }
 
+extension RetrievalEvidence {
+    /// The same evidence with a shorter excerpt, as the prompt sends it.
+    func replacingExcerpt(with excerpt: String) -> RetrievalEvidence {
+        copy(excerpt: excerpt)
+    }
+}
+
 private extension RetrievalEvidence {
     func renumbered(as citationID: String) -> RetrievalEvidence {
         copy(citationID: citationID)

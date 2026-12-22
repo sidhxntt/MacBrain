@@ -356,6 +356,23 @@ final class ChatStoreTests: XCTestCase {
         XCTAssertTrue(store.messages.last?.text.contains("didn't respond in time") == true)
     }
 
+    func testPromptTooLongForTheModelIsExplainedAsSuch() async {
+        let store = ChatStore(responder: FailingResponder(error: .server(
+            status: 400,
+            message: "the prompt is longer than the context length currently available to the model"
+        )))
+        store.draft = "Summarise every message from this year"
+
+        await store.sendDraft()
+
+        let reply = store.messages.last?.text ?? ""
+        XCTAssertTrue(reply.contains("too long for the local model"), reply)
+        XCTAssertFalse(reply.contains("Check Ollama in Settings"))
+        XCTAssertTrue(
+            ChatStore.failureMessage(for: OllamaClientError.connection("refused")).contains("Check Ollama in Settings")
+        )
+    }
+
     func testPendingIndicatorSaysWhatTheResponderIsDoing() {
         XCTAssertEqual(ChatConversationView.pendingText(for: .writing), "Writing the answer locally…")
         XCTAssertEqual(ChatConversationView.pendingText(for: nil), "Thinking locally…")
@@ -530,6 +547,12 @@ private struct SlowStreamingResponder: ChatResponder {
             continuation.onTermination = { _ in task.cancel() }
         }
     }
+}
+
+private struct FailingResponder: ChatResponder {
+    let error: OllamaClientError
+
+    func respond(to prompt: String) async throws -> String { throw error }
 }
 
 /// Reports `.writing` every 30 ms for `activityDuration` (forever when

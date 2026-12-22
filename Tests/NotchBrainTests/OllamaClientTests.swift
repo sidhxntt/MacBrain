@@ -155,6 +155,38 @@ final class OllamaClientTests: XCTestCase {
         XCTAssertTrue(body.contains("\"shift\":false"))
     }
 
+    func testChatEventsReportHowTheAnswerEnded() async throws {
+        let client = OllamaClient(baseURL: URL(string: "http://127.0.0.1:11434")!, session: mockSession())
+        let timeout = SentBody()
+        MockOllamaURLProtocol.handler = { request in
+            timeout.set(String(request.timeoutInterval))
+            return Self.response(body: """
+            {"message":{"role":"assistant","content":"Cut "},"done":false}
+            {"message":{"role":"assistant","content":"off"},"done":false}
+            {"message":{"role":"assistant","content":""},"done":true,"done_reason":"length","prompt_eval_count":7691,"eval_count":501}
+            """)
+        }
+
+        var events = [ChatStreamEvent]()
+        for try await event in client.streamChatEvents(model: "qwen3:8b", messages: [.user("Hi")]) {
+            events.append(event)
+        }
+
+        XCTAssertEqual(events, [
+            .token("Cut "),
+            .token("off"),
+            .finished(ChatCompletion(doneReason: "length", promptTokens: 7_691, answerTokens: 501)),
+        ])
+        guard case let .finished(completion) = events.last else { return XCTFail() }
+        XCTAssertTrue(completion.wasCut)
+        XCTAssertTrue(completion.filledWindow(8_192))
+        XCTAssertFalse(ChatCompletion(doneReason: "length", promptTokens: 3_000, answerTokens: 1_024).filledWindow(8_192))
+        XCTAssertFalse(ChatCompletion(doneReason: "stop", promptTokens: 7_691, answerTokens: 501).wasCut)
+        // Loading the model and reading a long prompt happen before the first
+        // line: the connection must wait at least as long as the watchdog.
+        XCTAssertGreaterThanOrEqual(Double(try XCTUnwrap(timeout.value)) ?? 0, 75)
+    }
+
     func testContextOverflowIsRecognisedWithTheSizeItReports() {
         let sized = OllamaClientError.server(
             status: 400,

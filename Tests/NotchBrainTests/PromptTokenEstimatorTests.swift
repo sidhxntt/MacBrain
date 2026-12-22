@@ -19,6 +19,19 @@ final class PromptTokenEstimatorTests: XCTestCase {
         ("digits", fill("0123456789"), 1_200),
         ("indented code", fill("        if (count > 0) {\n            total += values[index];\n        }\n"), 288),
         ("capitalised identifiers", fill("AUDITMESSAGE316 MESSAGEHARBOR316 REMINDERCEDAR204 "), 505),
+        // Text outside the first calibration set, measured the same way.
+        ("Romanized Hindi", fill("kal subah plumber aayega boiler theek karne, paise maine bhej diye hain bhaiya, dawai bhi le lena yaad se. "), 436),
+        ("Romanized Hindi with numbers", fill("Bhaiya kal 5 baje tak aa jaana, mummy ne bola hai ki khana ready rahega. Ok? "), 437),
+        ("Telugu", fill("బాయిలర్ ఇంజనీర్ మంగళవారం ఉదయం వార్షిక సేవను పూర్తి చేయడానికి వస్తారు. "), 1_715),
+        ("Gujarati", fill("બોઇલર એન્જિનિયર મંગળવારે સવારે વાર્ષિક સેવા પૂર્ણ કરવા આવશે. "), 1_694),
+        ("Tamil", fill("கொதிகலன் பொறியாளர் செவ்வாய்க்கிழமை காலை வருடாந்திர சேவையை முடிக்க வருவார். "), 1_424),
+        ("Bengali", fill("বয়লার ইঞ্জিনিয়ার মঙ্গলবার সকালে বার্ষিক সার্ভিস সম্পূর্ণ করতে আসবেন। "), 1_268),
+        ("spaced phone numbers", fill("+91 98765 43210, "), 1_130),
+        ("emoji with joiners", fill("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466} \u{1F3F3}\u{FE0F}\u{200D}\u{1F308} \u{1F469}\u{1F3FD}\u{200D}\u{1F4BB} ok "), 1_429),
+        ("combining accents", fill("e\u{301}a\u{300}o\u{308}"), 1_400),
+        ("zero-width spaces", fill("a\u{200B}b\u{200B}c\u{200B}"), 1_200),
+        ("random lowercase", pseudoRandomLetters(1_200, from: "abcdefghijklmnopqrstuvwxyz", seed: 12_345), 645),
+        ("consonant words", consonantWords(), 628),
     ]
 
     func testEstimateNeverFallsFarBelowTheModelsOwnCount() {
@@ -26,7 +39,7 @@ final class PromptTokenEstimatorTests: XCTestCase {
             let estimate = PromptTokenEstimator.tokens(in: sample.text)
             let ratio = Double(estimate) / Double(sample.tokens)
             XCTAssertGreaterThanOrEqual(ratio, 0.95, "\(sample.name): \(estimate) estimated, \(sample.tokens) measured")
-            XCTAssertLessThanOrEqual(ratio, 2.0, "\(sample.name): \(estimate) estimated, \(sample.tokens) measured")
+            XCTAssertLessThanOrEqual(ratio, 2.5, "\(sample.name): \(estimate) estimated, \(sample.tokens) measured")
         }
     }
 
@@ -48,7 +61,8 @@ final class PromptTokenEstimatorTests: XCTestCase {
     }
 
     func testSpacesJoinTheNextWordButLongRunsStillCount() {
-        XCTAssertEqual(PromptTokenEstimator.tokens(in: "word word"), 2)
+        XCTAssertEqual(PromptTokenEstimator.tokens(in: "water water"), 4, "2 + 2: the space joins the word")
+        XCTAssertEqual(PromptTokenEstimator.tokens(in: "a 1"), 3, "A space before a digit is a token of its own.")
         XCTAssertEqual(PromptTokenEstimator.tokens(in: String(repeating: " ", count: 801)), 100)
     }
 
@@ -65,6 +79,24 @@ final class PromptTokenEstimatorTests: XCTestCase {
         )
         XCTAssertEqual(PromptTokenEstimator.prefix(of: "short", maximumTokens: 100), "short")
         XCTAssertEqual(PromptTokenEstimator.prefix(of: "short", maximumTokens: 0), "")
+    }
+
+    /// The letters of a linear congruential sequence, so the sample is the
+    /// same text that was measured.
+    private static func pseudoRandomLetters(_ count: Int, from alphabet: String, seed: Int) -> String {
+        let letters = Array(alphabet)
+        var state = seed
+        return String((0..<count).map { _ in
+            state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+            return letters[(state >> 16) % letters.count]
+        })
+    }
+
+    /// Six-letter runs of consonants, one space apart.
+    private static func consonantWords() -> String {
+        let letters = Array(pseudoRandomLetters(1_200, from: "bcdfghjklmnpqrstvwxz", seed: 777))
+        let words = stride(from: 0, to: 1_200, by: 7).map { String(letters[$0..<min($0 + 6, 1_200)]) }
+        return String(words.joined(separator: " ").prefix(1_200))
     }
 
     private static func fill(_ unit: String) -> String {

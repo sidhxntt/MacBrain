@@ -728,6 +728,43 @@ final class SourceConnectorTests: XCTestCase {
         XCTAssertNil(byID["note-legacy"]?.modifiedAt)
     }
 
+    func testNotesReadDatesInTheZoneInForceAtEachSync() async throws {
+        // The Mac moves from London to India while NotchBrain runs.
+        let zone = LockedTimeZone(try XCTUnwrap(TimeZone(identifier: "Europe/London")))
+        let listing = "iCloud\u{1E}Work\u{1E}note-1"
+        let page = "note-1\u{1E}Note\u{1E}Body\u{1E}2026 12 18 33245"
+        let connector = AppleNotesConnector(
+            scriptExecutor: SequencedAppleScriptExecutor(outputs: [listing, page, listing, page]),
+            currentTimeZone: { zone.value }
+        )
+        let record = ConnectorRecord(kind: .appleNotes, displayName: "Notes", configuration: .init())
+
+        let inLondon = try await connector.sync(record: record)
+        zone.value = try XCTUnwrap(TimeZone(identifier: "Asia/Kolkata"))
+        let inIndia = try await connector.sync(record: record)
+
+        XCTAssertEqual(inLondon.first?.metadata["modified"], "2026-12-18T09:14:05Z")
+        XCTAssertEqual(inIndia.first?.metadata["modified"], "2026-12-18T03:44:05Z")
+    }
+
+    func testMailScriptReadsDatesInTheZoneInForceAtEachBatch() async throws {
+        let zone = LockedTimeZone(.gmt)
+        let connector = AppleMailConnector(
+            scriptExecutor: FixedAppleScriptExecutor(
+                output: "42\u{1E}Subject\u{1E}ana@example.com\u{1E}team@example.com\u{1E}Body\u{1E}2026 8 24 43200\u{1E}<m@example.com>"
+            ),
+            currentTimeZone: { zone.value }
+        )
+        let record = ConnectorRecord(kind: .appleMail, displayName: "Mail", configuration: .init())
+
+        let first = try await connector.sync(record: record).first
+        zone.value = try XCTUnwrap(TimeZone(identifier: "Asia/Tokyo"))
+        let second = try await connector.sync(record: record).first
+
+        XCTAssertEqual(first?.metadata["sentDate"], "2026-08-24T12:00:00Z")
+        XCTAssertEqual(second?.metadata["sentDate"], "2026-08-24T03:00:00Z")
+    }
+
     func testNotesPageScriptTakesTheDateApartWithoutAnotherAppleEvent() {
         let script = AppleNotesConnector.pageScript(noteIDs: ["note-1"])
 
@@ -1274,6 +1311,51 @@ final class SourceConnectorTests: XCTestCase {
         XCTAssertEqual(documents[0].metadata["author"], "Ada Lovelace")
     }
 
+    func testBooksConnectorReadsAddedAndLastOpenedDatesWhenTheLibraryHasThem() async throws {
+        let url = try makeTemporaryDirectory().appendingPathComponent("BKLibrary.sqlite")
+        let database = try FixtureSQLiteDatabase(url: url)
+        // Core Data dates count seconds from 2001-01-01 UTC; 809308800 is 2026-08-25T00:00:00Z.
+        try database.execute("""
+            CREATE TABLE ZBKLIBRARYASSET (ZASSETID TEXT, ZTITLE TEXT, ZAUTHOR TEXT, ZPATH TEXT, ZCREATIONDATE REAL, ZLASTOPENDATE REAL);
+            INSERT INTO ZBKLIBRARYASSET VALUES ('book-1', 'Local First', 'Ada', '/Books/a.epub', 809308800, 809395200.5);
+            INSERT INTO ZBKLIBRARYASSET VALUES ('book-2', 'Never Opened', 'Ada', '/Books/b.epub', 809308800, 0);
+            INSERT INTO ZBKLIBRARYASSET VALUES ('book-3', 'Undated', 'Ada', '/Books/c.epub', NULL, NULL);
+            """)
+        database.close()
+        let record = ConnectorRecord(kind: .books, displayName: "Apple Books", configuration: SourceConnectorConfiguration())
+
+        let documents = try await BooksConnector(databaseURL: url).sync(record: record)
+        let byID = Dictionary(uniqueKeysWithValues: documents.map { ($0.externalID, $0) })
+
+        XCTAssertEqual(byID["book-1"]?.metadata["added"], "2026-08-25T00:00:00Z")
+        XCTAssertEqual(byID["book-1"]?.metadata["lastOpened"], "2026-08-26T00:00:00Z")
+        XCTAssertEqual(byID["book-1"]?.createdAt, ConnectorMetadataDate.instant("2026-08-25T00:00:00Z"))
+        XCTAssertEqual(byID["book-1"]?.modifiedAt, ConnectorMetadataDate.instant("2026-08-26T00:00:00Z"))
+        // 0 means never opened: no date, and the book counts as changed when added.
+        XCTAssertNil(byID["book-2"]?.metadata["lastOpened"])
+        XCTAssertEqual(byID["book-2"]?.modifiedAt, ConnectorMetadataDate.instant("2026-08-25T00:00:00Z"))
+        XCTAssertEqual(byID["book-3"]?.metadata, ["author": "Ada", "path": "/Books/c.epub"])
+        XCTAssertNil(byID["book-3"]?.createdAt)
+        XCTAssertNil(byID["book-3"]?.modifiedAt)
+    }
+
+    func testBooksConnectorSyncsALibraryWithoutDateColumns() async throws {
+        let url = try makeTemporaryDirectory().appendingPathComponent("BKLibrary.sqlite")
+        let database = try FixtureSQLiteDatabase(url: url)
+        try database.execute("""
+            CREATE TABLE ZBKLIBRARYASSET (ZASSETID TEXT, ZTITLE TEXT, ZAUTHOR TEXT, ZPATH TEXT);
+            INSERT INTO ZBKLIBRARYASSET VALUES ('book-1', 'Local First', 'Ada', '/Books/a.epub');
+            """)
+        database.close()
+        let record = ConnectorRecord(kind: .books, displayName: "Apple Books", configuration: SourceConnectorConfiguration())
+
+        let documents = try await BooksConnector(databaseURL: url).sync(record: record)
+
+        XCTAssertEqual(documents.map(\.title), ["Local First"])
+        XCTAssertEqual(documents.first?.metadata, ["author": "Ada", "path": "/Books/a.epub"])
+        XCTAssertNil(documents.first?.createdAt)
+    }
+
     func testBooksConnectorReportsMissingLocalLibraryAsUnavailable() async throws {
         let connector = BooksConnector(
             reader: FixedSQLiteReader(output: ""),
@@ -1428,6 +1510,19 @@ final class SourceConnectorTests: XCTestCase {
 
     private func temporaryStoreURL() throws -> URL {
         try makeTemporaryDirectory().appendingPathComponent("sources.json")
+    }
+}
+
+/// A time zone a test changes while a connector reads it.
+private final class LockedTimeZone: @unchecked Sendable {
+    private let lock = NSLock()
+    private var zone: TimeZone
+
+    init(_ zone: TimeZone) { self.zone = zone }
+
+    var value: TimeZone {
+        get { lock.withLock { zone } }
+        set { lock.withLock { zone = newValue } }
     }
 }
 

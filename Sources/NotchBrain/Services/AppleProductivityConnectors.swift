@@ -120,9 +120,12 @@ enum ConnectorMetadataDate {
     /// Reads a date a connector receives as text into an instant: ISO 8601
     /// with `Z` or a numeric offset (git's `--date=iso-strict`), or SQLite's
     /// `datetime()` text `yyyy-MM-dd HH:mm:ss`, which SQLite computes in UTC.
-    /// Anything else, including locale-dependent text, is nil rather than a guess.
+    /// Fractional seconds are kept here and dropped by the metadata form.
+    /// Anything else, including
+    /// locale-dependent text, is nil rather than a guess.
     static func parsedInstant(_ value: String?) -> Date? {
-        guard let value = value?.trimmingCharacters(in: .whitespaces), !value.isEmpty else { return nil }
+        // ISO 8601 allows a lowercase `t` and `z`; the parser does not.
+        guard let value = value?.trimmingCharacters(in: .whitespaces).uppercased(), !value.isEmpty else { return nil }
         let characters = Array(value)
         if characters.count == 19, characters[10] == " ",
            let date = instant(String(characters[..<10]) + "T" + String(characters[11...]) + "Z")

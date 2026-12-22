@@ -74,6 +74,61 @@ final class BrowserProfileConnectorTests: XCTestCase {
         XCTAssertEqual(download.createdAt, expected)
     }
 
+    func testChromiumTimesNeverRecordedHaveNoDate() async throws {
+        let profile = try makeTemporaryDirectory()
+        let database = try FixtureSQLiteDatabase(url: profile.appendingPathComponent("History"))
+        // 0 is Chromium's "never"; converted as a time it would be 1601-01-01.
+        try database.execute("""
+            CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_time INTEGER);
+            CREATE TABLE downloads (id INTEGER PRIMARY KEY, tab_url TEXT, target_path TEXT, start_time INTEGER, total_bytes INTEGER);
+            INSERT INTO urls VALUES (1, 'https://never.example/', 'Never', 0, 0);
+            INSERT INTO urls VALUES (2, 'https://dated.example/', 'Dated', 1, 13432089600000000);
+            INSERT INTO downloads VALUES (1, 'https://never.example/file.zip', '/Downloads/file.zip', 0, 42);
+            """)
+        database.close()
+
+        let documents = try await BrowserProfileConnector(tabProvider: EmptyBrowserTabProvider())
+            .sync(record: chromeRecord(profile))
+
+        let never = try XCTUnwrap(documents.first { $0.metadata["url"] == "https://never.example/" })
+        XCTAssertNil(never.metadata["timestamp"])
+        XCTAssertNil(never.createdAt)
+        XCTAssertNil(never.modifiedAt)
+        let download = try XCTUnwrap(documents.first { $0.metadata["dataType"] == "download" })
+        XCTAssertNil(download.metadata["timestamp"])
+        XCTAssertNil(download.createdAt)
+        let dated = try XCTUnwrap(documents.first { $0.metadata["url"] == "https://dated.example/" })
+        XCTAssertEqual(dated.metadata["timestamp"], "2026-08-25T00:00:00Z")
+    }
+
+    func testFirefoxTimesNeverRecordedHaveNoDate() async throws {
+        let profile = try makeTemporaryDirectory()
+        let database = try FixtureSQLiteDatabase(url: profile.appendingPathComponent("places.sqlite"))
+        // Firefox counts microseconds from 1970; 0 would read as 1970-01-01.
+        try database.execute("""
+            CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_date INTEGER);
+            CREATE TABLE moz_bookmarks (id INTEGER PRIMARY KEY, type INTEGER, fk INTEGER, parent INTEGER, title TEXT, dateAdded INTEGER);
+            CREATE TABLE moz_anno_attributes (id INTEGER PRIMARY KEY, name TEXT);
+            CREATE TABLE moz_annos (id INTEGER PRIMARY KEY, place_id INTEGER, anno_attribute_id INTEGER, content TEXT, dateAdded INTEGER);
+            INSERT INTO moz_places VALUES (1, 'https://never.example/', 'Never', 1, 0);
+            INSERT INTO moz_bookmarks VALUES (1, 2, NULL, 0, 'Menu', 0);
+            INSERT INTO moz_bookmarks VALUES (2, 1, 1, 1, 'Never', 0);
+            INSERT INTO moz_anno_attributes VALUES (1, 'downloads/destinationFileURI');
+            INSERT INTO moz_annos VALUES (1, 1, 1, 'file:///Downloads/a.pdf', 0);
+            """)
+        database.close()
+        let record = ConnectorRecord(
+            kind: .browserProfile,
+            displayName: "Firefox · Work",
+            configuration: SourceConnectorConfiguration(localPath: profile.path, browserKind: .firefox, browserProfileName: "Work")
+        )
+
+        let documents = try await BrowserProfileConnector(tabProvider: EmptyBrowserTabProvider()).sync(record: record)
+
+        XCTAssertEqual(Set(documents.map { $0.metadata["dataType"] }), ["bookmark", "history", "download"])
+        XCTAssertTrue(documents.allSatisfy { $0.metadata["timestamp"] == nil && $0.createdAt == nil && $0.modifiedAt == nil })
+    }
+
     func testFirefoxProfileIndexesPlacesBookmarksHistoryDownloadsAndReadingList() async throws {
         let profile = try makeTemporaryDirectory()
         try Self.placeholderDatabase.write(to: profile.appendingPathComponent("places.sqlite"))

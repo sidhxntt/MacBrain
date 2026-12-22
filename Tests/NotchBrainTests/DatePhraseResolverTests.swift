@@ -71,6 +71,42 @@ struct DatePhraseResolverTests {
     }
 
     @Test
+    func anAutumnDayIsTwentyFiveHoursLong() throws {
+        // Clocks go back on Sunday 25 October 2026 in London.
+        let saturday = instant("2026-10-24T12:00:00Z")
+        let tomorrow = try #require(resolver(now: saturday).resolve("tomorrow"))
+        #expect(tomorrow.start == instant("2026-10-24T23:00:00Z"))
+        #expect(tomorrow.end == instant("2026-10-26T00:00:00Z"))
+        #expect(tomorrow.end.timeIntervalSince(tomorrow.start) == 25 * 3_600)
+        #expect([tomorrow.firstDay, tomorrow.lastDay] == ["2026-10-25", "2026-10-25"])
+    }
+
+    @Test
+    func aDayWhoseMidnightIsSkippedStartsAtOneAndEndsAtTheNextMidnight() throws {
+        // Santiago moves from -04:00 to -03:00 at midnight on 6 September
+        // 2026, so that day begins at 01:00.
+        let santiago = TimeZone(identifier: "America/Santiago")!
+        let saturday = instant("2026-09-05T15:00:00Z")
+        let resolver = resolver(now: saturday, timeZone: santiago)
+        let tomorrow = try #require(resolver.resolve("tomorrow"))
+        #expect(tomorrow.start == instant("2026-09-06T04:00:00Z"))
+        #expect(tomorrow.end == instant("2026-09-07T03:00:00Z"))
+        #expect([tomorrow.firstDay, tomorrow.lastDay] == ["2026-09-06", "2026-09-06"])
+        let today = try #require(resolver.resolve("today"))
+        #expect(today.end == tomorrow.start, "Adjacent days meet exactly")
+    }
+
+    @Test
+    func aWeekAcrossADaylightSavingChangeIsAnHourShort() throws {
+        // Wednesday 25 March 2026; clocks go forward on Sunday 29 March in London.
+        let week = try #require(resolver(now: instant("2026-03-25T12:00:00Z")).resolve("this week"))
+        #expect(week.start == instant("2026-03-23T00:00:00Z"))
+        #expect(week.end == instant("2026-03-29T23:00:00Z"))
+        #expect([week.firstDay, week.lastDay] == ["2026-03-23", "2026-03-29"])
+        #expect(week.end.timeIntervalSince(week.start) == (7 * 24 - 1) * 3_600)
+    }
+
+    @Test
     func aDayAcrossADaylightSavingChangeIsShorterOrLonger() throws {
         let newYork = TimeZone(identifier: "America/New_York")!
         // Clocks go forward on Sunday 8 March 2026 in New York.
@@ -296,35 +332,36 @@ struct DatePhraseResolverTests {
     func findsTheDatePhraseInAQuestion() throws {
         let resolver = resolver()
         let question = "What meetings do I have on Friday?"
-        let match = try #require(resolver.firstMatch(in: question))
+        let match = try #require(resolver.bestMatch(in: question))
         #expect(match.phrase == "on Friday")
         #expect(String(question[match.phraseRange]) == "on Friday")
         #expect([match.range.firstDay, match.range.lastDay] == ["2026-12-25", "2026-12-25"])
 
-        #expect(resolver.firstMatch(in: "emails from Riya last week")?.phrase == "last week")
-        #expect(resolver.firstMatch(in: "Emails from Riya between Monday and Wednesday, please")?.phrase
+        #expect(resolver.bestMatch(in: "emails from Riya last week")?.phrase == "last week")
+        #expect(resolver.bestMatch(in: "Emails from Riya between Monday and Wednesday, please")?.phrase
             == "between Monday and Wednesday")
-        #expect(resolver.firstMatch(in: "notes from 1 December to 15 December")?.phrase == "from 1 December to 15 December")
-        #expect(resolver.firstMatch(in: "what's due tomorrow?")?.phrase == "tomorrow")
-        #expect(resolver.firstMatch(in: "anything on the 24th of December?")?.phrase == "on the 24th of December")
-        #expect(resolver.firstMatch(in: "photos in 2025")?.phrase == "in 2025")
-        #expect(resolver.firstMatch(in: "Photos from June")?.phrase == "June")
+        #expect(resolver.bestMatch(in: "notes from 1 December to 15 December")?.phrase == "from 1 December to 15 December")
+        #expect(resolver.bestMatch(in: "what's due tomorrow?")?.phrase == "tomorrow")
+        #expect(resolver.bestMatch(in: "anything on the 24th of December?")?.phrase == "on the 24th of December")
+        #expect(resolver.bestMatch(in: "photos in 2025")?.phrase == "in 2025")
+        #expect(resolver.bestMatch(in: "Photos from December")?.phrase == "December")
+        #expect(resolver.bestMatch(in: "photos in June")?.phrase == "in June")
     }
 
     @Test
     func wordsThatAreUsuallyNotDatesNeedACue() {
         let resolver = resolver()
-        #expect(resolver.firstMatch(in: "May I see my notes?") == nil)
-        #expect(resolver.firstMatch(in: "notes about the march to the sea") == nil)
-        #expect(resolver.firstMatch(in: "where I sat with Ana") == nil)
-        #expect(resolver.firstMatch(in: "the 2025 report") == nil)
-        #expect(resolver.firstMatch(in: "release notes for version 1.5") == nil)
-        #expect(resolver.firstMatch(in: "add 3/4 cup of sugar") == nil)
+        #expect(resolver.bestMatch(in: "May I see my notes?") == nil)
+        #expect(resolver.bestMatch(in: "notes about the march to the sea") == nil)
+        #expect(resolver.bestMatch(in: "where I sat with Ana") == nil)
+        #expect(resolver.bestMatch(in: "the 2025 report") == nil)
+        #expect(resolver.bestMatch(in: "release notes for version 1.5") == nil)
+        #expect(resolver.bestMatch(in: "add 3/4 cup of sugar") == nil)
 
-        #expect(resolver.firstMatch(in: "notes in May")?.phrase == "in May")
-        #expect(resolver.firstMatch(in: "notes from May 2026")?.phrase == "May 2026")
-        #expect(resolver.firstMatch(in: "where I sat with Ana on Sat")?.phrase == "on Sat")
-        #expect(resolver.firstMatch(in: "lunch last sat")?.phrase == "last sat")
+        #expect(resolver.bestMatch(in: "notes in May")?.phrase == "in May")
+        #expect(resolver.bestMatch(in: "notes from May 2026")?.phrase == "May 2026")
+        #expect(resolver.bestMatch(in: "where I sat with Ana on Sat")?.phrase == "on Sat")
+        #expect(resolver.bestMatch(in: "lunch last sat")?.phrase == "last sat")
         // A phrase passed on its own is a date phrase by intent.
         #expect(days("may", resolver, preferring: .past) == ["2026-05-01", "2026-05-31"])
     }
@@ -332,7 +369,104 @@ struct DatePhraseResolverTests {
     @Test
     func thePreferenceAppliesToPhrasesFoundInAQuestion() {
         let resolver = resolver()
-        #expect(resolver.firstMatch(in: "emails on Friday", preferring: .past)?.range.firstDay == "2026-12-18")
-        #expect(resolver.firstMatch(in: "meetings on Friday", preferring: .upcoming)?.range.firstDay == "2026-12-25")
+        #expect(resolver.bestMatch(in: "emails on Friday", preferring: .past)?.range.firstDay == "2026-12-18")
+        #expect(resolver.bestMatch(in: "meetings on Friday", preferring: .upcoming)?.range.firstDay == "2026-12-25")
+    }
+
+    // MARK: Review regressions: ordinary English is not a date
+
+    @Test
+    func anEarlyOrdinaryWordDoesNotHideTheRealPhrase() throws {
+        let resolver = resolver()
+        let question = "This may take a while… what did Riya send last week?"
+        let match = try #require(resolver.bestMatch(in: question))
+        #expect(match.phrase == "last week")
+        #expect([match.range.firstDay, match.range.lastDay] == ["2026-12-14", "2026-12-20"])
+        #expect(resolver.allMatches(in: question).map(\.phrase) == ["last week"])
+    }
+
+    @Test
+    func ordinaryEnglishNamesNoDate() {
+        let resolver = resolver()
+        for question in [
+            "photos in the sun",
+            "notes on Jan's laptop",
+            "interested in May's plan",
+            "emails from June",
+            "messages from April about August",
+            "this may take a while",
+            "next may be better",
+            "the last march of the band",
+            "it may rain",
+            "notes from Mar",
+            "what did Sat say",
+        ] {
+            #expect(resolver.allMatches(in: question).isEmpty, "\(question)")
+        }
+    }
+
+    @Test
+    func cuedForms() {
+        let resolver = resolver()
+        #expect(resolver.bestMatch(in: "photos on Sun")?.phrase == "on Sun")
+        #expect(resolver.bestMatch(in: "lunch next wed")?.phrase == "next wed")
+        #expect(resolver.bestMatch(in: "photos in March")?.phrase == "in March")
+        #expect(resolver.bestMatch(in: "notes during May")?.phrase == "during May")
+        #expect(resolver.bestMatch(in: "trip in Aug")?.phrase == "in Aug")
+        #expect(resolver.bestMatch(in: "emails from last June")?.phrase == "last June")
+        #expect(resolver.bestMatch(in: "invoices in June")?.phrase == "in June")
+        #expect(resolver.bestMatch(in: "Jan 5 invoice")?.phrase == "Jan 5")
+        #expect(resolver.bestMatch(in: "notes from March 2025")?.phrase == "March 2025")
+    }
+
+    @Test
+    func possessivesOfDateWordsStayDates() throws {
+        let resolver = resolver()
+        let today = try #require(resolver.bestMatch(in: "what's on today's calendar?"))
+        #expect(today.phrase == "on today's")
+        #expect(today.range.firstDay == "2026-12-22")
+        let lastWeek = try #require(resolver.bestMatch(in: "summarise last week’s emails"))
+        #expect(lastWeek.phrase == "last week’s")
+        #expect(lastWeek.range.firstDay == "2026-12-14")
+        #expect(resolver.bestMatch(in: "notes from Friday's standup")?.range.firstDay == "2026-12-25")
+    }
+
+    @Test
+    func theMostSpecificPhraseWins() throws {
+        let resolver = resolver()
+        let question = "photos from December, taken last week"
+        #expect(resolver.allMatches(in: question).map(\.phrase) == ["December", "last week"])
+        #expect(resolver.bestMatch(in: question)?.phrase == "last week")
+        // Equally specific: the earliest.
+        #expect(resolver.bestMatch(in: "today or tomorrow")?.phrase == "today")
+        #expect(resolver.allMatches(in: "today or tomorrow").map(\.specificity) == [5, 5])
+    }
+
+    // MARK: Ambiguous next/last weekday
+
+    @Test
+    func nextAndLastWeekdayCarryTheOtherReading() throws {
+        let resolver = resolver(firstWeekday: 2)
+        // Today is Tuesday 22 December; the coming Friday is the 25th.
+        let nextFriday = try #require(resolver.resolve("next friday"))
+        #expect(nextFriday.firstDay == "2027-01-01")
+        #expect(nextFriday.ambiguity?.kind == .nextWeekdayMeansNextWeek)
+        #expect(nextFriday.ambiguity?.alternative.start == instant("2026-12-25T00:00:00Z"))
+        #expect(nextFriday.ambiguity?.alternative.end == instant("2026-12-26T00:00:00Z"))
+        // The coming Monday is already in next week: one reading only.
+        #expect(resolver.resolve("next monday")?.ambiguity == nil)
+
+        // The latest Monday is this week's; last week's Monday is the 14th.
+        let lastMonday = try #require(resolver.resolve("last monday"))
+        #expect(lastMonday.firstDay == "2026-12-21")
+        #expect(lastMonday.ambiguity?.kind == .lastWeekdayMeansLatest)
+        #expect(lastMonday.ambiguity?.alternative.start == instant("2026-12-14T00:00:00Z"))
+        // The latest Friday is last week's: one reading only.
+        #expect(resolver.resolve("last friday")?.ambiguity == nil)
+
+        #expect(resolver.resolve("friday")?.ambiguity == nil)
+        #expect(resolver.resolve("this friday")?.ambiguity == nil)
+        #expect(resolver.resolve("between today and next friday")?.ambiguity?.kind == .nextWeekdayMeansNextWeek)
+        #expect(resolver.bestMatch(in: "lunch next friday")?.range.ambiguity?.kind == .nextWeekdayMeansNextWeek)
     }
 }

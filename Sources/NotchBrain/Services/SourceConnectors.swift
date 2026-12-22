@@ -127,6 +127,15 @@ struct AppleScriptExecutor: AppleScriptExecuting {
 enum AppleScriptDateParts {
     static let handlerName = "notchBrainDateParts"
 
+    /// The Mac's time zone now. `TimeZone.current` is cached by Foundation
+    /// until the system zone changes are noticed; the autoupdating zone
+    /// follows them, and a fixed copy keeps one sync consistent.
+    @Sendable
+    static func systemTimeZone() -> TimeZone {
+        let zone = TimeZone.autoupdatingCurrent
+        return TimeZone(identifier: zone.identifier) ?? zone
+    }
+
     static let handler = """
         on \(handlerName)(dateValue)
             try
@@ -165,16 +174,27 @@ struct AppleNotesConnector: SourceConnector {
 
     let kind: SourceConnectorKind = .appleNotes
     let scriptExecutor: any AppleScriptExecuting
-    /// The zone the Mac's AppleScript dates are written in, which is the
-    /// zone NotchBrain runs in. Injectable for tests.
-    let timeZone: TimeZone
+    /// The zone AppleScript writes the Mac's dates in: the system zone at
+    /// the time of the sync, read again by every sync so a Mac that changes
+    /// zone while NotchBrain runs is not read in the zone it launched in.
+    let currentTimeZone: @Sendable () -> TimeZone
 
-    init(scriptExecutor: any AppleScriptExecuting = AppleScriptExecutor(), timeZone: TimeZone = .current) {
+    init(
+        scriptExecutor: any AppleScriptExecuting = AppleScriptExecutor(),
+        currentTimeZone: @escaping @Sendable () -> TimeZone = AppleScriptDateParts.systemTimeZone
+    ) {
         self.scriptExecutor = scriptExecutor
-        self.timeZone = timeZone
+        self.currentTimeZone = currentTimeZone
+    }
+
+    /// A connector that always reads dates in `timeZone`.
+    init(scriptExecutor: any AppleScriptExecuting, timeZone: TimeZone) {
+        self.init(scriptExecutor: scriptExecutor, currentTimeZone: { timeZone })
     }
 
     func sync(record: ConnectorRecord) async throws -> [ConnectorDocument] {
+        // One zone for the whole sync, so its pages agree with each other.
+        let timeZone = currentTimeZone()
         // One short script lists note identifiers per folder. The notes are
         // then read by identifier, a page at a time, so the order cannot shift
         // between pages when a note is edited during the sync.
@@ -290,14 +310,23 @@ struct AppleNotesConnector: SourceConnector {
 struct AppleMailConnector: BatchedSourceConnector {
     let kind: SourceConnectorKind = .appleMail
     let scriptExecutor: any AppleScriptExecuting
-    let timeZone: TimeZone
+    /// Read at every batch; see `AppleNotesConnector.currentTimeZone`.
+    let currentTimeZone: @Sendable () -> TimeZone
     // Mail serializes body retrieval through Apple events; larger batches can
     // exceed its response window and return an empty result without an error.
     private let batchSize = 10
 
-    init(scriptExecutor: any AppleScriptExecuting = AppleScriptExecutor(), timeZone: TimeZone = .current) {
+    init(
+        scriptExecutor: any AppleScriptExecuting = AppleScriptExecutor(),
+        currentTimeZone: @escaping @Sendable () -> TimeZone = AppleScriptDateParts.systemTimeZone
+    ) {
         self.scriptExecutor = scriptExecutor
-        self.timeZone = timeZone
+        self.currentTimeZone = currentTimeZone
+    }
+
+    /// A connector that always reads dates in `timeZone`.
+    init(scriptExecutor: any AppleScriptExecuting, timeZone: TimeZone) {
+        self.init(scriptExecutor: scriptExecutor, currentTimeZone: { timeZone })
     }
 
     func sync(record: ConnectorRecord) async throws -> [ConnectorDocument] {
@@ -389,7 +418,7 @@ struct AppleMailConnector: BatchedSourceConnector {
             end timeout
             """
         let output = try await scriptExecutor.execute(script)
-        let documents = try ConnectorRowParser.mail(output, record: record, timeZone: timeZone)
+        let documents = try ConnectorRowParser.mail(output, record: record, timeZone: currentTimeZone())
         let hasMore = documents.count == batchSize
         let nextOffset = hasMore ? offset + documents.count : nil
         let phase = useIncrementalCutoff ? "new mail" : "mail history"
@@ -734,8 +763,11 @@ private enum ConnectorRowParser {
                 title: parts[1].isEmpty ? "Untitled note" : parts[1],
                 text: parts[2].strippingHTML,
                 sourceLabel: "Notes: \(account) / \(folder)",
-                // Notes' creation date is not read: it would cost one more
-                // Apple event per note on the main thread.
+                // Notes' creation date is not read. Asking for it costs one
+                // more Apple event per note on the main thread, and
+                // `properties of note`, the one event that returns it with
+                // the name, body and modification date, also returns the
+                // note's `plaintext`, a second copy of its body.
                 modifiedAt: modified,
                 metadata: [
                     "account": account,

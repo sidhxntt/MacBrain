@@ -14,6 +14,14 @@ struct ConnectorDateNormalisationTests {
     }
 
     @Test
+    func parsedInstantReadsFractionalSecondsAndLowercaseDesignators() {
+        #expect(ConnectorMetadataDate.parsedInstant("2026-08-24T10:00:00.5Z")?.timeIntervalSince1970 == 1_787_565_600.5)
+        #expect(ConnectorMetadataDate.normalizedInstantString("2026-08-24T10:00:00.123Z") == "2026-08-24T10:00:00Z")
+        #expect(ConnectorMetadataDate.normalizedInstantString("2026-08-24t10:00:00z") == "2026-08-24T10:00:00Z")
+        #expect(ConnectorMetadataDate.normalizedInstantString("2026-08-24t10:00:00.250+05:30") == "2026-08-24T04:30:00Z")
+    }
+
+    @Test
     func parsedInstantRefusesTextItCannotReadExactly() {
         for text in ["", "  ", "Friday, 18 December 2026 at 9:14:05 AM", "18/12/2026", "2026-13-01 10:00:00", "yesterday"] {
             #expect(ConnectorMetadataDate.parsedInstant(text) == nil, "\(text)")
@@ -58,7 +66,9 @@ struct ConnectorDateNormalisationTests {
     }
 
     /// Runs the handler for real on dates built field by field, which does
-    /// not depend on the locale, and with no app involved.
+    /// not depend on the locale, and with no app involved. It runs in a
+    /// child `osascript` process rather than through `NSAppleScript`, so it
+    /// never holds the main actor that timing-sensitive tests share.
     @Test
     func appleScriptDatePartsHandlerWritesLocaleIndependentNumbers() async throws {
         let script = """
@@ -71,7 +81,7 @@ struct ConnectorDateNormalisationTests {
             set time of dateValue to 33245
             return my \(AppleScriptDateParts.handlerName)(dateValue) & "|" & my \(AppleScriptDateParts.handlerName)(missing value)
             """
-        let output = try await AppleScriptExecutor().execute(script)
+        let output = try Self.runOsascript(script)
         #expect(output == "2026 7 4 33245|")
     }
 
@@ -90,5 +100,22 @@ struct ConnectorDateNormalisationTests {
             width: 4, height: 3, location: "", creationDate: nil
         )
         #expect(undated["created"] == nil)
+    }
+
+    private static func runOsascript(_ script: String) throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-"]
+        let input = Pipe()
+        let output = Pipe()
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        input.fileHandleForWriting.write(Data(script.utf8))
+        try input.fileHandleForWriting.close()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines)
     }
 }

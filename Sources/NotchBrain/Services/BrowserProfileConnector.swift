@@ -450,6 +450,9 @@ struct BrowserProfileConnector: SourceConnector {
         // item was added, when a download started. The SQL queries give
         // SQLite's UTC `datetime()` text and Chromium bookmarks their raw
         // epoch, so every source is normalised here.
+        // Browsers write 0 for "never"; that reads as 1601 or 1970, which is
+        // not a date anything happened on.
+        let date = date.flatMap { $0.timeIntervalSince1970 > 0 ? $0 : nil }
         if let date { metadata["timestamp"] = ConnectorMetadataDate.instantString(date) }
         let isVisit = dataType == "history"
         return ConnectorDocument(
@@ -471,21 +474,23 @@ struct BrowserProfileConnector: SourceConnector {
     }
 }
 
+/// Chromium and Firefox store 0 for a time never recorded, so each time is
+/// `NULLIF(x, 0)` before conversion: otherwise it reads as 1601 or 1970.
 private let chromiumHistoryQuery = """
-SELECT id, url, COALESCE(title, ''), COALESCE(datetime(last_visit_time / 1000000 - 11644473600, 'unixepoch'), ''), COALESCE(visit_count, 0)
+SELECT id, url, COALESCE(title, ''), COALESCE(datetime(NULLIF(last_visit_time, 0) / 1000000 - 11644473600, 'unixepoch'), ''), COALESCE(visit_count, 0)
 FROM urls
 ORDER BY last_visit_time DESC
 LIMIT 10000;
 """
 
 private let chromiumDownloadsQuery = """
-SELECT id, COALESCE(tab_url, ''), COALESCE(target_path, ''), COALESCE(datetime(start_time / 1000000 - 11644473600, 'unixepoch'), ''), COALESCE(total_bytes, 0)
+SELECT id, COALESCE(tab_url, ''), COALESCE(target_path, ''), COALESCE(datetime(NULLIF(start_time, 0) / 1000000 - 11644473600, 'unixepoch'), ''), COALESCE(total_bytes, 0)
 FROM downloads
 ORDER BY start_time DESC;
 """
 
 private let firefoxBookmarksQuery = """
-SELECT b.id, p.url, COALESCE(b.title, p.title, ''), COALESCE(parent.title, ''), COALESCE(datetime(b.dateAdded / 1000000, 'unixepoch'), '')
+SELECT b.id, p.url, COALESCE(b.title, p.title, ''), COALESCE(parent.title, ''), COALESCE(datetime(NULLIF(b.dateAdded, 0) / 1000000, 'unixepoch'), '')
 FROM moz_bookmarks b
 JOIN moz_places p ON p.id = b.fk
 LEFT JOIN moz_bookmarks parent ON parent.id = b.parent
@@ -494,7 +499,7 @@ ORDER BY b.dateAdded DESC;
 """
 
 private let firefoxHistoryQuery = """
-SELECT id, url, COALESCE(title, ''), COALESCE(datetime(last_visit_date / 1000000, 'unixepoch'), ''), COALESCE(visit_count, 0)
+SELECT id, url, COALESCE(title, ''), COALESCE(datetime(NULLIF(last_visit_date, 0) / 1000000, 'unixepoch'), ''), COALESCE(visit_count, 0)
 FROM moz_places
 WHERE last_visit_date IS NOT NULL
 ORDER BY last_visit_date DESC
@@ -502,7 +507,7 @@ LIMIT 10000;
 """
 
 private let firefoxDownloadsQuery = """
-SELECT a.id, COALESCE(p.url, ''), REPLACE(COALESCE(a.content, ''), 'file://', ''), COALESCE(datetime(a.dateAdded / 1000000, 'unixepoch'), ''), COALESCE(p.visit_count, 0)
+SELECT a.id, COALESCE(p.url, ''), REPLACE(COALESCE(a.content, ''), 'file://', ''), COALESCE(datetime(NULLIF(a.dateAdded, 0) / 1000000, 'unixepoch'), ''), COALESCE(p.visit_count, 0)
 FROM moz_annos a
 JOIN moz_anno_attributes attr ON attr.id = a.anno_attribute_id
 LEFT JOIN moz_places p ON p.id = a.place_id

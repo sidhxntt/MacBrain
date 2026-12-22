@@ -132,6 +132,30 @@ struct HybridRelevanceGateTests {
         ), "A reply that adds a paragraph of its own is not a copy of the message it quotes.")
     }
 
+    /// Task 8 fix round 5: with every vector equal (the eval preparation
+    /// fixture) the vector order was arbitrary and moved fused ranks; and a
+    /// reply that is mostly a quote was kept when the quoted message ranked
+    /// first.
+    @Test("Tied raw scores share a fused rank, and a mostly-quote reply is a copy whichever ranks first")
+    func tiesShareARankAndQuotesAreCopiesEitherWay() {
+        #expect(HybridEvidenceRetriever.sharedRanks([0.9, 0.9, 0.8, 0.8, 0.8, 0.1]) == [0, 0, 2, 2, 2, 5])
+        #expect(HybridEvidenceRetriever.sharedRanks([1, 1, 1]) == [0, 0, 0])
+        #expect(HybridEvidenceRetriever.sharedRanks([3, 2, 1]) == [0, 1, 2])
+        #expect(HybridEvidenceRetriever.sharedRanks([]) == [])
+
+        let body = "The quarterly budget review moved to Thursday at ten in the large meeting room, bring the spreadsheet."
+        let message = HybridEvidenceRetriever.shingles(of: body)
+        let reply = HybridEvidenceRetriever.shingles(of: "Signed and sent. > Sounds good, I will sign it. > " + body)
+        #expect(HybridEvidenceRetriever.quotesMostly(reply, message, threshold: 0.8))
+        #expect(!HybridEvidenceRetriever.quotesMostly(message, reply, threshold: 0.8))
+        let answer = HybridEvidenceRetriever.shingles(of: "Can you send the report? > " + """
+        Here is the report: revenue grew eleven percent, churn fell to two percent, the hiring plan adds four \
+        engineers in March and the office move is scheduled for the second week of May after the audit.
+        """)
+        #expect(!HybridEvidenceRetriever.quotesMostly(answer, HybridEvidenceRetriever.shingles(of: "Can you send the report?"), threshold: 0.8),
+                "A long answer to a short question it quotes is not a copy.")
+    }
+
     @Test("A follow-up's new words, searched on their own, rank above the earlier question's words")
     func focusQueryRaisesTheNewWords() async throws {
         let store = try await Store()

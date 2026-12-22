@@ -172,7 +172,11 @@ enum ResponseCachePolicy {
         StreamingChatResponder.providerUnavailableMessage,
         // Nothing found: a scoped search with no evidence, the model's
         // "not found" reply, no sources at all.
+        // Also while meaning-based search is still being prepared: neither
+        // reply may be replayed once indexing finishes.
         StreamingChatResponder.scopedNoEvidenceMessage,
+        StreamingChatResponder.scopedNoEvidenceWhileIndexingMessage,
+        StreamingChatResponder.personalQuestionWhileIndexingMessage,
         NotFoundSentinel.replyOpening,
         LocalKnowledgeResponder.noSourcesMessage,
         // The raw evidence shown in place of a model answer.

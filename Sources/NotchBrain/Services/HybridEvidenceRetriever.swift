@@ -86,7 +86,8 @@ actor HybridEvidenceRetriever {
         let semantic = semanticSearch.matches.filter {
             Double($0.cosineSimilarity) >= configuration.semanticCandidateFloor
         }
-        for (rank, match) in semantic.enumerated() {
+        let semanticRanks = Self.sharedRanks(semantic.map { Double($0.cosineSimilarity) })
+        for (match, rank) in zip(semantic, semanticRanks) {
             let cosine = Double(match.cosineSimilarity)
             try await fusion.add(match.chunk, rank: rank, weight: 1, database: database) {
                 $0.cosineSimilarity = max($0.cosineSimilarity ?? -1, cosine)
@@ -205,7 +206,7 @@ actor HybridEvidenceRetriever {
         to fusion: inout Fusion,
         recordsSignals: Bool = true
     ) async throws {
-        for (rank, match) in matches.enumerated() {
+        for (match, rank) in zip(matches, Self.sharedRanks(matches.map(\.bm25))) {
             try await fusion.add(match.chunk, rank: rank, weight: weight, database: database) { signals in
                 guard recordsSignals else { return }
                 signals.lexicalScore = max(signals.lexicalScore ?? 0, match.bm25)
@@ -243,10 +244,13 @@ actor HybridEvidenceRetriever {
             // in another document gives its slot to something new.
             // A copy of a copy is a copy too: dropped duplicates stay on the
             // list the next candidates are compared with.
+            // Whichever copy ranks first: a reply that quotes a chosen
+            // message is a copy too when the quote is most of it.
             let own = Self.shingles(of: candidate.chunk.text)
             let isDuplicate = represented.contains { other in
                 other.documentID != candidate.chunk.documentID
-                    && Self.isContained(own, in: other.shingles, threshold: configuration.nearDuplicateContainment)
+                    && (Self.isContained(own, in: other.shingles, threshold: configuration.nearDuplicateContainment)
+                        || Self.quotesMostly(own, other.shingles, threshold: configuration.nearDuplicateContainment))
             }
             represented.append((candidate.chunk.documentID, own))
             guard !isDuplicate else { continue }
@@ -323,6 +327,27 @@ actor HybridEvidenceRetriever {
             result.insert(words[start..<(start + size)].joined(separator: " ").hashValue)
         }
         return result
+    }
+
+    /// Zero-based ranks of a list sorted best first, where equal raw scores
+    /// share the better rank ("1, 2, 2, 4"): the order a search returns
+    /// tied items in says nothing, so it must not move fused ranks.
+    static func sharedRanks(_ scores: [Double]) -> [Int] {
+        var ranks = [Int]()
+        ranks.reserveCapacity(scores.count)
+        for index in scores.indices {
+            ranks.append(index > 0 && scores[index] == scores[index - 1] ? ranks[index - 1] : index)
+        }
+        return ranks
+    }
+
+    /// `candidate` holds `quoted` and adds less of its own than it repeats:
+    /// "Signed and sent. > Sounds good. > <the message>". A long answer to
+    /// a short question it quotes is not a copy.
+    static func quotesMostly(_ candidate: Set<Int>, _ quoted: Set<Int>, threshold: Double) -> Bool {
+        guard isContained(quoted, in: candidate, threshold: threshold) else { return false }
+        let repeated = candidate.intersection(quoted).count
+        return candidate.count - repeated < repeated
     }
 
     /// True when at least `threshold` of `candidate`'s shingles are in

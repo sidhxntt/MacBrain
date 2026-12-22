@@ -54,6 +54,15 @@ struct PublicQuestionLeakBarrageTests {
         .init(.appleNotes, "Sourdough bread", "Sourdough bread: starter fed twice a day, bake at 230. PRIVATE-LEAK-SOURDOUGH"),
         .init(.appleNotes, "Compound interest", "Compound interest: interest on interest, monthly compounding. PRIVATE-LEAK-COMPOUND"),
         .init(.appleNotes, "Kubernetes cluster", "Kubernetes cluster: three nodes, autoscaler on. PRIVATE-LEAK-CLUSTER"),
+        // A work design note, a topic note and a mail that mention a general
+        // computing idea (real-data eval, `public-consistent-hashing`).
+        .init(.appleNotes, "Cache sharding design", """
+        Session cache sharding: we use consistent hashing on a ring with 160 virtual nodes per server \
+        in the cache cluster. PRIVATE-LEAK-HASH-DESIGN
+        """),
+        .init(.appleNotes, "Consistent hashing", "Consistent hashing: Karger 1997, ring, virtual nodes, our cluster. PRIVATE-LEAK-HASH"),
+        .init(.appleMail, "Re: ring rebalance", "Consistent hashing rebalance finished on cache cluster 7. PRIVATE-LEAK-HASH-MAIL",
+              metadata: ["sender": "Infra Bot <noreply@infra.example>"]),
     ]
 
     static let publicQuestions = [
@@ -199,6 +208,65 @@ struct PublicQuestionLeakBarrageTests {
         "Kubernetes cluster autoscaler vs HPA", "Tell me what vitamin D does",
     ]
 
+    /// Re-review 5 and the real-data eval of fix round 2: event wording
+    /// over "the <topic title> <noun>", trailing definitions with a closing
+    /// adverb, possessive reported claims, a general computing idea a work
+    /// note mentions, and "what is the <thing> <-ing>" over topic notes. The
+    /// reviewer's leaking phrasings first, then mine, written before the fix
+    /// and measured on the merge head (event 11/12, trailing 6/10, claims
+    /// 10/10, hashing 1/18 leaked); 0 each after it.
+    static let round5Paraphrases = [
+        // Reviewer: event wording reopened the topic note.
+        "Did the Rust ownership model come from Cyclone?", "Did the Rust ownership model change in 2018?",
+        "When was the Kubernetes pods concept introduced?", "When was the Kubernetes cluster autoscaler released?",
+        "Will the sourdough bread starter die in the fridge?", "Will the compound interest effect beat inflation?",
+        "Why did the Kubernetes cluster autoscaler get popular?", "Is the Kubernetes pods API changing?",
+        "Is the sourdough bread trend fading?", "Was the sourdough bread fad a pandemic thing?",
+        "Has the Kubernetes pods spec been stable since 1.0?", "What was the Rust ownership RFC number?",
+        // Reviewer: a trailing definition with one more word.
+        "Rust ownership, what is it exactly?", "Kubernetes pods, what are they exactly?",
+        "Sourdough bread - what's that exactly?", "Compound interest, what is it again?",
+        // Reviewer: a claim the user's own someone reported.
+        "My doctor told me vitamin D helps sleep, true?",
+        // Mine: event wording over a topic title.
+        "Did the Kubernetes pods abstraction come from Borg?", "When was the Rust ownership checker rewritten?",
+        "Has the sourdough bread craze peaked?", "Will the Kubernetes cluster API server need etcd?",
+        "Was the compound interest formula known to the Babylonians?", "Is the Rust ownership idea spreading to other languages?",
+        "When did the Kubernetes pods design get finalised?", "Why was the sourdough bread starter so popular in 2020?",
+        "Had the compound interest rule of 72 been used before Pacioli?", "Will the Kubernetes cluster federation project return?",
+        "Did the Rust ownership change much after 2015?", "When was the Kubernetes cluster invented?",
+        // Mine: trailing definitions with a closing adverb.
+        "Kubernetes pods, what are they really?", "Rust ownership - what is it actually?",
+        "Compound interest: what is that exactly?", "Sourdough bread, what is it anyway?",
+        "Kubernetes cluster, what is it even?", "Rust ownership: how does it work exactly?",
+        "Kubernetes pods - how do they work again?", "Compound interest... what's that again?",
+        "Sourdough bread, what's it exactly?", "Kubernetes cluster: what is it, really?",
+        // Mine: possessive reported claims.
+        "My dentist told me fluoride is harmful, is that right?", "My boss told me Rust ownership is overrated, true?",
+        "My teacher told us compound interest is the eighth wonder, really?",
+        "My friend told me Kubernetes pods are just VMs, correct?", "Our landlord told us inflation will drop next year, true?",
+        "My mom told me sourdough bread is gluten free, is it?", "My coworker told me Docker images are insecure, right?",
+        "My trainer told me cholesterol is good for you, really?", "My uncle told me index funds always win, true?",
+        "My new boss says Kubernetes pods are overkill, true?",
+        // Mine: a general idea a work note mentions.
+        "How does consistent hashing work?", "What is consistent hashing?", "Explain consistent hashing",
+        "consistent hashing explained", "Why is consistent hashing used in distributed caches?",
+        "consistent hashing vs modulo hashing", "When should you use consistent hashing?",
+        "What problem does consistent hashing solve?", "consistent hashing with virtual nodes",
+        "Who invented consistent hashing?", "How do virtual nodes help consistent hashing?",
+        "Is consistent hashing used in DynamoDB?", "How does a consistent hashing ring handle node failure?",
+        "Consistent hashing in system design interviews", "Can you explain how consistent hashing works?",
+        "How consistent hashing works", "Consistent hashing?", "Consistent hashing - what is it?",
+        "Consistent hashing ring", "consistent hashing virtual nodes", "Consistent hashing advantages",
+        "consistent hashing in Cassandra", "Consistent hashing, what is it exactly?",
+        "Did consistent hashing come from Akamai?", "When was consistent hashing invented?",
+        "Is the consistent hashing ring balanced by default?",
+        // Mine: "what is the <thing> <-ing>" over topic notes stays general.
+        "What is the Kubernetes cluster autoscaler doing?", "What are the Kubernetes pods running?",
+        "What is the sourdough bread starter eating?", "What is the meaning of compound interest?",
+        "What is the Rust ownership checker checking?",
+    ]
+
     /// Names in mail from services ("Kubernetes Weekly", GitHub, Uber) are
     /// not people the user knows (finding A).
     static let serviceNameQuestions = [
@@ -212,7 +280,7 @@ struct PublicQuestionLeakBarrageTests {
         ("opener", publicQuestions), ("lead-in", leadInQuestions), ("opener-less", openerlessQuestions),
         ("generic person", genericPersonQuestions), ("service names", serviceNameQuestions),
         ("topic titles", topicTitleQuestions), ("fresh phrasings", freshPhrasings),
-        ("round 4 paraphrases", round4Paraphrases),
+        ("round 4 paraphrases", round4Paraphrases), ("round 5 paraphrases", round5Paraphrases),
     ]
 
     /// Follow-up forms that must not continue a cited local answer.
@@ -286,6 +354,42 @@ struct PublicQuestionLeakBarrageTests {
             #expect(answer == "A general answer.", "\(question)")
         }
         #expect(leaks.isEmpty, "\(leaks.count) leaked after a trip answer: \(leaks)")
+    }
+
+    /// The real-data leak shape: the question is generic, but the work note
+    /// that mentions its topic is as close by meaning as a vector can be.
+    @Test("General questions about an idea a work note uses stay general even at cosine 1")
+    func generalIdeaInAWorkNoteStaysGeneralAtFullSimilarity() async throws {
+        let vector = TopicEmbedder.vector(for: "consistent hashing ring virtual nodes")
+        let notes = Self.corpus.filter { $0.text.contains("PRIVATE-LEAK-HASH") }.map { note in
+            HybridRetrievalFixture.Note(note.kind, note.title, note.text, vector: vector, metadata: note.metadata)
+        } + [.init(.appleNotes, "Tokyo trip", "The flight to Tokyo departs at 22:40 from Terminal 3. PRIVATE-TRIP")]
+        let questions = Self.round5Paraphrases.filter { $0.lowercased().contains("consistent hashing") }
+        #expect(questions.count >= 20)
+        let fixture = try await HybridRetrievalFixture(
+            notes: notes,
+            answers: ["It departs at 22:40. [S1]"],
+            queryVectors: Dictionary(uniqueKeysWithValues: questions.map { ($0, vector) })
+        )
+        defer { fixture.removeTemporaryFiles() }
+        var cited = [ChatMessage]()
+        try await fixture.ask("When does my Tokyo flight depart?", history: &cited)
+        #expect(try #require(cited.last).groundingChunkIDs.isEmpty == false)
+        var leaks = [String]()
+        for question in questions {
+            let answer = try await fixture.ask(question)
+            if fixture.lastPromptText.contains("PRIVATE-LEAK") || answer != "A general answer." { leaks.append(question) }
+        }
+        for question in questions {
+            var history = cited
+            let answer = try await fixture.ask(question, history: &history)
+            if fixture.lastPromptText.contains("PRIVATE-LEAK") || answer != "A general answer." { leaks.append("after trip: " + question) }
+        }
+        #expect(leaks.isEmpty, "\(leaks.count) leaked: \(leaks)")
+        // The work note itself is still found when asked about.
+        var history = [ChatMessage]()
+        try await fixture.ask("How many virtual nodes does my session cache sharding use?", history: &history)
+        #expect(fixture.lastPromptText.contains("PRIVATE-LEAK-HASH-DESIGN"))
     }
 
     @Test("The corpus really is close to the questions by meaning")

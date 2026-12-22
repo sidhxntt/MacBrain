@@ -119,6 +119,20 @@ struct ResponseCachePolicyTests {
         #expect(!ResponseCachePolicy.mayStore(answer))
     }
 
+    /// Every no-evidence reply of the relevance gate, the indexing variants
+    /// included, is a constant the policy refuses (Task 8 fix round 5).
+    @Test(arguments: [
+        StreamingChatResponder.scopedNoEvidenceMessage,
+        StreamingChatResponder.scopedNoEvidenceWhileIndexingMessage,
+        StreamingChatResponder.personalQuestionWhileIndexingMessage,
+        StreamingChatResponder.noEvidenceMessage(semanticIncomplete: false),
+        StreamingChatResponder.noEvidenceMessage(semanticIncomplete: true),
+    ])
+    func everyNoEvidenceReplyIsNeverStored(_ answer: String) {
+        #expect(!ResponseCachePolicy.mayStore(answer))
+        #expect(!ResponseCachePolicy.mayStore("  " + answer + "\n"))
+    }
+
     @Test
     func completeAnswerIsStored() {
         #expect(ResponseCachePolicy.mayStore("Harbor Plumbing quoted 480 dollars [S1].\n\n### Sources\n- [S1] Plumber quote"))

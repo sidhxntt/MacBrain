@@ -142,6 +142,10 @@ actor EmbeddingVectorIndex {
     struct SearchResult: Equatable, Sendable {
         /// Best first.
         var hits: [VectorSearchHit] = []
+        /// The best `groupLimit` hits of each group of sources (`groups`),
+        /// best first, from the same scoring pass as `hits`. Empty when the
+        /// search was not grouped.
+        var groupHits: [String: [VectorSearchHit]] = [:]
         /// Sources whose vectors were scored (possibly a few writes behind
         /// while they were being brought up to date).
         var searchedSourceIDs: Set<UUID> = []
@@ -297,6 +301,12 @@ actor EmbeddingVectorIndex {
     /// `indexIdentifier` with the query's dimension, and which sources that
     /// covers.
     ///
+    /// With `groups` (source to group name, for example its connector kind)
+    /// the same pass also keeps the `groupLimit` closest vectors of each
+    /// group (`SearchResult.groupHits`), so a small group is not left out
+    /// only because a large one fills `hits`. A source missing from `groups`
+    /// is in no group.
+    ///
     /// Sources already in memory are scored at once. Sources being read are
     /// waited for until `Configuration.loadPatience` has passed or the caller
     /// is cancelled, then the search returns what it has; the reads go on for
@@ -306,6 +316,8 @@ actor EmbeddingVectorIndex {
         indexIdentifier: String,
         sourceIDs: Set<UUID>?,
         limit: Int,
+        groups: [UUID: String] = [:],
+        groupLimit: Int = 0,
         from source: any EmbeddingVectorSource
     ) async throws -> SearchResult {
         guard limit > 0, !query.isEmpty, sourceIDs?.isEmpty != true else { return SearchResult() }
@@ -406,12 +418,18 @@ actor EmbeddingVectorIndex {
         // Score each source as soon as it is current, until the deadline.
         let sourceRank = Dictionary(uniqueKeysWithValues: inScope.enumerated().map { ($1, $0) })
         var best = TopMatches(limit: limit)
+        var bestByGroup: [String: TopMatches] = [:]
+        if groupLimit > 0 {
+            for name in Set(admitted.compactMap { groups[$0.sourceID] }) {
+                bestByGroup[name] = TopMatches(limit: groupLimit)
+            }
+        }
         var scratch: [Float] = []
         var searched: Set<UUID> = []
         func scoreCurrentSources() {
             for plan in admitted where !searched.contains(plan.sourceID) {
                 guard let segment = segments[plan.key], segment.revision.revision >= plan.revision.revision else { continue }
-                Self.score(segment, sourceID: plan.sourceID, rank: sourceRank[plan.sourceID] ?? 0, query: unitQuery, scratch: &scratch, into: &best)
+                Self.score(segment, sourceID: plan.sourceID, rank: sourceRank[plan.sourceID] ?? 0, query: unitQuery, scratch: &scratch, into: &best, group: groups[plan.sourceID], of: &bestByGroup)
                 searched.insert(plan.sourceID)
             }
         }
@@ -429,7 +447,7 @@ actor EmbeddingVectorIndex {
         var pending: Set<UUID> = []
         for plan in admitted where !searched.contains(plan.sourceID) {
             if let segment = segments[plan.key] {
-                Self.score(segment, sourceID: plan.sourceID, rank: sourceRank[plan.sourceID] ?? 0, query: unitQuery, scratch: &scratch, into: &best)
+                Self.score(segment, sourceID: plan.sourceID, rank: sourceRank[plan.sourceID] ?? 0, query: unitQuery, scratch: &scratch, into: &best, group: groups[plan.sourceID], of: &bestByGroup)
                 searched.insert(plan.sourceID)
                 counters.staleSegmentSearches += 1
             } else {
@@ -442,7 +460,13 @@ actor EmbeddingVectorIndex {
                 "Vector search returned before every source was read: searched_sources \(searched.count, privacy: .public), pending_sources \(pending.count, privacy: .public)"
             )
         }
-        return SearchResult(hits: best.sorted(), searchedSourceIDs: searched, pendingSourceIDs: pending, skippedSourceIDs: skipped)
+        return SearchResult(
+            hits: best.sorted(),
+            groupHits: bestByGroup.mapValues { $0.sorted() },
+            searchedSourceIDs: searched,
+            pendingSourceIDs: pending,
+            skippedSourceIDs: skipped
+        )
     }
 
     /// Drops every cached vector. The next search reloads what it needs.
@@ -641,14 +665,18 @@ actor EmbeddingVectorIndex {
     }
 
     /// Scores every vector of a segment: each block is widened to Float32 in
-    /// `scratch` and multiplied with the query in one call.
+    /// `scratch` and multiplied with the query in one call. The scores are
+    /// offered to `best` and, when the source is in a group, to that group's
+    /// matches too.
     private static func score(
         _ segment: Segment,
         sourceID: UUID,
         rank: Int,
         query: [Float],
         scratch: inout [Float],
-        into best: inout TopMatches
+        into best: inout TopMatches,
+        group: String?,
+        of bestByGroup: inout [String: TopMatches]
     ) {
         var rowOffset = 0
         for block in segment.blocks where !block.chunkIDs.isEmpty {
@@ -672,14 +700,12 @@ actor EmbeddingVectorIndex {
                     vImageConvert_Planar16FtoPlanarF(&source, &destination, vImage_Flags(kvImageNoFlags))
                 }
             }
-            scratch.withUnsafeBufferPointer { floats in
-                best.score(
-                    vectors: floats.baseAddress!,
-                    chunkIDs: block.chunkIDs,
-                    sourceID: sourceID,
-                    order: (rank, rowOffset),
-                    query: query
-                )
+            let scores = scratch.withUnsafeBufferPointer { floats in
+                TopMatches.cosines(vectors: floats.baseAddress!, rowCount: block.chunkIDs.count, query: query)
+            }
+            best.consider(scores, chunkIDs: block.chunkIDs, sourceID: sourceID, order: (rank, rowOffset))
+            if let group, bestByGroup[group] != nil {
+                bestByGroup[group]?.consider(scores, chunkIDs: block.chunkIDs, sourceID: sourceID, order: (rank, rowOffset))
             }
             rowOffset += block.chunkIDs.count
         }
@@ -727,16 +753,9 @@ private struct TopMatches {
 
     /// Scores every row of a block of unit vectors against the unit query
     /// with one matrix-vector product; the dot product is the cosine.
-    mutating func score(
-        vectors: UnsafePointer<Float>,
-        chunkIDs: [UUID],
-        sourceID: UUID,
-        order: (source: Int, firstRow: Int),
-        query: [Float]
-    ) {
-        let rowCount = chunkIDs.count
-        guard rowCount > 0 else { return }
-        let scores = [Float](unsafeUninitializedCapacity: rowCount) { buffer, initializedCount in
+    static func cosines(vectors: UnsafePointer<Float>, rowCount: Int, query: [Float]) -> [Float] {
+        guard rowCount > 0 else { return [] }
+        return [Float](unsafeUninitializedCapacity: rowCount) { buffer, initializedCount in
             vDSP_mmul(
                 vectors, 1,
                 query, 1,
@@ -745,6 +764,18 @@ private struct TopMatches {
             )
             initializedCount = rowCount
         }
+    }
+
+    /// Keeps the rows of a block whose cosines (`scores`, one per chunk) are
+    /// among the best seen so far.
+    mutating func consider(
+        _ scores: [Float],
+        chunkIDs: [UUID],
+        sourceID: UUID,
+        order: (source: Int, firstRow: Int)
+    ) {
+        let rowCount = min(chunkIDs.count, scores.count)
+        guard rowCount > 0 else { return }
         scores.withUnsafeBufferPointer { scores in
             var threshold = hits.count == limit ? hits[limit - 1].cosineSimilarity : -Float.infinity
             for row in 0..<rowCount where scores[row] >= threshold {

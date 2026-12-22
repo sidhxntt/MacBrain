@@ -384,6 +384,18 @@ struct RetrievalConfiguration: Sendable, Equatable {
     /// Graph expansion adds chunks that share any entity with a candidate,
     /// unordered (handoff 6.6). Off until the eval shows it helps.
     var graphExpansionEnabled: Bool
+    /// Federated candidate generation: when the sources in scope are of more
+    /// than one connector kind, each kind also gets its own meaning-based
+    /// list of `candidateLimit`, and each small kind its own keyword list,
+    /// fused beside the global lists. Over a large index the global lists
+    /// fill with long mail and folder chunks, and a note, reminder or
+    /// message that ranks first within its own kind falls out of both.
+    var federatedRetrievalEnabled: Bool
+    /// A connector kind gets its own keyword list when it holds at most this
+    /// share of the chunks in scope. A larger kind already fills the global
+    /// keyword list, and ranking it again on its own would cost as much as
+    /// the global search and only count its chunks twice.
+    var federatedKeywordKindShare: Double
 
     /// Chunks one document may contribute by default.
     static let standardMaximumEvidencePerDocument = 2
@@ -408,7 +420,9 @@ struct RetrievalConfiguration: Sendable, Equatable {
         confidentSemanticSimilarity: Double = 0.72,
         confidentLexicalCoverage: Double = 0.6,
         nearDuplicateContainment: Double = 0.8,
-        graphExpansionEnabled: Bool = false
+        graphExpansionEnabled: Bool = false,
+        federatedRetrievalEnabled: Bool = true,
+        federatedKeywordKindShare: Double = 0.10
     ) {
         self.candidateLimit = candidateLimit
         self.contextCharacterBudget = contextCharacterBudget
@@ -422,6 +436,8 @@ struct RetrievalConfiguration: Sendable, Equatable {
         self.confidentLexicalCoverage = confidentLexicalCoverage
         self.nearDuplicateContainment = nearDuplicateContainment
         self.graphExpansionEnabled = graphExpansionEnabled
+        self.federatedRetrievalEnabled = federatedRetrievalEnabled
+        self.federatedKeywordKindShare = federatedKeywordKindShare
     }
 
     static let standard = RetrievalConfiguration()

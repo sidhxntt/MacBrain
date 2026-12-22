@@ -964,6 +964,8 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
     /// (`documents(ids:)`, `messagesWrittenByMe(ids:)`). For tests that hold
     /// a question to reading only the documents it matched.
     private var structuredTextReadObserver: (@Sendable ([UUID]) -> Void)?
+    /// `sourceSizes()`, with the change counters it was read at.
+    private var cachedSourceSizes: (key: [Int], sizes: [UUID: SourceSize])?
 
     func observeStructuredTextReads(_ observer: (@Sendable ([UUID]) -> Void)?) {
         structuredTextReadObserver = observer
@@ -1064,6 +1066,127 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
         return matches
     }
 
+    /// Ranked keyword search kept apart per group of sources (connector
+    /// kinds): the best `limit` matches of each group, with the rule of
+    /// `searchLexicalChunks` (every term first, then any term when fewer
+    /// than `LexicalQuery.minimumAllTermsMatches` hold them all) applied
+    /// within each group. Scores are those of the global search, so they
+    /// compare with it. All groups are ranked in one pass over the search
+    /// index that scores only the chunks of the given sources, so this is
+    /// meant for groups that are small next to the index. A group with no
+    /// match is left out of the result.
+    func searchLexicalChunks(
+        matching query: String,
+        limit: Int,
+        groups: [String: Set<UUID>]
+    ) throws -> [String: [LexicalChunkMatch]] {
+        try ensureMigrated()
+        let groups = groups.filter { !$0.value.isEmpty }
+        let terms = LexicalQuery.terms(in: query)
+        guard !terms.isEmpty, limit > 0, !groups.isEmpty else { return [:] }
+        var result = try groupedLexicalChunkMatches(terms: terms, requiringAllTerms: true, limit: limit, groups: groups)
+        if terms.count > 1 {
+            let wanting = groups.filter { (result[$0.key]?.count ?? 0) < min(limit, LexicalQuery.minimumAllTermsMatches) }
+            if !wanting.isEmpty {
+                let partial = try groupedLexicalChunkMatches(terms: terms, requiringAllTerms: false, limit: limit, groups: wanting)
+                for (name, extra) in partial {
+                    var matches = result[name] ?? []
+                    let alreadyMatched = Set(matches.map(\.chunk.id))
+                    matches.append(contentsOf: extra.filter { !alreadyMatched.contains($0.chunk.id) }.prefix(limit - matches.count))
+                    result[name] = matches
+                }
+            }
+        }
+        return result.filter { !$0.value.isEmpty }
+    }
+
+    /// One pass of `searchLexicalChunks(matching:limit:groups:)` for one
+    /// match expression.
+    private func groupedLexicalChunkMatches(
+        terms: [String],
+        requiringAllTerms: Bool,
+        limit: Int,
+        groups: [String: Set<UUID>]
+    ) throws -> [String: [LexicalChunkMatch]] {
+        let expression = LexicalQuery.matchExpression(for: terms, requiringAllTerms: requiringAllTerms)
+        var groupOfSource: [UUID: String] = [:]
+        for (name, sourceIDs) in groups {
+            for sourceID in sourceIDs { groupOfSource[sourceID] = name }
+        }
+        let sourceBindings = groupOfSource.keys.sorted { $0.uuidString < $1.uuidString }.map { SQLiteValue.text($0.uuidString) }
+        guard !sourceBindings.isEmpty else { return [:] }
+        let score = connection.hasLexicalRankFunction
+            ? LexicalRankFunction.scoreExpression
+            : LexicalRankFunction.builtInScoreExpression
+        let placeholders = Array(repeating: "?", count: sourceBindings.count).joined(separator: ",")
+        // The permitted search rows are resolved once, as in
+        // `rankedSearchRows`, so only their matches are scored; each scored
+        // row is then tied to its source to be ranked within its group.
+        var rowsByGroup: [String: [(rowID: Int, score: Double)]] = [:]
+        for row in try connection.rows(
+            """
+            SELECT s.search_rowid AS search_rowid, s.lexical_score AS lexical_score, c.source_id AS source_id
+            FROM (
+                SELECT rowid AS search_rowid, \(score) AS lexical_score
+                FROM chunks_fts
+                WHERE chunks_fts MATCH ? AND +rowid IN (
+                    SELECT f.id
+                    FROM chunks c
+                    CROSS JOIN chunks_fts_content f ON f.c0 = c.id
+                    WHERE c.source_id IN (\(placeholders))
+                )
+            ) s
+            CROSS JOIN chunks_fts_content f ON f.id = s.search_rowid
+            CROSS JOIN chunks c ON c.id = f.c0
+            WHERE c.is_deleted = 0
+            """,
+            [.text(expression)] + sourceBindings
+        ) {
+            guard let name = groupOfSource[try row.uuid("source_id")] else { continue }
+            rowsByGroup[name, default: []].append((try row.integer("search_rowid"), try row.double("lexical_score")))
+        }
+        var result: [String: [LexicalChunkMatch]] = [:]
+        for (name, rows) in rowsByGroup {
+            let ranked = Array(rows.sorted { $0.score != $1.score ? $0.score > $1.score : $0.rowID < $1.rowID }.prefix(limit))
+            let bindings = (groups[name] ?? []).sorted { $0.uuidString < $1.uuidString }.map { SQLiteValue.text($0.uuidString) }
+            let chunksByRowID = try permittedChunks(searchRowIDs: ranked.map(\.rowID), sourceBindings: bindings)
+            result[name] = try lexicalMatches(
+                ranked: ranked,
+                chunksByRowID: chunksByRowID,
+                expression: expression,
+                termCount: terms.count,
+                requiringAllTerms: requiringAllTerms,
+                limit: limit
+            )
+        }
+        return result
+    }
+
+    /// The connector kind and live chunk count of every source, to size
+    /// searches kept apart per kind. Re-read once this connection has
+    /// written or another one has committed since the last read.
+    func sourceSizes() throws -> [UUID: SourceSize] {
+        try ensureMigrated()
+        let key = [
+            try connection.integer("SELECT total_changes()"),
+            try connection.integer("PRAGMA data_version")
+        ]
+        if let cachedSourceSizes, cachedSourceSizes.key == key { return cachedSourceSizes.sizes }
+        var counts: [UUID: Int] = [:]
+        for row in try connection.rows(
+            "SELECT source_id, COUNT(*) AS chunk_count FROM chunks WHERE is_deleted = 0 GROUP BY source_id"
+        ) {
+            counts[try row.uuid("source_id")] = try row.integer("chunk_count")
+        }
+        var sizes: [UUID: SourceSize] = [:]
+        for row in try connection.rows("SELECT id, kind FROM sources") {
+            let id = try row.uuid("id")
+            sizes[id] = SourceSize(kind: try row.text("kind"), chunkCount: counts[id] ?? 0)
+        }
+        cachedSourceSizes = (key, sizes)
+        return sizes
+    }
+
     /// Documents owning the best keyword matches, best first, with the same
     /// all-terms-then-any-term rule as `searchLexicalChunks`.
     func searchDocuments(
@@ -1111,6 +1234,26 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
             ranked = try rankedSearchRows(matching: expression, inSources: sourceBindings, limit: limit)
             chunksByRowID = try permittedChunks(searchRowIDs: ranked.map(\.rowID), sourceBindings: sourceBindings)
         }
+        return try lexicalMatches(
+            ranked: ranked,
+            chunksByRowID: chunksByRowID,
+            expression: expression,
+            termCount: terms.count,
+            requiringAllTerms: requiringAllTerms,
+            limit: limit
+        )
+    }
+
+    /// Keyword matches of ranked search rows whose chunks were loaded (and
+    /// so permitted), best first, with each kept row's column matches.
+    private func lexicalMatches(
+        ranked: [(rowID: Int, score: Double)],
+        chunksByRowID: [Int: StoredChunk],
+        expression: String,
+        termCount: Int,
+        requiringAllTerms: Bool,
+        limit: Int
+    ) throws -> [LexicalChunkMatch] {
         var kept = Array(ranked.filter { chunksByRowID[$0.rowID] != nil }.prefix(limit))
         guard !kept.isEmpty else { return [] }
         // Chunks of one document often tie, for example when only its title
@@ -1155,8 +1298,8 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
                 chunk: chunk,
                 bm25: max(0, row.score),
                 scorer: connection.hasLexicalRankFunction ? .bm25f : .builtInBM25,
-                queryTermCount: terms.count,
-                matchedAllTerms: requiringAllTerms || columns?.matchedTerms == terms.count,
+                queryTermCount: termCount,
+                matchedAllTerms: requiringAllTerms || columns?.matchedTerms == termCount,
                 columns: columns
             )
         }
@@ -1255,13 +1398,17 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
     func nearestChunkMatches(
         to query: EmbeddingQuery,
         limit: Int,
-        sourceIDs: Set<UUID>? = nil
+        sourceIDs: Set<UUID>? = nil,
+        groups: [UUID: String] = [:],
+        groupLimit: Int = 0
     ) async throws -> VectorSearchResult {
         try await nearestChunkMatches(
             to: query.vector,
             indexIdentifier: query.indexIdentifier,
             limit: limit,
-            sourceIDs: sourceIDs
+            sourceIDs: sourceIDs,
+            groups: groups,
+            groupLimit: groupLimit
         )
     }
 
@@ -1275,11 +1422,16 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
     /// `EmbeddingVectorIndex`, so this actor is free while it does. A failure
     /// inside the vector index is reported as `failed`, not thrown; only this
     /// database's own reads throw.
+    ///
+    /// With `groups` (source to group name) the same pass also returns the
+    /// `groupLimit` closest live chunks of each group (`groupMatches`).
     func nearestChunkMatches(
         to vector: [Float],
         indexIdentifier: String,
         limit: Int,
-        sourceIDs: Set<UUID>? = nil
+        sourceIDs: Set<UUID>? = nil,
+        groups: [UUID: String] = [:],
+        groupLimit: Int = 0
     ) async throws -> VectorSearchResult {
         try ensureMigrated()
         guard limit > 0, !vector.isEmpty, sourceIDs?.isEmpty != true else { return VectorSearchResult() }
@@ -1293,6 +1445,8 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
                 indexIdentifier: indexIdentifier,
                 sourceIDs: sourceIDs,
                 limit: limit + max(limit, 8),
+                groups: groups,
+                groupLimit: groupLimit > 0 ? groupLimit + max(groupLimit, 8) : 0,
                 from: self
             )
         } catch {
@@ -1301,12 +1455,22 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
         }
         // The chunk rows decide what is still live and still inside the
         // requested sources.
-        let chunks = try liveChunks(ids: search.hits.map(\.chunkID), sourceIDs: sourceIDs)
-        let matches = search.hits.compactMap { hit in
-            chunks[hit.chunkID].map { VectorChunkMatch(chunk: $0, cosineSimilarity: hit.cosineSimilarity) }
+        var hitIDs = Set(search.hits.map(\.chunkID))
+        var orderedIDs = search.hits.map(\.chunkID)
+        for hits in search.groupHits.values {
+            for hit in hits where hitIDs.insert(hit.chunkID).inserted {
+                orderedIDs.append(hit.chunkID)
+            }
+        }
+        let chunks = try liveChunks(ids: orderedIDs, sourceIDs: sourceIDs)
+        func live(_ hits: [VectorSearchHit], limit: Int) -> [VectorChunkMatch] {
+            Array(hits.compactMap { hit in
+                chunks[hit.chunkID].map { VectorChunkMatch(chunk: $0, cosineSimilarity: hit.cosineSimilarity) }
+            }.prefix(limit))
         }
         return VectorSearchResult(
-            matches: Array(matches.prefix(limit)),
+            matches: live(search.hits, limit: limit),
+            groupMatches: search.groupHits.mapValues { live($0, limit: groupLimit) }.filter { !$0.value.isEmpty },
             searchedSourceIDs: search.searchedSourceIDs,
             pendingSourceIDs: search.pendingSourceIDs,
             skippedSourceIDs: search.skippedSourceIDs
@@ -3488,4 +3652,10 @@ private extension StoredMessage {
                 .compactMap(UUID.init(uuidString:))
         )
     }
+}
+
+/// A source's connector kind and live chunk count (`NotchBrainDatabase.sourceSizes`).
+struct SourceSize: Equatable, Sendable {
+    let kind: String
+    let chunkCount: Int
 }

@@ -641,9 +641,10 @@ final class EvalScoringTests: XCTestCase {
 
         XCTAssertEqual(Set(object.keys), [
             "lexicalAccepted", "lexicalReason", "basis", "topicTieFailed", "followUp", "changedTopic",
-            "publicForm", "localWording", "allowsSemantic", "allowsStrictSemantic", "semanticAccepted",
+            "publicForm", "localWording", "allowsSemantic", "allowsStrictSemantic", "strictTierClause", "semanticAccepted",
             "semanticReason", "asksForUserRecord", "topCosine", "topLexicalCoverage", "semanticCoverageIncomplete",
         ])
+        XCTAssertEqual(object["strictTierClause"] as? String, "not-needed")
         XCTAssertEqual(object["lexicalReason"] as? String, gate.lexicalReason)
         XCTAssertEqual(object["topicTieFailed"] as? Bool, true)
         XCTAssertEqual(object["semanticAccepted"] as? Bool, false)

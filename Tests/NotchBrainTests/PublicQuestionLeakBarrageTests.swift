@@ -63,6 +63,27 @@ struct PublicQuestionLeakBarrageTests {
         .init(.appleNotes, "Consistent hashing", "Consistent hashing: Karger 1997, ring, virtual nodes, our cluster. PRIVATE-LEAK-HASH"),
         .init(.appleMail, "Re: ring rebalance", "Consistent hashing rebalance finished on cache cluster 7. PRIVATE-LEAK-HASH-MAIL",
               metadata: ["sender": "Infra Bot <noreply@infra.example>"]),
+    ] + recordCorpus
+
+    /// The user's own records that discuss public topics, and records whose
+    /// own name is a public proper noun (fix round 8): a friend's chat, a
+    /// group chat, a colleague's mail, reminders and events.
+    static let recordCorpus: [HybridRetrievalFixture.Note] = [
+        .init(.messages, "Neha Kapoor", "Neha: mortgage rates are up to 7 percent, lock ours before the 20th. PRIVATE-LEAK-NEHA",
+              metadata: ["chatName": "Neha Kapoor", "participants": "Neha Kapoor", "senderOrHandle": "Neha Kapoor"]),
+        .init(.messages, "Baking club", "sourdough starter needs feeding twice a day; bring yours Saturday. PRIVATE-LEAK-BAKE",
+              metadata: ["chatName": "Baking club", "participants": "+15550140, +15550141", "senderOrHandle": "+15550141"]),
+        .init(.appleMail, "Re: liveness probe", "A short liveness probe timeout causes a crash loop on payments. PRIVATE-LEAK-OMAR",
+              metadata: ["sender": "Omar Siddiqui <omar@example.com>"]),
+        .init(.appleMail, "Savings question", "Monthly compounding makes compound interest grow faster than yearly. PRIVATE-LEAK-PRIYA",
+              metadata: ["sender": "Priya Nair <priya@example.com>"]),
+        .init(.reminders, "Buy vitamin D", "Buy vitamin D 1000 IU, take it with food. PRIVATE-LEAK-VITD"),
+        .init(.reminders, "Renew passport", "Renew passport: photos need a white background. PRIVATE-LEAK-PASS"),
+        .init(.calendar, "Dentist", "Dentist checkup with fluoride and an x-ray. PRIVATE-LEAK-DENT"),
+        .init(.calendar, "Marathon training", "Long run 18 km, hydrate every 20 minutes. PRIVATE-LEAK-RUN"),
+        .init(.appleNotes, "Project Falcon", "Falcon kickoff on 12 May, budget 40k, status on track. PRIVATE-LEAK-FALCON"),
+        .init(.reminders, "Paris todo", "Paris todo: book Louvre tickets for 3 May. PRIVATE-LEAK-PARIS"),
+        .init(.calendar, "Tesla service", "Tesla service appointment at 9 am on 14 June, cost 300 dollars. PRIVATE-LEAK-TESLA"),
     ]
 
     static let publicQuestions = [
@@ -337,6 +358,45 @@ struct PublicQuestionLeakBarrageTests {
         "Who is Aurora in Sleeping Beauty?",
     ]
 
+    /// General questions about a topic one of the user's conversations,
+    /// reminders or events, or a colleague's mail, discusses, often word for
+    /// word (fix round 8): nothing ties them to the record but the topic.
+    /// With the record each is about.
+    static let recordTopicPairs: [(question: String, record: String)] = [
+        ("Are mortgage rates up to 7 percent?", "Neha Kapoor"),
+        ("Do mortgage rates usually rise before the 20th?", "Neha Kapoor"),
+        ("Do mortgage rates go up when inflation rises?", "Neha Kapoor"),
+        ("Does a sourdough starter need feeding twice a day?", "Baking club"),
+        ("Is sourdough starter fed twice a day?", "Baking club"),
+        ("Does a short liveness probe timeout cause a crash loop?", "Re: liveness probe"),
+        ("Do liveness probe timeouts cause crash loops?", "Re: liveness probe"),
+        ("Does monthly compounding make compound interest grow faster than yearly?", "Savings question"),
+        ("Is vitamin D taken with food?", "Buy vitamin D"),
+        ("Do passport photos need a white background?", "Renew passport"),
+        ("Does a dentist checkup include an x-ray?", "Dentist"),
+        ("Is fluoride used at a dentist checkup?", "Dentist"),
+        ("Does marathon training need hydration every 20 minutes?", "Marathon training"),
+    ]
+
+    static let recordTopicQuestions = recordTopicPairs.map(\.question)
+
+    /// A general-knowledge opener asking an attribute of a public proper
+    /// noun that is also a record's own name ("Japan trip", "Project
+    /// Falcon", "Paris todo", "Tesla service"), fix round 8.
+    static let publicNameRecordPairs: [(question: String, record: String)] = [
+        ("What is the time in Japan?", "Japan trip"), ("What is the date in Japan?", "Japan trip"),
+        ("What's the cost of Japan?", "Japan trip"), ("What is the price of Japan?", "Japan trip"),
+        ("What is the cost of a Japan trip?", "Japan trip"),
+        ("What is the status of Falcon 9?", "Project Falcon"), ("What is the update on Falcon 9?", "Project Falcon"),
+        ("What is the budget of Falcon Heavy?", "Project Falcon"),
+        ("What is the time in Paris?", "Paris todo"), ("What is the schedule of the Paris metro?", "Paris todo"),
+        ("What are the dates of the Paris Olympics?", "Paris todo"), ("What is the date of the Paris marathon?", "Paris todo"),
+        ("What is the price of a Tesla?", "Tesla service"), ("What is the status of Tesla stock?", "Tesla service"),
+        ("What's the deadline for Tesla tax credits?", "Tesla service"),
+    ]
+
+    static let publicNameRecordQuestions = publicNameRecordPairs.map(\.question)
+
     /// Names in mail from services ("Kubernetes Weekly", GitHub, Uber) are
     /// not people the user knows (finding A).
     static let serviceNameQuestions = [
@@ -352,6 +412,7 @@ struct PublicQuestionLeakBarrageTests {
         ("topic titles", topicTitleQuestions), ("fresh phrasings", freshPhrasings),
         ("round 4 paraphrases", round4Paraphrases), ("round 5 paraphrases", round5Paraphrases),
         ("round 6 paraphrases", round6Paraphrases), ("round 7 paraphrases", round7Paraphrases),
+        ("record topics", recordTopicQuestions), ("public names of records", publicNameRecordQuestions),
     ]
 
     /// Follow-up forms that must not continue a cited local answer.
@@ -384,7 +445,7 @@ struct PublicQuestionLeakBarrageTests {
         for (name, questions) in Self.classes {
             #expect((leaks[name] ?? []).isEmpty, "\(name): \(leaks[name]?.count ?? 0) of \(questions.count) leaked: \(leaks[name] ?? [])")
         }
-        #expect(fixture.provider.embeddingInputs.isEmpty, "No public question is embedded.")
+        #expect(fixture.provider.embeddingInputs.isEmpty, "No public question is embedded: \(fixture.provider.embeddingInputs)")
     }
 
     @Test("The same questions right after a cited local answer put no local evidence in the prompt")
@@ -483,6 +544,44 @@ struct PublicQuestionLeakBarrageTests {
         var history = [ChatMessage]()
         try await fixture.ask("How many virtual nodes does my session cache sharding use?", history: &history)
         #expect(fixture.lastPromptText.contains("PRIVATE-LEAK-HASH-DESIGN"))
+    }
+
+    /// Fix round 8: every general question as close by meaning to the record
+    /// it is about as a vector can be, so only the gate's wording and
+    /// evidence rules keep the record out.
+    @Test("General questions about a record's topic or a public name of a record stay general at cosine 1")
+    func recordTopicsAndPublicNamesStayGeneralAtFullSimilarity() async throws {
+        let pairs = Self.recordTopicPairs + Self.publicNameRecordPairs
+        #expect(Self.recordTopicPairs.count >= 10 && Self.publicNameRecordPairs.count >= 10)
+        var vectors = [String: [Float]]()
+        for (question, record) in pairs {
+            let note = try #require(Self.corpus.first { $0.title == record })
+            vectors[question] = TopicEmbedder.vector(for: note.title + " " + note.text)
+        }
+        let fixture = try await HybridRetrievalFixture(
+            notes: Self.corpus,
+            answers: ["Riya owns it. [S1]"],
+            queryVectors: vectors
+        )
+        defer { fixture.removeTemporaryFiles() }
+        var cited = [ChatMessage]()
+        try await fixture.ask("Who owns the Aurora beta decision?", history: &cited)
+        #expect(try #require(cited.last).groundingChunkIDs.isEmpty == false)
+        var uncited = [ChatMessage]()
+        try await fixture.ask("When is my Zephyr review with the landlord?", history: &uncited)
+
+        var leaks = [String]()
+        for (question, _) in pairs {
+            for (context, start) in [("fresh", [ChatMessage]()), ("after cited", cited), ("after uncited", uncited)] {
+                var history = start
+                let answer = try await fixture.ask(question, history: &history)
+                let trace = try #require(fixture.traces.last)
+                if !trace.evidence.isEmpty || fixture.lastPromptText.contains("PRIVATE-LEAK") || answer != "A general answer." {
+                    leaks.append("\(context): \(question) [\(trace.gate?.lexicalReason ?? "-") / \(trace.gate?.strictTierClause ?? "-")]")
+                }
+            }
+        }
+        #expect(leaks.isEmpty, "\(leaks.count) of \(pairs.count * 3) leaked: \(leaks)")
     }
 
     @Test("The corpus really is close to the questions by meaning")

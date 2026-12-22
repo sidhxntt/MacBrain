@@ -888,8 +888,8 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
     /// `interval`, newest first. A document's date is the first of
     /// `metadataDateKeys` it holds as a UTC instant (an event's start, a
     /// mail's sent date, a conversation's day, a reminder's due date, a
-    /// note's modification), or else when it was last modified or created.
-    /// For a question bounded by a date of the user's time whose words no
+    /// note's modification). A document holding none is not dated: when it
+    /// was indexed or modified is never its date. For a question bounded by a date of the user's time whose words no
     /// chunk shares ("What did we discuss last Tuesday?").
     func firstChunkIDsOfDocuments(
         sourceIDs: Set<UUID>,
@@ -906,7 +906,7 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
         let placeholders = Array(repeating: "?", count: orderedSourceIDs.count).joined(separator: ",")
         // Instants are ISO 8601 UTC text, which sorts as time does.
         let keyed = metadataDateKeys.map { "NULLIF(json_extract(CAST(d.metadata AS TEXT), '$.\($0)'), '')" }
-        let instant = keyed.isEmpty ? "NULL" : "COALESCE(\(keyed.joined(separator: ", ")))"
+        let instant = keyed.isEmpty ? "NULL" : keyed.count == 1 ? keyed[0] : "COALESCE(\(keyed.joined(separator: ", ")))"
         // A bare column next to MIN() comes from the row holding the minimum
         // (SQLite): the document's first chunk.
         let rows = try connection.rows(
@@ -914,15 +914,12 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
             SELECT id FROM (
                 SELECT c.id AS id, MIN(c.start_offset) AS first_offset, d.sort_key AS sort_key, d.external_id AS external_id
                 FROM (
-                    SELECT id, external_id, \(instant) AS instant,
-                           COALESCE(modified_at, created_at) AS fallback_time,
-                           COALESCE(\(instant), strftime('%Y-%m-%dT%H:%M:%SZ', COALESCE(modified_at, created_at), 'unixepoch'), '') AS sort_key
+                    SELECT id, external_id, \(instant) AS instant, \(instant) AS sort_key
                     FROM documents d
                     WHERE d.is_deleted = 0 AND d.source_id IN (\(placeholders))
                 ) d
                 JOIN chunks c ON c.document_id = d.id AND c.is_deleted = 0
-                WHERE (d.instant IS NOT NULL AND d.instant >= ? AND d.instant < ?)
-                   OR (d.instant IS NULL AND d.fallback_time >= ? AND d.fallback_time < ?)
+                WHERE d.instant IS NOT NULL AND d.instant >= ? AND d.instant < ?
                 GROUP BY d.id
             )
             ORDER BY sort_key DESC, external_id ASC
@@ -931,8 +928,6 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
             orderedSourceIDs.map { .text($0.uuidString) } + [
                 .text(ConnectorMetadataDate.instantString(interval.start)),
                 .text(ConnectorMetadataDate.instantString(interval.end)),
-                .double(interval.start.timeIntervalSince1970),
-                .double(interval.end.timeIntervalSince1970),
                 .integer(limit),
             ]
         )

@@ -20,8 +20,8 @@ struct Round7RecallTests {
     typealias Note = HybridRetrievalFixture.Note
 
     static let corpus: [Note] = [
-        .init(.messages, "Release crew", "version bump to 2.4 goes out Friday after QA signs off. PRIV-BUMP",
-              metadata: ["chatName": "Release crew", "participants": "+15550100, +15550101", "senderOrHandle": "+15550101"]),
+        .init(.messages, "Mobile crew", "version bump to 2.4 goes out Friday after QA signs off. PRIV-BUMP",
+              metadata: ["chatName": "Mobile crew", "participants": "+15550100, +15550101", "senderOrHandle": "+15550101"]),
         .init(.reminders, "Gateway todo", "Gateway todo: rotate the TLS cert and update the load balancer rules. PRIV-GATEWAY"),
         .init(.appleNotes, "Garden plan", "Garden plan: planting tomatoes and basil in April, compost delivery on the 3rd. PRIV-GARDEN"),
         .init(.appleNotes, "Zephyr budget", "The Zephyr project budget is 40k for the quarter, owner Meera, due on 30 June. PRIV-ZEPHYR"),
@@ -47,19 +47,23 @@ struct Round7RecallTests {
     // MARK: FIX 1
 
     /// No personal wording, no life noun, no anchor the keyword gate knows:
-    /// one candidate covers most of the question, and its meaning matches
-    /// (the question vector is the record's).
+    /// a lookup one keyword candidate is tied to as the user's record (fix
+    /// round 8: its chat's name, its title, its person, typed in lowercase),
+    /// and its meaning matches (the question vector is the record's).
+    /// Round 7 accepted any lookup a candidate covered by keyword; the
+    /// untied ones ("Which version is the bump going to?") are no longer
+    /// read: a general question can cover a chat line as well.
     static let coveredLookups: [(question: String, title: String, marker: String)] = [
-        ("Which version is the bump going to?", "Release crew", "PRIV-BUMP"),
-        ("Bump to 2.4 goes out when?", "Release crew", "PRIV-BUMP"),
-        ("Does the bump go out after sign off?", "Release crew", "PRIV-BUMP"),
-        ("Which rules need an update on the load balancer?", "Gateway todo", "PRIV-GATEWAY"),
-        ("Is the villa booked for check-in on the 14th?", "Arjun Rao", "PRIV-ARJUN"),
+        ("Which version is the mobile crew bump going to?", "Mobile crew", "PRIV-BUMP"),
+        ("When does the mobile crew bump go out?", "Mobile crew", "PRIV-BUMP"),
+        ("Does the mobile crew bump go out after sign off?", "Mobile crew", "PRIV-BUMP"),
+        ("Which rules need an update on the gateway todo?", "Gateway todo", "PRIV-GATEWAY"),
+        ("is the villa arjun booked near baga?", "Arjun Rao", "PRIV-ARJUN"),
         ("Is the villa near the beach?", "Arjun Rao", "PRIV-ARJUN"),
         ("Which adapter does the projector for the talk need?", "Re: projector", "PRIV-PROJ"),
         ("What does the projector need besides the adapter?", "Re: projector", "PRIV-PROJ"),
-        ("Does the talk need a long cable?", "Re: projector", "PRIV-PROJ"),
-        ("What needs an adapter for the talk?", "Re: projector", "PRIV-PROJ"),
+        ("Does the talk need a long cable, per lina?", "Re: projector", "PRIV-PROJ"),
+        ("What needs an adapter for the talk lina mentioned?", "Re: projector", "PRIV-PROJ"),
     ]
 
     // MARK: FIX 2
@@ -130,16 +134,16 @@ struct Round7RecallTests {
     /// the strict tier may check, and its answer cited nothing (its question
     /// vector is far from every record).
     static let followUps: [(first: String, followUp: String, marker: String)] = [
-        ("Which version is the bump going to?", "And when does it go out?", "PRIV-BUMP"),
-        ("Bump to 2.4 goes out when?", "Who signs it off?", "PRIV-BUMP"),
-        ("Does the bump go out after sign off?", "What about the version?", "PRIV-BUMP"),
-        ("Which rules need an update on the load balancer?", "What about the cert?", "PRIV-GATEWAY"),
-        ("Is the villa booked for check-in on the 14th?", "What about the wifi?", "PRIV-ARJUN"),
-        ("Is the villa booked for check-in on the 14th?", "Where is it?", "PRIV-ARJUN"),
+        ("Which version is the mobile crew bump going to?", "And when does it go out?", "PRIV-BUMP"),
+        ("When does the mobile crew bump go out?", "Who signs it off?", "PRIV-BUMP"),
+        ("Does the mobile crew bump go out after sign off?", "What about the version?", "PRIV-BUMP"),
+        ("Which rules need an update on the gateway todo?", "What about the cert?", "PRIV-GATEWAY"),
+        ("is the villa arjun booked near baga?", "What about the wifi?", "PRIV-ARJUN"),
+        ("is the villa arjun booked near baga?", "Where is it?", "PRIV-ARJUN"),
         ("Which adapter does the projector for the talk need?", "And the cable?", "PRIV-PROJ"),
         ("What does the projector need besides the adapter?", "How long is it?", "PRIV-PROJ"),
-        ("Does the talk need a long cable?", "What about an adapter?", "PRIV-PROJ"),
-        ("What needs an adapter for the talk?", "Which one?", "PRIV-PROJ"),
+        ("Does the talk need a long cable, per lina?", "What about an adapter?", "PRIV-PROJ"),
+        ("What needs an adapter for the talk lina mentioned?", "Which one?", "PRIV-PROJ"),
     ]
 
     /// General questions in the same shapes: none may read a record.
@@ -179,9 +183,14 @@ struct Round7RecallTests {
         #expect(missed.isEmpty, "\(missed.count) of \(Self.coveredLookups.count) missed: \(missed)")
     }
 
+    /// A record's own name inside an opener opens only the strict meaning
+    /// tier (fix round 8), so its question vector is the record's here.
     @Test("Ten records or people named inside a general-knowledge opener are read")
     func ownThingsInsidePublicOpenersAreRead() async throws {
-        try await expectFound(Self.ownThingsInPublicOpeners)
+        let vectors = Dictionary(uniqueKeysWithValues: Self.ownThingsInPublicOpeners.map { question, marker in
+            (question, Self.vector(of: Self.title(of: marker)))
+        })
+        try await expectFound(Self.ownThingsInPublicOpeners, queryVectors: vectors)
     }
 
     @Test("Ten questions bounded by a date of the user's time read the records of that range")
@@ -192,7 +201,15 @@ struct Round7RecallTests {
         for item in Self.datedQuestions {
             try await fixture.ask(item.question)
             let prompt = fixture.lastPromptText
-            if !prompt.contains(item.marker) || item.notMarker.map(prompt.contains) == true {
+            // Keyword evidence the gate accepted is never dropped for a date
+            // (fix round 8): the record of the range comes first instead.
+            let keepsAccepted = fixture.traces.last?.gate?.basis == "keyword"
+            let wrong = item.notMarker.map { notMarker in
+                guard let other = prompt.range(of: notMarker) else { return false }
+                guard keepsAccepted, let found = prompt.range(of: item.marker) else { return true }
+                return other.lowerBound < found.lowerBound
+            } ?? false
+            if !prompt.contains(item.marker) || wrong {
                 let gate = fixture.traces.last?.gate
                 missed.append("\(item.question) [\(gate?.lexicalReason ?? "-") / \(gate?.basis ?? "-") / \(fixture.traces.last?.route ?? "")]")
             }
@@ -217,10 +234,14 @@ struct Round7RecallTests {
         let fixture = try await HybridRetrievalFixture(notes: Self.corpus, queryVectors: vectors)
         defer { fixture.removeTemporaryFiles() }
         var missed = [String]()
+        // A parent that names its chat by title is now accepted by keyword
+        // and cites (fix round 8); the rest are read only by the strict
+        // tier, and cite nothing.
+        var uncitedParents = 0
         for item in Self.followUps {
             var history = [ChatMessage]()
             try await fixture.ask(item.first, history: &history)
-            #expect(try #require(history.last).groundingChunkIDs.isEmpty, "\(item.first)")
+            if try #require(history.last).groundingChunkIDs.isEmpty { uncitedParents += 1 }
             try await fixture.ask(item.followUp, history: &history)
             if !fixture.lastPromptText.contains(item.marker) {
                 let gate = fixture.traces.last?.gate
@@ -228,6 +249,7 @@ struct Round7RecallTests {
             }
         }
         #expect(missed.isEmpty, "\(missed.count) of \(Self.followUps.count) missed: \(missed)")
+        #expect(uncitedParents >= 4, "\(uncitedParents) parents cited nothing")
     }
 
     @Test("General questions in the same shapes stay general, fresh, after a cited answer and after one that found nothing")
@@ -266,8 +288,8 @@ struct Round7RecallTests {
         corpus.first { $0.text.contains(marker) }!.title
     }
 
-    private func expectFound(_ items: [(String, String)]) async throws {
-        let fixture = try await HybridRetrievalFixture(notes: Self.corpus)
+    private func expectFound(_ items: [(String, String)], queryVectors: [String: [Float]] = [:]) async throws {
+        let fixture = try await HybridRetrievalFixture(notes: Self.corpus, queryVectors: queryVectors)
         defer { fixture.removeTemporaryFiles() }
         var missed = [String]()
         for (question, marker) in items {

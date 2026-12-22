@@ -171,6 +171,8 @@ struct EvalGateReason: Codable, Equatable, Sendable {
     let localWording: Bool
     let allowsSemantic: Bool
     let allowsStrictSemantic: Bool
+    /// The strict tier's fixed clause code (`RetrievalGateTrace.strictTierClause`).
+    let strictTierClause: String
     let semanticAccepted: Bool?
     let semanticReason: String?
     let asksForUserRecord: Bool
@@ -191,6 +193,7 @@ struct EvalGateReason: Codable, Equatable, Sendable {
         try container.encode(localWording, forKey: .localWording)
         try container.encode(allowsSemantic, forKey: .allowsSemantic)
         try container.encode(allowsStrictSemantic, forKey: .allowsStrictSemantic)
+        try container.encode(strictTierClause, forKey: .strictTierClause)
         try container.encode(semanticAccepted, forKey: .semanticAccepted)
         try container.encode(semanticReason, forKey: .semanticReason)
         try container.encode(asksForUserRecord, forKey: .asksForUserRecord)
@@ -201,7 +204,7 @@ struct EvalGateReason: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case lexicalAccepted, lexicalReason, basis, topicTieFailed, followUp, changedTopic, publicForm
-        case localWording, allowsSemantic, allowsStrictSemantic, semanticAccepted, semanticReason
+        case localWording, allowsSemantic, allowsStrictSemantic, strictTierClause, semanticAccepted, semanticReason
         case asksForUserRecord, topCosine, topLexicalCoverage, semanticCoverageIncomplete
     }
 
@@ -216,6 +219,7 @@ struct EvalGateReason: Codable, Equatable, Sendable {
         localWording = gate.localWording
         allowsSemantic = gate.allowsSemantic
         allowsStrictSemantic = gate.allowsStrictSemantic
+        strictTierClause = gate.strictTierClause
         semanticAccepted = gate.semanticAccepted
         semanticReason = gate.semanticReason
         asksForUserRecord = gate.asksForUserRecord

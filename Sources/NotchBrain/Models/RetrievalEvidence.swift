@@ -58,19 +58,38 @@ struct RetrievalEvidence: Codable, Equatable, Identifiable, Sendable {
 }
 
 extension RetrievalEvidence {
-    /// Metadata instants that date a record, in the order they are tried: an
-    /// event's start, a mail's sent date, a conversation's day, a reminder's
-    /// due date, a note's modification (as the typed connector queries
-    /// read them).
-    static let documentDateKeys = ["start", "sentDate", "date", "due", "modified"]
-
-    /// When the record is dated: the first of `documentDateKeys` it holds
-    /// as an instant, or else when it was last modified or created.
-    var documentDate: Date? {
-        for key in Self.documentDateKeys {
-            if let value = metadata[key], let date = ConnectorMetadataDate.instant(value) { return date }
+    /// The metadata key a kind's own connector dates its records by (as the
+    /// typed connector queries read them): when the event starts, the mail
+    /// was sent, the conversation's day, the reminder is due, the note was
+    /// last edited. `nil` for a kind whose records carry no date of their
+    /// own.
+    static func ownDateKey(of kind: SourceConnectorKind) -> String? {
+        switch kind {
+        case .calendar: "start"
+        case .appleMail: "sentDate"
+        case .messages: "date"
+        case .reminders: "due"
+        case .appleNotes: "modified"
+        default: nil
         }
-        return sourceDate
+    }
+
+    /// Kinds whose own date is only when the record was last edited (a
+    /// note): it says when something was written, not when it happened.
+    static let editDatedKinds: Set<SourceConnectorKind> = [.appleNotes]
+
+    /// When the record is dated by its connector's own key
+    /// (`ownDateKey(of:)`). Never when the document was modified or
+    /// created: a reminder with no due date has no date.
+    var documentDate: Date? {
+        guard let kind = SourceConnectorKind(rawValue: sourceType), let key = Self.ownDateKey(of: kind),
+              let value = metadata[key] else { return nil }
+        return ConnectorMetadataDate.instant(value)
+    }
+
+    /// Whether the record's date is only an edit time (`editDatedKinds`).
+    var isEditDated: Bool {
+        SourceConnectorKind(rawValue: sourceType).map(Self.editDatedKinds.contains) ?? false
     }
 }
 
@@ -338,6 +357,13 @@ struct RetrievalConfiguration: Sendable, Equatable {
     /// words. At the same-fact level of the fixtures (0.82 same fact, 0.70
     /// paraphrase), so a paraphrase of a broad topic never passes.
     var strictSemanticAcceptanceThreshold: Double
+    /// How much closer in meaning than every note named after a topic or
+    /// newsletter a record must be for the strict tier to read it for a
+    /// lookup tied to it (`EvidenceAcceptancePolicy.evaluateStrictSemantic`):
+    /// a question whose nearest source is a note about its topic is about
+    /// the topic. Small, since it only has to break ties; to be re-tuned
+    /// from the cosines the eval records.
+    var strictTopicMargin: Double
     /// Evidence is "sufficient" (not low confidence) when a selected chunk
     /// reaches this cosine, or when keyword search matched it strongly
     /// (`confidentLexicalCoverage`).
@@ -373,6 +399,7 @@ struct RetrievalConfiguration: Sendable, Equatable {
         semanticCandidateFloor: Double = 0.45,
         semanticAcceptanceThreshold: Double = 0.60,
         strictSemanticAcceptanceThreshold: Double = 0.70,
+        strictTopicMargin: Double = 0.02,
         confidentSemanticSimilarity: Double = 0.72,
         confidentLexicalCoverage: Double = 0.6,
         nearDuplicateContainment: Double = 0.8,
@@ -384,6 +411,7 @@ struct RetrievalConfiguration: Sendable, Equatable {
         self.fusionRankConstant = fusionRankConstant
         self.semanticCandidateFloor = semanticCandidateFloor
         self.strictSemanticAcceptanceThreshold = strictSemanticAcceptanceThreshold
+        self.strictTopicMargin = strictTopicMargin
         self.semanticAcceptanceThreshold = semanticAcceptanceThreshold
         self.confidentSemanticSimilarity = confidentSemanticSimilarity
         self.confidentLexicalCoverage = confidentLexicalCoverage

@@ -68,7 +68,11 @@ struct EvidenceAcceptance: Equatable, Sendable {
 ///   life ("When does the landlord want the deposit?") is local; by meaning
 ///   it is accepted only at the stricter
 ///   `strictSemanticAcceptanceThreshold`, from a chunk holding one of its
-///   distinctive words (`evaluateStrictSemantic`).
+///   distinctive words (`evaluateStrictSemantic`). So is any other lookup
+///   tied to one of the user's records by more than a shared topic word
+///   (its person, its title, its date: `tiesToRecord`), from that record
+///   only, and only when no note named after a topic or newsletter is as
+///   close (`strictTier`).
 /// - Hinglish wording is read as its English translation
 ///   (`HinglishWording`), and a date of the user's own time that bounds a
 ///   record or event counts as personal wording
@@ -105,7 +109,7 @@ struct EvidenceAcceptancePolicy: Sendable {
                 basis: .identifier
             )
         }
-        let form = QuestionForm(prompt)
+        let form = questionForm(prompt, evidence: lexical.evidence)
         let anchor = LocalAnchor(form: form, evidence: lexical.evidence)
         let overlap = overlapPrompt ?? prompt
         // "When is printer ink due?", "What's on the packing list?", "What
@@ -122,9 +126,14 @@ struct EvidenceAcceptancePolicy: Sendable {
         let writesAboutLocalMaterial = form.writesAboutSomething && !changedTopic
             && (anchor.person || (form.worksOnARecord && anchor.namesWholeRecordTitle) || form.mentionsUserLife)
         // "Who is the landlord's contact?", "What is the rent?", "Explain the
-        // lease": the thing asked about is a role or record of the user's life.
+        // lease", "What is the update from Arjun?": the thing asked about is
+        // a role or record of the user's life, or a person the user knows.
+        // A record's own name inside such an opener ("What's the status of
+        // Zephyr?") opens only the strict meaning tier
+        // (`strictTier(prompt:scope:lexical:changedTopic:)`): "Falcon" and
+        // "Japan" are public names too.
         let asksAboutUserLife = form.isPublic && !changedTopic
-            && (form.namesUserLifeAsSubject || anchor.namesConversationTopic || anchor.namesOwnThingInPublicForm)
+            && (form.namesUserLifeAsSubject || anchor.namesConversationTopic || anchor.namesKnownPersonInPublicForm)
         if form.isPublic, !writesAboutLocalMaterial, !asksAboutUserLife {
             if anchor.contactAnswer != nil {
                 return EvidenceAcceptance(accepted: true, reason: "question names a known contact", basis: .keyword)
@@ -250,12 +259,24 @@ struct EvidenceAcceptancePolicy: Sendable {
         // record only under the rules below.
         let restricted = !form.isLocalWording || changedTopic
         guard restricted else { return true }
+        // "What is the time in Paris?" over a reminder "Paris todo", "What
+        // is the price of a Tesla?" over an event "Tesla service": the
+        // title's word names a public thing of the same name.
+        let kindWords = LocalAnchor.titleKindWords
+        if subject.contains(where: { !kindWords.contains($0) && !LocalAnchor.usesOwnNameAsRecord($0, in: form.tokens, item: top) }) {
+            return false
+        }
         // "What is a gateway?", "Define standup" over a reminder titled
         // "Gateway todo" or an event "Standup": a definition, with no
         // determiner pointing at the user's record, of the title's words.
+        // "What does vitamin D do?" over "Buy vitamin D": the same, whatever
+        // function words or letters of the title the definition holds.
         if let opener = Self.publicKnowledgeOpener(in: form.tokens.joined(separator: " ")) {
             let tail = form.tokens.dropFirst(opener.split(separator: " ").count)
-            if tail.allSatisfy({ ["a", "an"].contains($0) || isSubjectWord($0) }) { return false }
+            if tail.allSatisfy({ word in
+                ["a", "an"].contains(word) || isSubjectWord(word) || titleWords.contains(word)
+                    || (FollowUpResolver.functionWords.contains(word) && !Self.definiteDeterminers.contains(word))
+            }) { return false }
         }
         if shortTitled { return true }
         if form.tokens.contains(where: { Self.recordNouns.contains($0) && inTitle($0) }) { return true }
@@ -359,18 +380,69 @@ struct EvidenceAcceptancePolicy: Sendable {
     /// (`QuestionForm.refersToUserTime`): "last Tuesday" in "What did we
     /// discuss last Tuesday?". `nil` for any other question, "What happened
     /// to interest rates last month?" included.
-    func userTimeRange(of prompt: String) -> DatePhraseRange? {
-        let form = QuestionForm(prompt)
+    func userTimeRange(of prompt: String, evidence: [RetrievalEvidence] = []) -> DatePhraseRange? {
+        let form = questionForm(prompt, evidence: evidence)
         guard form.refersToUserTime else { return nil }
-        return DatePhraseResolver().bestMatch(in: form.tokens.joined(separator: " "), preferring: .past)?.range
+        return Self.dateRange(of: form)
+    }
+
+    /// The question's form, with a date that bounds something about a
+    /// topic (`QuestionForm.userTimeNeedsRecord`) read as the user's time
+    /// when one of the user's own records dated in that range holds the
+    /// topic ("What happened with the firmware freeze last Tuesday?" over
+    /// a chat of that Tuesday about it). A newsletter, a service's mail or
+    /// a note edited then does not count.
+    func questionForm(_ prompt: String, evidence: [RetrievalEvidence]) -> QuestionForm {
+        let form = QuestionForm(prompt)
+        guard form.userTimeNeedsRecord, let range = Self.dateRange(of: form) else { return form }
+        let topic = topicWords(of: form)
+        guard !topic.isEmpty else { return form }
+        let confirmed = evidence.contains { item in
+            isDatedRecordOfTheUser(item, form: form) && item.documentDate.map(range.contains) == true
+                && !distinctiveWords(in: Self.text(of: item)).isDisjoint(with: topic)
+        }
+        return confirmed ? form.confirmingUserTime() : form
+    }
+
+    private static func dateRange(of form: QuestionForm) -> DatePhraseRange? {
+        DatePhraseResolver().bestMatch(in: form.tokens.joined(separator: " "), preferring: .past)?.range
+    }
+
+    /// A record the user's own life dates: a conversation, event, reminder
+    /// or a person's mail; a note (dated only by its edits) only when the
+    /// question asks about notes.
+    private func isDatedRecordOfTheUser(_ item: RetrievalEvidence, form: QuestionForm) -> Bool {
+        if item.isEditDated { return Self.namesEditDatedRecords(form) }
+        if item.sourceType == SourceConnectorKind.appleMail.rawValue { return LocalAnchor.isFromAPerson(item) }
+        return true
+    }
+
+    /// "What did I note yesterday?", "Which notes did I write last week?":
+    /// the question is about what was written, so an edit date dates it.
+    static func namesEditDatedRecords(_ form: QuestionForm) -> Bool {
+        form.tokens.contains(where: editRecordWords.contains)
+    }
+
+    private static let editRecordWords: Set<String> = [
+        "note", "notes", "noted", "wrote", "written", "write", "jot", "jotted", "edited", "edit",
+    ]
+
+    /// The question's distinctive words besides its dates and the words
+    /// that only ask for a record or event ("discuss", "say", "meeting").
+    private func topicWords(of form: QuestionForm) -> Set<String> {
+        let dateWords = Set(DatePhraseResolver().allMatches(in: form.tokens.joined(separator: " "), preferring: .past)
+            .flatMap { SourceVocabulary.normalize($0.phrase).tokens })
+        return distinctiveWords(in: form.tokens.filter { word in
+            !dateWords.contains(word) && !FollowUpResolver.timeWords.contains(word) && !QuestionForm.isDateCueWord(word)
+        }.joined(separator: " "))
     }
 
     /// The candidates dated inside `range` (`RetrievalEvidence.documentDate`)
-    /// that hold one of the question's topic words: its distinctive words
-    /// besides the date and the words that only ask for a record or event
-    /// ("discuss", "say", "meeting"). A question that is only its date
-    /// ("What did we discuss last Tuesday?") keeps every dated candidate,
-    /// unless `requiresTopic`.
+    /// that hold one of the question's topic words (`topicWords(of:)`). A
+    /// question that is only its date ("What did we discuss last
+    /// Tuesday?") keeps every dated candidate, unless `requiresTopic`. A
+    /// note is dated by its edits, so it counts only in a question about
+    /// notes.
     func keepingDated(
         _ result: EvidenceSearchResult,
         in range: DatePhraseRange,
@@ -378,17 +450,53 @@ struct EvidenceAcceptancePolicy: Sendable {
         requiresTopic: Bool = false
     ) -> EvidenceSearchResult {
         let form = QuestionForm(prompt)
-        let dateWords = Set(DatePhraseResolver().allMatches(in: form.tokens.joined(separator: " "), preferring: .past)
-            .flatMap { SourceVocabulary.normalize($0.phrase).tokens })
-        let topic = distinctiveWords(in: form.tokens.filter { word in
-            !dateWords.contains(word) && !FollowUpResolver.timeWords.contains(word) && !QuestionForm.isDateCueWord(word)
-        }.joined(separator: " "))
+        let topic = topicWords(of: form)
         guard !(requiresTopic && topic.isEmpty) else { return result.replacing(evidence: []) }
         let kept = result.evidence.filter { item in
-            guard item.documentDate.map(range.contains) ?? false else { return false }
+            guard isInRange(item, range, form: form) else { return false }
             return topic.isEmpty || !distinctiveWords(in: Self.text(of: item)).isDisjoint(with: topic)
         }
         return result.replacing(evidence: kept.enumerated().map { index, item in item.withCitationID("S\(index + 1)") })
+    }
+
+    private func isInRange(_ item: RetrievalEvidence, _ range: DatePhraseRange, form: QuestionForm) -> Bool {
+        guard !item.isEditDated || Self.namesEditDatedRecords(form) else { return false }
+        return item.documentDate.map(range.contains) ?? false
+    }
+
+    /// What a hybrid search adds to keyword evidence the gate accepted for a
+    /// question bounded by the user's time: every accepted keyword chunk
+    /// stays, whatever its date, and meaning adds only chunks dated inside
+    /// `range` that hold the question's topic (`keepingDated`). The dated
+    /// ones come first (`puttingDatedFirst`).
+    func enrichingWithinDates(
+        _ hybrid: EvidenceSearchResult,
+        accepted: EvidenceSearchResult,
+        in range: DatePhraseRange,
+        prompt: String
+    ) -> EvidenceSearchResult {
+        let acceptedIDs = Set(accepted.evidence.map(\.chunkID))
+        let datedIDs = Set(keepingDated(hybrid, in: range, prompt: prompt).evidence.map(\.chunkID))
+        let kept = hybrid.evidence.filter { acceptedIDs.contains($0.chunkID) || datedIDs.contains($0.chunkID) }
+        let result = kept.count == hybrid.evidence.count
+            ? hybrid
+            : hybrid.replacing(evidence: kept.enumerated().map { index, item in item.withCitationID("S\(index + 1)") })
+        return puttingDatedFirst(result, in: range, prompt: prompt)
+    }
+
+    /// Accepted evidence for a question bounded by the user's time, with
+    /// every candidate kept: those dated inside `range` first, in their
+    /// order, then the rest. Keyword evidence the gate accepted is never
+    /// dropped for a date ("When is the priority reminder due this week?"
+    /// stays on the reminder it names, whatever its date).
+    func puttingDatedFirst(_ result: EvidenceSearchResult, in range: DatePhraseRange, prompt: String) -> EvidenceSearchResult {
+        let form = QuestionForm(prompt)
+        let inRange = result.evidence.filter { isInRange($0, range, form: form) }
+        guard !inRange.isEmpty, inRange.count != result.evidence.count else { return result }
+        let ids = Set(inRange.map(\.chunkID))
+        let ordered = inRange + result.evidence.filter { !ids.contains($0.chunkID) }
+        guard ordered.map(\.chunkID) != result.evidence.map(\.chunkID) else { return result }
+        return result.replacing(evidence: ordered.enumerated().map { index, item in item.withCitationID("S\(index + 1)") })
     }
 
     // MARK: Meaning
@@ -404,13 +512,13 @@ struct EvidenceAcceptancePolicy: Sendable {
         changedTopic: Bool = false
     ) -> Bool {
         if scope != nil { return true }
-        let form = QuestionForm(prompt)
+        let form = questionForm(prompt, evidence: lexical.evidence)
         let anchor = LocalAnchor(form: form, evidence: lexical.evidence)
         if form.isPublic {
             // "Summarize the Aurora launch", "Draft a reply to Riya", "Who is
-            // the landlord's contact?".
+            // the landlord's contact?", "What is the update from Arjun?".
             return !changedTopic && (form.namesUserLifeAsSubject || anchor.namesConversationTopic
-                || anchor.namesOwnThingInPublicForm
+                || anchor.namesKnownPersonInPublicForm
                 || (form.writesAboutSomething
                     && (anchor.person || (form.worksOnARecord && anchor.namesWholeRecordTitle) || form.mentionsUserLife)))
         }
@@ -435,118 +543,199 @@ struct EvidenceAcceptancePolicy: Sendable {
         return allowsStrictSemanticAcceptance(prompt: prompt, scope: scope, lexical: lexical)
     }
 
+    /// The stricter meaning tier's decision for one question, with a fixed
+    /// code for the clause that decided it (traces and the eval).
+    struct StrictTier: Equatable, Sendable {
+        enum Kind: Equatable, Sendable {
+            case denied
+            /// A definite reference to the user's life ("When does the
+            /// landlord want the deposit?"): any chunk holding one of the
+            /// question's distinctive words.
+            case lifeReference
+            /// A lookup tied to one of the user's records by something that
+            /// is not a topic word (`tiesToRecord(_:form:)`): only chunks of
+            /// such a record, closer in meaning than any note named after a
+            /// topic or any newsletter.
+            case recordTie
+        }
+
+        let kind: Kind
+        /// A constant: "scoped", "changed-topic", "public-form", "advice",
+        /// "not-a-lookup", "public-name", "no-tie", "life-reference",
+        /// "record-tie" or "own-record-in-public-form"; the responder adds
+        /// "follow-up" and "not-needed".
+        let clause: String
+
+        var allowed: Bool { kind != .denied }
+
+        static func denied(_ clause: String) -> StrictTier { StrictTier(kind: .denied, clause: clause) }
+    }
+
     /// Whether the stricter meaning tier may accept evidence for a question
-    /// that `allowsSemanticAcceptance` turned down. The question is not in a
-    /// general-knowledge form and either
-    ///
-    /// - refers to something of the user's life by a definite noun ("When
-    ///   does the landlord want the deposit?", `QuestionForm.refersToUserLife`)
-    ///   with a distinctive word some keyword candidate holds; or
-    /// - is a lookup in question or fragment form that asks for no advice and
-    ///   checks no claim (`QuestionForm.asksToLookSomethingUp`), and one
-    ///   keyword candidate already covers most of it
-    ///   (`coversQuestion(_:prompt:configuration:)`).
-    ///
-    /// A general question that keyword search did not match closely
-    /// ("Where is Tokyo?") is never one, so it is never embedded.
+    /// that `allowsSemanticAcceptance` turned down
+    /// (`strictTier(prompt:scope:lexical:changedTopic:)`).
     func allowsStrictSemanticAcceptance(
         prompt: String,
         scope: Set<SourceConnectorKind>?,
         lexical: EvidenceSearchResult,
-        changedTopic: Bool = false,
-        configuration: RetrievalConfiguration = .standard
+        changedTopic: Bool = false
     ) -> Bool {
-        guard scope == nil, !changedTopic else { return false }
-        let form = QuestionForm(prompt)
-        guard !form.isPublic else { return false }
-        if form.refersToUserLife, !form.asksForAdvice {
-            let words = distinctiveWords(in: prompt)
-            return lexical.evidence.contains { !distinctiveWords(in: Self.text(of: $0)).isDisjoint(with: words) }
-        }
-        guard form.asksToLookSomethingUp else { return false }
-        return lexical.evidence.contains { coversQuestion($0, prompt: prompt, configuration: configuration) }
+        strictTier(prompt: prompt, scope: scope, lexical: lexical, changedTopic: changedTopic).allowed
     }
 
-    /// Whether one keyword candidate covers most of the question as a record
-    /// of the user's, not as a note about a topic:
+    /// The stricter meaning tier, for a question that is not scoped and did
+    /// not change the topic:
     ///
-    /// - it matched at least `confidentLexicalCoverage` of the question's
-    ///   keyword terms, and shares two of its words at least, one of them
-    ///   distinctive;
-    /// - a conversation, reminder, event or contact (titled by a person or
-    ///   a chat, not a topic) needs nothing more, and neither does a mail
-    ///   from a person, which is correspondence too; a mail from a service
-    ///   or a newsletter never counts;
-    /// - a note or file is named by its title: one shared word is a
-    ///   word of its title ("the Zephyr budget"), and the title names a
-    ///   record ("Zephyr budget", "Japan trip"), not a topic ("Consistent
-    ///   hashing", "Rust ownership", "Kubernetes notes"): a question about a
-    ///   note's topic is a question about the topic, however many of the
-    ///   note's words it repeats.
-    func coversQuestion(
-        _ item: RetrievalEvidence,
+    /// - a question (not a general-knowledge form) that refers by a definite
+    ///   noun to something of the user's life ("When does the landlord want
+    ///   the deposit?", `QuestionForm.refersToUserLife`), with a distinctive
+    ///   word some keyword candidate holds;
+    /// - any other lookup in question or fragment form that asks for no
+    ///   advice and checks no claim (`QuestionForm.asksToLookSomethingUp`),
+    ///   when a keyword candidate is tied to it as the user's record by
+    ///   something that is not a topic word (`tiesToRecord(_:form:)`);
+    /// - inside a general-knowledge opener, a record named by its own name
+    ///   with what is asked of it, which the record holds
+    ///   (`LocalAnchor.namesOwnRecordInPublicForm`: "What's the status of
+    ///   Zephyr?").
+    ///
+    /// How much the question's words cover a candidate is no part of it:
+    /// a general question can repeat a chat line word for word ("Are
+    /// mortgage rates up to 7 percent?"), and a paraphrase of a record can
+    /// share almost none of its words.
+    func strictTier(
         prompt: String,
-        configuration: RetrievalConfiguration = .standard
-    ) -> Bool {
-        let coverage = item.signals.matchedAllTerms ? 1 : (item.signals.lexicalCoverage ?? 0)
-        guard coverage >= configuration.confidentLexicalCoverage else { return false }
-        let questionWords = contentTokens(in: prompt)
-        let question = Set(questionWords.map(Self.stem))
-        let shared = question.intersection(contentTokens(in: Self.text(of: item)).map(Self.stem))
-        guard shared.count >= 2, !shared.isDisjoint(with: distinctiveWords(in: prompt)) else { return false }
-        // A fragment ("Tokyo flight length", "Garden tomatoes diseases?") is
-        // a search for something: what the record does not hold is the
-        // topic asked about, unless it only asks for what a record holds
-        // ("Zephyr budget deadline?").
-        if !QuestionForm(prompt).isQuestionShaped {
-            let unheld = questionWords.filter { !shared.contains(Self.stem($0)) }
-            guard unheld.allSatisfy(LocalAnchor.isRecordFrame) else { return false }
+        scope: Set<SourceConnectorKind>?,
+        lexical: EvidenceSearchResult,
+        changedTopic: Bool = false
+    ) -> StrictTier {
+        guard scope == nil else { return .denied("scoped") }
+        guard !changedTopic else { return .denied("changed-topic") }
+        let form = questionForm(prompt, evidence: lexical.evidence)
+        if form.isPublic {
+            return LocalAnchor(form: form, evidence: lexical.evidence).namesOwnRecordInPublicForm
+                ? StrictTier(kind: .recordTie, clause: "own-record-in-public-form")
+                : .denied("public-form")
         }
-        // "Is the Kubernetes cluster free?" over a chat that mentions it: a
-        // name typed with a capital is the record's own (its title) or a
-        // person in it; any other is a public name the question is about.
+        if form.refersToUserLife, !form.asksForAdvice {
+            let words = distinctiveWords(in: prompt)
+            if lexical.evidence.contains(where: { !distinctiveWords(in: Self.text(of: $0)).isDisjoint(with: words) }) {
+                return StrictTier(kind: .lifeReference, clause: "life-reference")
+            }
+        }
+        guard !form.asksForAdvice else { return .denied("advice") }
+        guard form.asksToLookSomethingUp else { return .denied("not-a-lookup") }
+        if lexical.evidence.contains(where: { tiesToRecord($0, form: form) }) {
+            return StrictTier(kind: .recordTie, clause: "record-tie")
+        }
+        let namedElsewhere = lexical.evidence.contains { !holdsEveryTypedName($0, form: form) }
+            && !lexical.evidence.contains { holdsEveryTypedName($0, form: form) }
+        return .denied(namedElsewhere ? "public-name" : "no-tie")
+    }
+
+    /// Whether `item` is the user's own record the question is about, by
+    /// something that is not a topic word both happen to share:
+    ///
+    /// - a person of the record the question names: a conversation's
+    ///   participant or sender, a person's mail's sender, a contact, an
+    ///   event's attendee;
+    /// - the record's title: its whole title when that names a record
+    ///   ("the Garden plan", "Gateway todo", not "a Japan trip"), or its
+    ///   own name after "the", "this", "my", … ("the Zephyr deadline");
+    /// - a date of the user's time the record is dated in;
+    /// - a definite reference to the user's life the record holds ("the
+    ///   deposit").
+    ///
+    /// Every name the question types with a capital mid-sentence must be
+    /// the record's ("Is the Kubernetes cluster free?" over a chat that
+    /// mentions it names a public thing). A mail from a service or a
+    /// newsletter is never tied. "Are mortgage rates up to 7 percent?" over
+    /// a friend's chat that says so word for word is not tied either.
+    func tiesToRecord(_ item: RetrievalEvidence, form: QuestionForm) -> Bool {
+        guard holdsEveryTypedName(item, form: form) else { return false }
+        let isMail = item.sourceType == SourceConnectorKind.appleMail.rawValue
+        if isMail, !LocalAnchor.isFromAPerson(item) { return false }
+        let questionWords = Set(form.tokens.filter { $0.count >= 3 && !FollowUpResolver.functionWords.contains($0) })
+        if !LocalAnchor.peopleOf(item).isDisjoint(with: questionWords) { return true }
+        if LocalAnchor.namesRecordByTitle(item, form: form), asksOnlyWhatItHolds(item, form: form) { return true }
+        if form.refersToUserTime, let range = Self.dateRange(of: form), isInRange(item, range, form: form) { return true }
+        let held = Set(SourceVocabulary.normalize(Self.text(of: item)).tokens)
+        return !form.lifeReferences.isDisjoint(with: held)
+    }
+
+    /// A fragment ("Japan trip ideas for a week", "Garden tomatoes
+    /// diseases?") is a search for something: what the record does not
+    /// hold is the topic asked about, unless it only asks for what a
+    /// record holds ("Zephyr budget deadline?"). A question names what it
+    /// asks in its own frame.
+    private func asksOnlyWhatItHolds(_ item: RetrievalEvidence, form: QuestionForm) -> Bool {
+        guard !form.isQuestionShaped else { return true }
+        let held = Set(contentTokens(in: Self.text(of: item)).map(Self.stem))
+        return contentTokens(in: form.tokens.joined(separator: " ")).allSatisfy { word in
+            held.contains(Self.stem(word)) || LocalAnchor.isRecordFrame(word)
+        }
+    }
+
+    /// Every name typed with a capital mid-sentence is in `item`'s title or
+    /// metadata (a participant, a sender).
+    private func holdsEveryTypedName(_ item: RetrievalEvidence, form: QuestionForm) -> Bool {
         let itemNames = Set(SourceVocabulary.normalize(
             ([item.sourceTitle] + item.metadata.values).joined(separator: " ")
         ).tokens)
-        let publicNames = QuestionForm.properNouns(in: prompt).filter { !$0.isSentenceInitial }.map(\.word)
-        guard publicNames.allSatisfy(itemNames.contains) else { return false }
-        if Self.personTitledKinds.contains(item.sourceType) { return true }
-        if item.sourceType == SourceConnectorKind.appleMail.rawValue { return LocalAnchor.isFromAPerson(item) }
-        let titleTokens = SourceVocabulary.normalize(item.sourceTitle).tokens
-        let title = Set(contentTokens(in: item.sourceTitle).map(Self.stem))
-            .subtracting(LocalAnchor.genericTitleWords.map(Self.stem))
-        return !shared.isDisjoint(with: title) && LocalAnchor.isRecordTitle(item, title: Set(titleTokens))
+        return form.properNouns.filter { !$0.isSentenceInitial }.map(\.word).allSatisfy(itemNames.contains)
     }
 
-    /// Records titled by a person or a chat, never by a topic.
-    private static let personTitledKinds: Set<String> = [
-        SourceConnectorKind.messages.rawValue, SourceConnectorKind.reminders.rawValue,
-        SourceConnectorKind.calendar.rawValue, SourceConnectorKind.contacts.rawValue,
-    ]
+    /// A note or file named after a topic ("Consistent hashing", "Kubernetes
+    /// notes"), or a mail from a service or a newsletter: what a general
+    /// question about that topic is closest to.
+    private func isTopicSource(_ item: RetrievalEvidence) -> Bool {
+        if item.sourceType == SourceConnectorKind.appleMail.rawValue { return !LocalAnchor.isFromAPerson(item) }
+        if LocalAnchor.personTitledKinds.contains(item.sourceType) { return false }
+        return !LocalAnchor.isRecordTitle(item, title: Set(SourceVocabulary.normalize(item.sourceTitle).tokens))
+    }
 
     /// The stricter meaning tier: only chunks the vector search scored at
     /// `strictSemanticAcceptanceThreshold` that also hold one of the
-    /// question's distinctive words.
+    /// question's distinctive words. For `.recordTie`, only chunks of a
+    /// record tied to the question (`tiesToRecord(_:form:)`, or the record a
+    /// general-knowledge opener names), and only when they are closer in
+    /// meaning than every topic note or newsletter by
+    /// `strictTopicMargin`: a question whose nearest source is a note about
+    /// its topic is about the topic.
     func evaluateStrictSemantic(
         prompt: String,
         result: EvidenceSearchResult,
+        kind: StrictTier.Kind = .lifeReference,
         configuration: RetrievalConfiguration = .standard
     ) -> (acceptance: EvidenceAcceptance, result: EvidenceSearchResult) {
         let words = distinctiveWords(in: prompt)
-        let kept = result.evidence.filter { item in
+        var kept = result.evidence.filter { item in
             (item.signals.cosineSimilarity ?? -1) >= configuration.strictSemanticAcceptanceThreshold
                 && !distinctiveWords(in: Self.text(of: item)).isDisjoint(with: words)
         }
+        var reason = result.semanticCoverageIncomplete
+            ? "no strict semantic match; meaning-based index incomplete"
+            : "no strict semantic match holding a question word"
+        if kind == .recordTie, !kept.isEmpty {
+            let form = questionForm(prompt, evidence: result.evidence)
+            let tied = kept.filter { item in
+                form.isPublic
+                    ? LocalAnchor(form: form, evidence: [item]).namesOwnRecordInPublicForm
+                    : tiesToRecord(item, form: form)
+            }
+            let topicCosine = result.evidence.filter(isTopicSource).compactMap(\.signals.cosineSimilarity).max()
+            kept = tied.filter { item in
+                guard let topicCosine else { return true }
+                return (item.signals.cosineSimilarity ?? -1) >= topicCosine + configuration.strictTopicMargin
+            }
+            if kept.isEmpty {
+                reason = tied.isEmpty
+                    ? "no strict semantic match on a record tied to the question"
+                    : "a topic note or newsletter is as close in meaning"
+            }
+        }
         guard !kept.isEmpty else {
-            return (
-                EvidenceAcceptance(
-                    accepted: false,
-                    reason: result.semanticCoverageIncomplete
-                        ? "no strict semantic match; meaning-based index incomplete"
-                        : "no strict semantic match holding a question word"
-                ),
-                .empty
-            )
+            return (EvidenceAcceptance(accepted: false, reason: reason), .empty)
         }
         let accepted = result.replacing(
             evidence: kept.enumerated().map { index, item in item.withCitationID("S\(index + 1)") },
@@ -1266,7 +1455,11 @@ struct QuestionForm: Sendable {
     /// A date of the user's own time bounds a record or event: "What did
     /// we discuss last Tuesday?", "Anything due next week?", "What's on
     /// Friday?" (`refersToUserTime(_:)`).
-    let refersToUserTime: Bool
+    private(set) var refersToUserTime: Bool
+    /// A date bounds something that happened about a topic, and nobody does
+    /// it (`UserTimeReading.ifARecordHoldsTopic`): the user's time only if
+    /// a dated record of the user's holds the topic.
+    let userTimeNeedsRecord: Bool
     /// A definite reference to a role or record of the user's life, in a
     /// question: "When does the landlord want the deposit?", "Did the
     /// plumber send the quote?" (`refersToUserLife(_:)`).
@@ -1374,7 +1567,9 @@ struct QuestionForm: Sendable {
         mentionsLocal = EvidenceAcceptancePolicy.mentionsLocalMaterial(text)
         asksPrivateAttribute = Self.asksPrivateAttribute(tokens)
         opensPublic = Self.opensPublic(tokens)
-        refersToUserTime = Self.refersToUserTime(tokens)
+        let userTime = Self.userTimeReading(tokens)
+        refersToUserTime = userTime == .userTime
+        userTimeNeedsRecord = userTime == .ifARecordHoldsTopic
         refersToUserLife = Self.refersToUserLife(tokens)
         isGenerativeRequest = tokens.first.map(Self.generativeVerbs.contains) ?? false
         definiteWords = tokens.indices.flatMap { index -> [String] in
@@ -1386,6 +1581,14 @@ struct QuestionForm: Sendable {
         } else {
             whoIsName = nil
         }
+    }
+
+    /// The same form, read as bounded by the user's own time: a dated
+    /// record of the user's holds the topic (`userTimeNeedsRecord`).
+    func confirmingUserTime() -> QuestionForm {
+        var form = self
+        form.refersToUserTime = true
+        return form
     }
 
     /// Words typed with a capital inside a sentence ("the capital of
@@ -1491,6 +1694,13 @@ struct QuestionForm: Sendable {
             let body = tokens[1..<(tokens.count - 1)]
             if hasContent(body), !body.contains(where: embeddedVerbs.contains) {
                 return [tokens[0], last] + body
+            }
+        }
+        // "what X does": what it is for ("Tell me what vitamin D does").
+        if tokens.count >= 3, tokens[0] == "what", let last = tokens.last, ["does", "do"].contains(last) {
+            let body = tokens[1..<(tokens.count - 1)]
+            if hasContent(body), !body.contains(where: embeddedVerbs.contains) {
+                return ["what", last] + body + ["do"]
             }
         }
         // "how X works".
@@ -1615,38 +1825,60 @@ struct QuestionForm: Sendable {
     /// "Best time to visit Japan next month" and a claim to check ("…
     /// inflation will drop next year, true?") are general.
     static func refersToUserTime(_ tokens: [String]) -> Bool {
+        userTimeReading(tokens) == .userTime
+    }
+
+    /// How a date in the question bounds it.
+    enum UserTimeReading: Equatable, Sendable {
+        /// No date of the user's own time ("What happened to interest rates
+        /// last month?", "What is the weather tomorrow?").
+        case none
+        /// A date of the user's own time ("What did we discuss last
+        /// Tuesday?", "Anything due tomorrow?").
+        case userTime
+        /// Something happened at a recent date, about a topic, and nobody
+        /// does it ("What happened with the firmware freeze last
+        /// Tuesday?"): the user's time only when one of the user's own
+        /// records dated in that range holds the topic
+        /// (`EvidenceAcceptancePolicy.questionForm(_:evidence:)`); news
+        /// otherwise.
+        case ifARecordHoldsTopic
+    }
+
+    /// `refersToUserTime(_:)`, with the case a dated record decides.
+    static func userTimeReading(_ tokens: [String]) -> UserTimeReading {
         let text = tokens.joined(separator: " ")
         let padded = " \(text) "
         guard !tokens.isEmpty,
               !EvidenceAcceptancePolicy.generalAdvicePhrases.contains(where: { padded.contains(" \($0) ") }),
-              !(tokens.last.map(claimTags.contains) ?? false) else { return false }
+              !(tokens.last.map(claimTags.contains) ?? false) else { return .none }
         let resolver = DatePhraseResolver()
         let match = resolver.bestMatch(in: text, preferring: .past)
-        let cue = mentionsARecordOrEvent(tokens, dateWords: Set(SourceVocabulary.normalize(match?.phrase ?? "").tokens))
+        let cue = recordOrEventCue(tokens, dateWords: Set(SourceVocabulary.normalize(match?.phrase ?? "").tokens))
         guard let match else {
             // "What's the latest email?", "What is the next meeting?": a
             // recency word right after the opener, and a record word.
-            guard cue, let opener = EvidenceAcceptancePolicy.publicKnowledgeOpener(in: text) else { return false }
+            guard cue == .userTime, let opener = EvidenceAcceptancePolicy.publicKnowledgeOpener(in: text) else { return .none }
             let body = tokens.dropFirst(opener.split(separator: " ").count).drop { $0 == "the" }
-            return body.first.map(recencyWords.contains) ?? false
+            return body.first.map(recencyWords.contains) == true ? .userTime : .none
         }
         let horizon: TimeInterval = 400 * 86_400
         let now = resolver.currentDate
         guard match.range.end > now.addingTimeInterval(-horizon),
-              match.range.start < now.addingTimeInterval(horizon) else { return false }
-        if cue { return true }
+              match.range.start < now.addingTimeInterval(horizon) else { return .none }
+        if cue != .none { return cue }
         let dateWords = Set(SourceVocabulary.normalize(match.phrase).tokens)
         // "What's on Friday?": the opener asks only about the date.
         if let opener = EvidenceAcceptancePolicy.publicKnowledgeOpener(in: text) {
             let body = tokens.dropFirst(opener.split(separator: " ").count)
                 .drop { ["the", "on", "in", "for", "at", "planned", "happening"].contains($0) }
-            return body.first.map(dateWords.contains) ?? false
+            return body.first.map(dateWords.contains) == true ? .userTime : .none
         }
         // "Friday?", "Anything tomorrow?": nothing but the date.
         return tokens.allSatisfy { word in
             dateWords.contains(word) || FollowUpResolver.functionWords.contains(word)
                 || FollowUpResolver.speakerWords.contains(word) || ["anything", "something", "on", "planned"].contains(word)
-        }
+        } ? .userTime : .none
     }
 
     /// A record or happening of the user's: a source, record or attribute
@@ -1658,12 +1890,18 @@ struct QuestionForm: Sendable {
     ///
     /// An event or a verb counts only when the user is in the question
     /// ("What did we discuss last Tuesday?") or nobody else is ("Who called
-    /// yesterday?", "What was decided on Monday?"). A third party that says or does it
-    /// ("What did the Rust team say last week?", "What happened to compound
-    /// interest rates last month?", "What did Apple charge yesterday?")
-    /// makes it news; a person the user knows makes the question local
-    /// through `LocalAnchor.person` instead.
-    private static func mentionsARecordOrEvent(_ tokens: [String], dateWords: Set<String>) -> Bool {
+    /// yesterday?", "What was decided on Monday?"). Someone else is a word
+    /// that does or undergoes it: the verb's subject ("What did the Rust
+    /// team say last week?", "What did Apple charge yesterday?") or what it
+    /// happened to ("What happened to compound interest rates last
+    /// month?"). That makes it news; a person the user knows makes the
+    /// question local through `LocalAnchor.person` instead.
+    ///
+    /// Words after "about", "with", "on", … are only the topic: "What
+    /// happened with the firmware freeze last Tuesday?" is the user's time
+    /// when one of the user's records dated then holds the topic
+    /// (`UserTimeReading.ifARecordHoldsTopic`), and news otherwise.
+    private static func recordOrEventCue(_ tokens: [String], dateWords: Set<String>) -> UserTimeReading {
         // A record or source noun, or a record's state, is the user's: "the
         // invoice", "emails", "Anything due tomorrow?", "Which villa was
         // booked yesterday?".
@@ -1671,20 +1909,40 @@ struct QuestionForm: Sendable {
             LocalAnchor.questionRecordWords.contains(word) || FollowUpResolver.sourceWords.contains(word)
                 || recordStateWords.contains(word)
         }) {
-            return true
+            return .userTime
         }
         // An event ("flight", "plans") or a verb is the user's only when the
         // user is in the question or nobody else is: "What happened to Tokyo
         // flight prices last week?" is news.
-        guard tokens.contains(where: { verbCue($0) || eventNouns.contains($0) }) else { return false }
-        if tokens.contains(where: userWords.contains) { return true }
-        return !tokens.contains { word in
+        guard tokens.contains(where: { verbCue($0) || eventNouns.contains($0) }) else { return .none }
+        if tokens.contains(where: userWords.contains) { return .userTime }
+        func namesSomething(_ word: String) -> Bool {
             word.count > 1 && !verbCue(word) && !eventNouns.contains(word) && !dateWords.contains(word)
                 && !FollowUpResolver.functionWords.contains(word) && !FollowUpResolver.speakerWords.contains(word)
                 && !FollowUpResolver.timeWords.contains(word) && !thirdPartyFillers.contains(word)
                 && !lifeNouns.contains(word)
         }
+        var inTopic = false
+        var topical = false
+        for word in tokens {
+            if topicPrepositions.contains(word) {
+                inTopic = true
+            } else if verbCue(word) || ["to", "by", "from", "for"].contains(word) {
+                // A new verb or "happened to …": who it concerns, not the topic.
+                inTopic = false
+            } else if namesSomething(word) {
+                if !inTopic { return .none }
+                topical = true
+            }
+        }
+        return topical ? .ifARecordHoldsTopic : .userTime
     }
+
+    /// Introduce what something was about, not who did it: "What happened
+    /// with the firmware freeze …", "What was said about the venue …".
+    private static let topicPrepositions: Set<String> = [
+        "about", "with", "on", "regarding", "re", "around", "concerning", "over",
+    ]
 
     /// A word that only asks for a record or event of the user's time:
     /// "discuss", "said", "meeting", "due".
@@ -1814,9 +2072,17 @@ struct QuestionForm: Sendable {
         // What follows the phrase: nothing, a possessive ("the landlord's
         // contact"), or a place or time ("the deposit for the flat", "the
         // rent this month"). "the rent to income ratio" asks about a ratio.
-        let rest = body.dropFirst(1 + phrase.count)
+        let rest = Array(body.dropFirst(1 + phrase.count))
         guard let next = rest.first else { return true }
-        return next == "s" || ["for", "on", "at", "in", "this", "next", "last", "with"].contains(next)
+        if next == "s" || ["this", "next", "last"].contains(next) { return true }
+        // "the deposit for the flat", "the rent in March": what the role or
+        // record belongs to is the user's own or a time. "the deadline for
+        // filing taxes", "the deadline for Tesla tax credits" ask about a
+        // public thing's.
+        guard ["for", "on", "at", "in", "with"].contains(next), let owner = rest.dropFirst().first else { return false }
+        return ["the", "this", "that", "my", "our", "your", "next", "last"].contains(owner)
+            || FollowUpResolver.timeWords.contains(owner)
+            || DatePhraseResolver().bestMatch(in: rest.dropFirst().joined(separator: " ")) != nil
     }
 
     private static func definitelyNamesLifeNoun(_ tokens: [String]) -> Bool {
@@ -1973,15 +2239,22 @@ struct LocalAnchor: Sendable {
     var overridesPublicForm: Bool { personActor || definiteProperNoun || asksAttributeOfRecord }
 
     /// Inside a general-knowledge opener that asks for no advice and writes
-    /// nothing, the thing asked about is the user's own: a person the user
-    /// knows (a contact, a conversation's participant, a contact who sent a
-    /// mail: "Tell me about the plan with Riya"), or a record by its own name
-    /// with what is asked of it ("What's the status of Zephyr?", "Explain
-    /// the Falcon timeline"). A bare name or title stays a definition
-    /// ("What is Zephyr?", "Tell me about Falcon"), and so does anything
-    /// asked of another thing ("What is the capital of Japan?" over "Japan
-    /// trip").
-    let namesOwnThingInPublicForm: Bool
+    /// nothing, the thing asked about is a person the user knows (a
+    /// contact, a conversation's participant, a contact who sent a mail):
+    /// "Tell me about the plan with Riya", "What is the update from Arjun?",
+    /// but not "Who is Arjun in the Mahabharata?".
+    let namesKnownPersonInPublicForm: Bool
+
+    /// Inside such an opener, a record by its own name with what is asked
+    /// of it, which the record holds: "What's the status of Zephyr?" over a
+    /// "Zephyr budget" note that holds a date, "What are the Garden plan
+    /// dates?". This opens only the strict meaning tier: a record's own
+    /// name may be a public one ("What is the time in Japan?" over "Japan
+    /// trip", "What is the status of Falcon 9?" over "Project Falcon").
+    /// A bare name or title stays a definition ("What is Zephyr?"), and so
+    /// does a name asked of as a place ("… in Japan"), as an instance ("a
+    /// Japan trip"), or with a number or code beside it ("Falcon 9").
+    let namesOwnRecordInPublicForm: Bool
 
     /// "When is the version bump going out?": a question refers by "the"
     /// to a thing of two words or more, typed in lowercase, that a
@@ -2094,7 +2367,10 @@ struct LocalAnchor: Sendable {
             if isRecord, namesByTitle {
                 // In a question already about the user, the record's own
                 // name identifies it at any length ("When is Zephyr due?").
-                names.formUnion(ownName.intersection(questionWords).filter { $0.count >= 3 })
+                // Not a public thing of the same name ("Tesla tax credits").
+                names.formUnion(ownName.intersection(questionWords).filter { name in
+                    name.count >= 3 && Self.usesOwnNameAsRecord(name, in: form.tokens, item: item)
+                })
                 if !titleWords.isEmpty, titleWords.isSubset(of: questionWords),
                    titleWords.count >= 2 || Self.recordTitleKinds.contains(item.sourceType) || ownName.isEmpty {
                     wholeRecordTitle = true
@@ -2169,7 +2445,7 @@ struct LocalAnchor: Sendable {
             // People only by a contact card, a participant or a known
             // sender: a group chat's own name may be a topic ("Rust meetup").
             let strictPeople = evidence.map { Self.strictPersonWords(of: $0, contactNames: contactNames) }
-            let namesPerson = zip(evidence, strictPeople).contains { item, people in
+            namesKnownPersonInPublicForm = zip(evidence, strictPeople).contains { item, people in
                 let named = form.properNouns.map(\.word).filter { bodyWords.contains($0) && people.contains($0) }
                 guard !named.isEmpty else { return false }
                 // "Tell me about Riya", "What is the update from Arjun?", but
@@ -2180,24 +2456,214 @@ struct LocalAnchor: Sendable {
                         || held.contains(word)
                 }
             }
-            let namesRecord = zip(evidence, titles).contains { item, title in
-                guard item.sourceType != SourceConnectorKind.appleMail.rawValue, Self.isRecordTitle(item, title: title) else {
-                    return false
-                }
-                let titleWords = title.subtracting(Self.genericTitleWords).filter { $0.count > 1 }
-                let ownName = titleWords.subtracting(Self.titleRecordWords).filter { $0.count >= 3 }
-                guard !ownName.isDisjoint(with: bodyWords) else { return false }
-                let asked = bodyWords.subtracting(title)
-                return !asked.isEmpty && asked.allSatisfy { word in
-                    Self.isRecordFrame(word) || Self.isRecordFrame(Self.singular(word))
-                        || Self.questionRecordWords.contains(word)
-                }
+            namesOwnRecordInPublicForm = zip(evidence, titles).contains { item, title in
+                Self.asksOwnRecord(item, title: title, body: body)
             }
-            namesOwnThingInPublicForm = namesPerson || namesRecord
         } else {
-            namesOwnThingInPublicForm = false
+            namesKnownPersonInPublicForm = false
+            namesOwnRecordInPublicForm = false
         }
     }
+
+    /// `namesOwnRecordInPublicForm` for one record: the body of a
+    /// general-knowledge opener names `item`, a record that is not a mail,
+    /// by its own name, and asks only for what the record holds.
+    private static func asksOwnRecord(_ item: RetrievalEvidence, title: Set<String>, body: [String]) -> Bool {
+        guard item.sourceType != SourceConnectorKind.appleMail.rawValue, isRecordTitle(item, title: title) else {
+            return false
+        }
+        let titleWords = title.subtracting(genericTitleWords).filter { $0.count > 1 }
+        let ownName = titleWords.subtracting(titleRecordWords).filter { $0.count >= 3 }
+        let named = ownName.filter { body.contains($0) }
+        // "the time in Japan" (a place), "a Japan trip" (any one), "Falcon
+        // 9" (a number beside it): a public thing of the same name.
+        guard !named.isEmpty, named.allSatisfy({ usesOwnNameAsRecord($0, in: body, item: item) }) else { return false }
+        let asked = body.filter { !title.contains($0) && !FollowUpResolver.functionWords.contains($0) }
+        guard !asked.isEmpty, !asked.contains(where: { $0.count <= 2 || $0.contains(where: \.isNumber) }) else {
+            return false
+        }
+        // Each word asks for something a record holds, and this one holds
+        // it: a date for "when" or "deadline", an amount for "cost", a state
+        // or date for "status". "details" or "summary" ask for anything, so
+        // only of a record named by its whole title.
+        let wholeTitle = titleWords.isSubset(of: Set(body))
+        let held = RecordContent(item)
+        return asked.allSatisfy { word in
+            let singular = singular(word)
+            guard isRecordFrame(word) || isRecordFrame(singular) || questionRecordWords.contains(word) else { return false }
+            return held.holds(frame: word) || held.holds(frame: singular) || (wholeTitle && openFrameWords.contains(singular))
+        }
+    }
+
+    /// Before a name that is asked about as a place. Not "to", which also
+    /// opens an infinitive ("How to reset the router?").
+    private static let placePrepositions: Set<String> = ["in", "at", "from", "near", "around", "into", "across"]
+
+    /// Whether every use of `name`, a word of `item`'s title that is its own
+    /// name ("paris" of "Paris todo"), refers to that record and not to a
+    /// public thing of the same name: not as a place ("the time in Paris"),
+    /// not as any instance ("the price of a Tesla"), not with a number or
+    /// code beside it ("Falcon 9"), and not describing another noun the
+    /// record never mentions ("Tesla tax credits", "the japan rail pass").
+    /// The words after the name may be the rest of its title, what a record
+    /// holds ("Zephyr deadline"), or a word of the record ("the projector
+    /// need …").
+    static func usesOwnNameAsRecord(_ name: String, in tokens: [String], item: RetrievalEvidence) -> Bool {
+        let title = Set(SourceVocabulary.normalize(item.sourceTitle).tokens)
+        let chunk = SourceVocabulary.normalize(item.excerpt).tokens
+        let held = Set(chunk).union(chunk.map(singular))
+        let uses = tokens.indices.filter { tokens[$0] == name }
+        guard !uses.isEmpty else { return false }
+        return uses.allSatisfy { index in
+            if index > 0, placePrepositions.contains(tokens[index - 1]) || ["a", "an"].contains(tokens[index - 1]) {
+                return false
+            }
+            guard let next = tokens[(index + 1)...].first(where: { !title.contains($0) }) else { return true }
+            if next.contains(where: \.isNumber) || (next.count <= 2 && !FollowUpResolver.functionWords.contains(next)) {
+                return false
+            }
+            return FollowUpResolver.functionWords.contains(next) || FollowUpResolver.speakerWords.contains(next)
+                || isRecordFrame(next) || isRecordFrame(singular(next)) || questionRecordWords.contains(next)
+                || isParticiple(next) || held.contains(next) || held.contains(singular(next))
+        }
+    }
+
+    /// Frame words any record holds: what it says.
+    private static let openFrameWords: Set<String> = [
+        "detail", "details", "summary", "note", "notes", "info", "information", "content", "contents",
+    ]
+
+    /// What a record's chunk holds, as the frame words a question asks for.
+    struct RecordContent {
+        let words: Set<String>
+        let hasDate: Bool
+        let hasAmount: Bool
+        let hasState: Bool
+
+        init(_ item: RetrievalEvidence) {
+            let text = item.excerpt
+            let tokens = SourceVocabulary.normalize(text).tokens
+            words = Set(tokens)
+            let resolver = DatePhraseResolver()
+            hasDate = !resolver.allMatches(in: tokens.joined(separator: " "), preferring: .upcoming).isEmpty
+                || text.range(of: #"\b\d{1,2}[:.]\d{2}\b|\b\d{1,2}\s?(am|pm)\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+            hasAmount = text.range(of: #"[$€£₹¥]|\b\d+(\.\d+)?\s?[kKmM]\b"#, options: .regularExpression) != nil
+                || !words.isDisjoint(with: Self.amountWords)
+            hasState = hasDate || tokens.contains { word in
+                Self.stateWords.contains(word) || (word.count > 4 && word.hasSuffix("ed"))
+            }
+        }
+
+        /// Whether the chunk holds what `frame` asks for.
+        func holds(frame: String) -> Bool {
+            if Self.timeFrames.contains(frame) { return hasDate }
+            if Self.amountFrames.contains(frame) { return hasAmount }
+            if Self.stateFrames.contains(frame) { return hasState }
+            return words.contains(frame)
+        }
+
+        private static let timeFrames: Set<String> = [
+            "time", "date", "when", "deadline", "due", "schedule", "timeline", "agenda", "day",
+        ]
+        private static let amountFrames: Set<String> = [
+            "cost", "price", "budget", "amount", "total", "balance", "fee", "rent",
+        ]
+        private static let stateFrames: Set<String> = ["status", "update", "progress", "latest", "decision", "result"]
+        private static let amountWords: Set<String> = [
+            "budget", "cost", "costs", "price", "paid", "fee", "fees", "total", "amount", "balance", "rs", "inr",
+            "usd", "eur", "gbp", "dollars", "rupees", "euros", "pounds", "lakh", "lakhs",
+        ]
+        private static let stateWords: Set<String> = [
+            "due", "done", "booked", "pending", "blocked", "confirmed", "cancelled", "canceled", "freeze",
+            "kickoff", "shipped", "approved", "signed", "delayed", "scheduled", "moved", "postponed",
+        ]
+    }
+
+    /// Words of the people of one record: a conversation's participants and
+    /// sender, a person's mail sender, a contact's name, an event's
+    /// attendees. Never a group chat's own name or a service's.
+    static func peopleOf(_ item: RetrievalEvidence) -> Set<String> {
+        var words = Set<String>()
+        switch item.sourceType {
+        case SourceConnectorKind.contacts.rawValue:
+            words.formUnion(SourceVocabulary.normalize(item.sourceTitle).tokens)
+        case SourceConnectorKind.messages.rawValue:
+            for key in ["participants", "senderOrHandle"] {
+                if let value = item.metadata[key] { words.formUnion(SourceVocabulary.normalize(value).tokens) }
+            }
+        case SourceConnectorKind.appleMail.rawValue:
+            guard isFromAPerson(item) else { return [] }
+            for key in mailPersonKeys {
+                guard let value = item.metadata[key] else { continue }
+                for person in value.split(separator: ",") {
+                    // The name, not the address: "Lina Das <lina@…>".
+                    let name = person.split(separator: "<").first.map(String.init) ?? ""
+                    let tokens = SourceVocabulary.normalize(name).tokens
+                    guard !tokens.contains(where: bulkSenderWords.contains) else { continue }
+                    words.formUnion(tokens)
+                }
+            }
+        case SourceConnectorKind.calendar.rawValue:
+            for key in ["attendees", "organizer"] {
+                if let value = item.metadata[key] { words.formUnion(SourceVocabulary.normalize(value).tokens) }
+            }
+        default:
+            break
+        }
+        return words.filter { $0.count >= 3 && !$0.allSatisfy(\.isNumber) && !["and", "the", "com", "me"].contains($0) }
+    }
+
+    /// Whether the question names `item` by its title, as the user's
+    /// record: its whole title when the title names a record ("the Garden
+    /// plan", "Gateway todo", "Zephyr budget deadline?", not "a Japan
+    /// trip"), or its own name after "the", "this", "my", … ("the Zephyr
+    /// deadline", "my Falcon notes"). A note named after a topic
+    /// ("Consistent hashing") never is: a question about the topic repeats
+    /// it. A mail counts by its subject only from a person, and only by
+    /// such a definite reference ("the projector" for "Re: projector").
+    static func namesRecordByTitle(_ item: RetrievalEvidence, form: QuestionForm) -> Bool {
+        let title = Set(SourceVocabulary.normalize(item.sourceTitle).tokens)
+        let titleWords = title.subtracting(genericTitleWords).filter { $0.count > 1 }
+        guard !titleWords.isEmpty else { return false }
+        let isMail = item.sourceType == SourceConnectorKind.appleMail.rawValue
+        if isMail { guard isFromAPerson(item) else { return false } } else if !isRecordTitle(item, title: title) { return false }
+        let tokens = form.tokens
+        let ownName = titleWords.subtracting(titleRecordWords).filter { $0.count >= 3 }
+        // An own-name word inside a noun phrase a definite determiner or a
+        // possessive pronoun opens, used as the record's name
+        // (`usesOwnNameAsRecord`): "the Zephyr deadline", "the mobile crew
+        // bump", not "the japan rail pass". "Japan's capital" names the
+        // country.
+        for index in tokens.indices where definiteOrPossessive.contains(tokens[index]) {
+            let phrase = Array(tokens[(index + 1)...].prefix { word in
+                !FollowUpResolver.functionWords.contains(word) && !placePrepositions.contains(word) && !isParticiple(word)
+            }.prefix(4))
+            if phrase.contains(where: { ownName.contains($0) && usesOwnNameAsRecord($0, in: tokens, item: item) }) {
+                return true
+            }
+        }
+        // The whole title, not after "a/an", when it holds a record word
+        // ("Gateway todo", "Japan trip"). A reminder or event the user
+        // titled by its topic ("Marathon training") is named only by a
+        // definite reference, above: "Does marathon training need …?" asks
+        // about the topic.
+        guard !isMail, titleWords.isSubset(of: Set(tokens)), !titleWords.isDisjoint(with: titleRecordWords) else {
+            return false
+        }
+        return !tokens.indices.contains { index in
+            ["a", "an"].contains(tokens[index]) && index + 1 < tokens.count && titleWords.contains(tokens[index + 1])
+        }
+    }
+
+    private static let definiteOrPossessive: Set<String> = [
+        "the", "this", "that", "these", "those", "my", "our", "your",
+    ]
+
+    /// Records titled by a person or a chat, never by a topic.
+    static let personTitledKinds: Set<String> = [
+        SourceConnectorKind.messages.rawValue, SourceConnectorKind.reminders.rawValue,
+        SourceConnectorKind.calendar.rawValue, SourceConnectorKind.contacts.rawValue,
+    ]
 
     /// `personWords(of:contactNames:)` without a conversation's own title or
     /// chat name.
@@ -2459,6 +2925,10 @@ struct LocalAnchor: Sendable {
             "house", "routine", "rehearsal", "practice", "lesson", "lessons",
         ])
         .subtracting(["notes", "note", "reading", "ideas", "misc", "memo", "draft"])
+
+    /// Title words that name a kind of record ("trip", "todo", "budget"),
+    /// not the record's own name.
+    static var titleKindWords: Set<String> { titleRecordWords.union(genericTitleWords) }
 
     /// "dates" → "date": enough to read a plural frame word.
     private static func singular(_ word: String) -> String {

@@ -199,6 +199,12 @@ struct RetrievalGateTrace: Equatable, Sendable {
     /// The stricter meaning tier was allowed (a definite reference to the
     /// user's life without personal wording).
     var allowsStrictSemantic = false
+    /// The fixed code of the strict tier's clause that decided it
+    /// (`EvidenceAcceptancePolicy.StrictTier.clause`): why it was allowed
+    /// ("record-tie", "life-reference", …) or turned down ("no-tie",
+    /// "not-a-lookup", "public-form", …), "not-needed" when keyword or
+    /// meaning acceptance already applied.
+    var strictTierClause = "not-needed"
     /// The question was resolved as a follow-up of the conversation.
     var followUp = false
     /// The question was judged on its own new words after a topic change.

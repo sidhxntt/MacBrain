@@ -300,6 +300,11 @@ struct StreamingChatResponder: ChatResponder {
                             // What meaning adds stays inside the question's dates.
                             let dated = policy.keepingDated(fresh, in: range, prompt: stage.question)
                             fresh = dated.evidence.isEmpty ? stage.lexical : dated
+                        } else if let range = stage.dateRange {
+                            // Accepted by its words: none of them is dropped,
+                            // meaning adds only records of the question's
+                            // dates, and those come first.
+                            fresh = policy.enrichingWithinDates(fresh, accepted: stage.lexical, in: range, prompt: stage.question)
                         }
                     } else {
                         // Keyword evidence was too weak; meaning alone may
@@ -308,7 +313,11 @@ struct StreamingChatResponder: ChatResponder {
                         // the chunk, for a definite reference to the user's life.
                         var semantic: EvidenceAcceptance
                         if stage.allowsStrictSemantic {
-                            let strict = policy.evaluateStrictSemantic(prompt: stage.acceptancePrompt, result: hybrid)
+                            let strict = policy.evaluateStrictSemantic(
+                                prompt: stage.acceptancePrompt,
+                                result: hybrid,
+                                kind: stage.strictTier.kind
+                            )
                             semantic = strict.acceptance
                             fresh = strict.result
                         } else {
@@ -484,7 +493,7 @@ struct StreamingChatResponder: ChatResponder {
             changedTopic: stage.changedTopic
         )
         stage.resolvedFollowUp = stage.followUp != nil
-        let form = QuestionForm(stage.acceptancePrompt)
+        let form = policy.questionForm(stage.acceptancePrompt, evidence: stage.lexical.evidence)
         stage.actorNames = form.actorNames
         stage.personNames = Array(Set(
             LocalAnchor(form: form, evidence: stage.lexical.evidence).personNames
@@ -495,34 +504,31 @@ struct StreamingChatResponder: ChatResponder {
         }
         // "What did we discuss last Tuesday?", "Anything about the venue
         // next week?": a question bounded by a date of the user's time reads
-        // the records dated inside it. Keyword candidates in the range come
-        // first; when none is, the records of that range that hold the
-        // question's topic (all of them when the date is the whole
-        // question). Accepted candidates outside the range give way to them.
-        if !stage.changedTopic, let range = policy.userTimeRange(of: stage.question) {
+        // the records dated inside it. Keyword evidence the gate accepted is
+        // never dropped for a date: its candidates dated in the range come
+        // first. Otherwise the keyword candidates in the range are read, and
+        // when none is, the records of that range that hold the question's
+        // topic (all of them when the date is the whole question).
+        if !stage.changedTopic, let range = policy.userTimeRange(of: stage.question, evidence: stage.lexical.evidence) {
             stage.dateRange = range
-            var dated = policy.keepingDated(stage.lexical, in: range, prompt: stage.question)
-            if dated.evidence.isEmpty {
-                let candidates = await Self.retrieveDatedEvidence(
-                    range.interval,
-                    repository: repository,
-                    timeout: retrievalTimeout,
-                    sourceKinds: stage.scope
-                )
-                // Accepted keyword candidates give way only to records of
-                // the range that hold the question's topic.
-                dated = policy.keepingDated(
-                    candidates,
-                    in: range,
-                    prompt: stage.question,
-                    requiresTopic: stage.lexicalAcceptance.accepted
-                )
-                // Found by date alone: meaning-based search cannot add to it.
-                stage.skipsEnrichment = !dated.evidence.isEmpty
-            }
-            if !dated.evidence.isEmpty {
-                stage.lexical = dated
-                if !stage.lexicalAcceptance.accepted || stage.lexicalAcceptance.basis != .scope {
+            if stage.lexicalAcceptance.accepted {
+                stage.lexical = policy.puttingDatedFirst(stage.lexical, in: range, prompt: stage.question)
+            } else {
+                var dated = policy.keepingDated(stage.lexical, in: range, prompt: stage.question)
+                if dated.evidence.isEmpty {
+                    let candidates = await Self.retrieveDatedEvidence(
+                        range.interval,
+                        repository: repository,
+                        timeout: retrievalTimeout,
+                        sourceKinds: stage.scope,
+                        includesEditDated: EvidenceAcceptancePolicy.namesEditDatedRecords(QuestionForm(stage.question))
+                    )
+                    dated = policy.keepingDated(candidates, in: range, prompt: stage.question)
+                    // Found by date alone: meaning-based search cannot add to it.
+                    stage.skipsEnrichment = !dated.evidence.isEmpty
+                }
+                if !dated.evidence.isEmpty {
+                    stage.lexical = dated
                     stage.lexicalAcceptance = EvidenceAcceptance(
                         accepted: true,
                         reason: "records dated in the question's date range",
@@ -547,13 +553,20 @@ struct StreamingChatResponder: ChatResponder {
         // lookup.
         let continuesCheckedLookup = stage.continuesLookup && stage.followUp != nil && !stage.changedTopic
             && stage.scope == nil && !QuestionForm(prompt).isPublic && !QuestionForm(prompt).asksForAdvice
-        stage.allowsStrictSemantic = !stage.allowsSemantic && !stage.lexicalAcceptance.accepted
-            && (continuesCheckedLookup || policy.allowsStrictSemanticAcceptance(
+        if stage.allowsSemantic || stage.lexicalAcceptance.accepted {
+            stage.strictTier = .denied("not-needed")
+        } else {
+            let tier = policy.strictTier(
                 prompt: stage.acceptancePrompt,
                 scope: stage.scope,
                 lexical: stage.lexical,
                 changedTopic: stage.changedTopic
-            ))
+            )
+            stage.strictTier = !tier.allowed && continuesCheckedLookup
+                ? EvidenceAcceptancePolicy.StrictTier(kind: .recordTie, clause: "follow-up")
+                : tier
+        }
+        stage.allowsStrictSemantic = stage.strictTier.allowed
         // "When is the dentist appointment?", "What did Riya say about the
         // venue?": a lookup about the user, not "What should I cook for my
         // kids?" or "Write a birthday message for my mom". A question the
@@ -987,10 +1000,11 @@ struct StreamingChatResponder: ChatResponder {
         _ interval: DateInterval,
         repository: LocalSourceRepository,
         timeout: Duration,
-        sourceKinds: Set<SourceConnectorKind>?
+        sourceKinds: Set<SourceConnectorKind>?,
+        includesEditDated: Bool
     ) async -> EvidenceSearchResult {
         await boundedRetrieval(stage: "dated-retrieval", timeout: timeout, onTimeout: .empty) {
-            await repository.datedEvidence(in: interval, sourceKinds: sourceKinds)
+            await repository.datedEvidence(in: interval, sourceKinds: sourceKinds, includesEditDated: includesEditDated)
         }
     }
 
@@ -1180,9 +1194,11 @@ private struct RetrievalStage {
     /// Meaning alone may activate evidence for this question.
     var allowsSemantic = false
     /// The stricter meaning tier may (`EvidenceAcceptancePolicy
-    /// .allowsStrictSemanticAcceptance`): a definite reference to the
-    /// user's life, or a lookup a keyword candidate already covers.
+    /// .strictTier`): a definite reference to the user's life, or a lookup
+    /// tied to one of the user's records by more than a topic word.
     var allowsStrictSemantic = false
+    /// The strict tier's decision and the clause that made it.
+    var strictTier = EvidenceAcceptancePolicy.StrictTier.denied("not-needed")
     /// A follow-up to a previous question that cited nothing, continued
     /// because the gate read that question as a lookup over its evidence
     /// (`EvidenceAcceptancePolicy.asksAboutUser(prompt:scope:lexical:)`).
@@ -1231,6 +1247,7 @@ private struct RetrievalStage {
         gate.basis = lexicalAcceptance.basis.code
         gate.allowsSemantic = allowsSemantic
         gate.allowsStrictSemantic = allowsStrictSemantic
+        gate.strictTierClause = strictTier.clause
         gate.topicTieFailed = topicTieFailed
         gate.followUp = resolvedFollowUp
         gate.changedTopic = changedTopic

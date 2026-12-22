@@ -55,7 +55,7 @@ struct SourceLibraryStoreInitialSyncTests {
         #expect(record.status == .ready)
         #expect(jobs.count == 2)
         #expect(jobs.allSatisfy { $0.state == .completed })
-        #expect(try await database.nearest(to: [0.25, 0.75], limit: 1).count == 1)
+        #expect(try await database.nearest(to: [0.25, 0.75], indexIdentifier: EmbeddingIndex.currentIdentifier(embeddingModel: "test-embed"), limit: 1).count == 1)
     }
 
     /// With Ollama slow, down or hung, adding a source must not show it as
@@ -103,13 +103,13 @@ struct SourceLibraryStoreInitialSyncTests {
         #expect(store.isBuildingSemanticIndex)
         let embeddingJob = try #require(try await database.indexingJobs(sourceID: record.id).first { $0.kind == .embedding })
         #expect(embeddingJob.state == .processing)
-        #expect(try await database.nearest(to: [0.25, 0.75], limit: 1).isEmpty)
+        #expect(try await database.nearest(to: [0.25, 0.75], indexIdentifier: EmbeddingIndex.currentIdentifier(embeddingModel: "test-embed"), limit: 1).isEmpty)
 
         await provider.hold.release()
         await store.waitForBackgroundIndexing()
         #expect(!store.isBuildingSemanticIndex)
         #expect(try await database.indexingJobs(sourceID: record.id).allSatisfy { $0.state == .completed })
-        #expect(try await database.nearest(to: [0.25, 0.75], limit: 1).count == 1)
+        #expect(try await database.nearest(to: [0.25, 0.75], indexIdentifier: EmbeddingIndex.currentIdentifier(embeddingModel: "test-embed"), limit: 1).count == 1)
     }
 }
 

@@ -25,11 +25,12 @@ struct DatabaseSourceRevisionState: Sendable {
     let health: [ConnectorIndexHealth]
 }
 
-actor NotchBrainDatabase: VectorStore {
-    static let currentSchemaVersion = 24
+actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
+    static let currentSchemaVersion = 25
 
     private let logger = Logger(subsystem: "com.macbrain.app", category: "connector-index")
     private let connection: SQLiteConnection
+    private let vectorIndex = EmbeddingVectorIndex(configuration: .init(defaults: .standard))
     private(set) var schemaVersion = 0
     /// How many times `embeddingCoverage` has run. That count is proportional
     /// to the whole index, so tests hold its callers to "once per pass".
@@ -52,12 +53,19 @@ actor NotchBrainDatabase: VectorStore {
     }
 
     func migrate() throws {
+        try migrate(upTo: Self.currentSchemaVersion)
+    }
+
+    /// Applies the pending migrations up to and including `maximumVersion`.
+    /// Tests pass an older version to get a database as an earlier build left
+    /// it; any other call on the database then migrates the rest.
+    func migrate(upTo maximumVersion: Int) throws {
         let current = try connection.integer("PRAGMA user_version")
         guard current <= Self.currentSchemaVersion else {
             throw NotchBrainDatabaseError.unsupportedSchema(current)
         }
 
-        for migration in migrations where migration.version > current {
+        for migration in migrations where migration.version > current && migration.version <= maximumVersion {
             try connection.transaction {
                 for statement in migration.statements {
                     try connection.execute(statement)
@@ -574,9 +582,25 @@ actor NotchBrainDatabase: VectorStore {
                 """,
                 [.text(sourceID.uuidString)]
             )
-            try connection.execute("DELETE FROM sources WHERE id = ?", [.text(sourceID.uuidString)])
+            // The source's vectors go first, in one range delete per index
+            // identifier along `embeddings_identifier_source_index`: cheaper
+            // than letting the chunk cascade find them one chunk at a time.
+            let source: [SQLiteValue] = [.text(sourceID.uuidString)]
+            try connection.execute(
+                """
+                DELETE FROM embeddings
+                WHERE index_identifier IN (SELECT index_identifier FROM embedding_revisions WHERE source_id = ?)
+                  AND source_id = ?
+                """,
+                source + source
+            )
+            try connection.execute("DELETE FROM sources WHERE id = ?", source)
+            // Its change counters go last (the deletes above bumped them): the
+            // in-memory index drops a source that has no counters.
+            try connection.execute("DELETE FROM embedding_revisions WHERE source_id = ?", source)
         }
         storedFileFingerprints[sourceID] = nil
+        Task { [vectorIndex] in await vectorIndex.forget(sourceID: sourceID) }
     }
 
     func replace(
@@ -1026,38 +1050,253 @@ actor NotchBrainDatabase: VectorStore {
 
     func upsert(_ embedding: StoredEmbedding) throws {
         try ensureMigrated()
-        try insert(embedding)
+        try connection.transaction {
+            try insert(embedding)
+        }
     }
 
-    func nearest(to vector: [Float], limit: Int) throws -> [UUID] {
-        try nearestChunks(to: vector, limit: limit).map(\.id)
+    func nearest(to vector: [Float], indexIdentifier: String, limit: Int) async throws -> [UUID] {
+        try await nearestChunkMatches(to: vector, indexIdentifier: indexIdentifier, limit: limit).matches.map(\.chunk.id)
     }
 
     func nearestChunks(
         to vector: [Float],
+        indexIdentifier: String,
         limit: Int,
         sourceIDs: Set<UUID>? = nil
-    ) throws -> [StoredChunk] {
-        try ensureMigrated()
-        guard !vector.isEmpty, sourceIDs?.isEmpty != true else { return [] }
-        let orderedSourceIDs = sourceIDs?.sorted { $0.uuidString < $1.uuidString } ?? []
-        let sourceClause = orderedSourceIDs.isEmpty
-            ? ""
-            : " WHERE c.source_id IN (\(Array(repeating: "?", count: orderedSourceIDs.count).joined(separator: ",")))"
-        let embeddings = try connection.rows(
-            "SELECT e.chunk_id, e.vector FROM embeddings e JOIN chunks c ON c.id = e.chunk_id\(sourceClause)",
-            orderedSourceIDs.map { .text($0.uuidString) }
+    ) async throws -> [StoredChunk] {
+        try await nearestChunkMatches(
+            to: vector,
+            indexIdentifier: indexIdentifier,
+            limit: limit,
+            sourceIDs: sourceIDs
+        ).matches.map(\.chunk)
+    }
+
+    /// Vector search with a prepared question (`EmbeddingQuery`).
+    func nearestChunkMatches(
+        to query: EmbeddingQuery,
+        limit: Int,
+        sourceIDs: Set<UUID>? = nil
+    ) async throws -> VectorSearchResult {
+        try await nearestChunkMatches(
+            to: query.vector,
+            indexIdentifier: query.indexIdentifier,
+            limit: limit,
+            sourceIDs: sourceIDs
         )
-        let scored = try embeddings.compactMap { row -> (UUID, Double)? in
-            let chunkID = try row.uuid("chunk_id")
-            let stored = try JSONDecoder().decode([Float].self, from: try row.data("vector"))
-            return (chunkID, cosineSimilarity(vector, stored))
+    }
+
+    /// Vector search: the live chunks whose stored vectors are closest to
+    /// `vector`, best first, each with its raw cosine similarity, and which
+    /// sources were searched, are still loading, or were left out.
+    ///
+    /// Only vectors stored under `indexIdentifier` (see `EmbeddingQuery`)
+    /// and with the query's dimension are compared, and only those of
+    /// `sourceIDs` when it is given. The scoring runs in
+    /// `EmbeddingVectorIndex`, so this actor is free while it does. A failure
+    /// inside the vector index is reported as `failed`, not thrown; only this
+    /// database's own reads throw.
+    func nearestChunkMatches(
+        to vector: [Float],
+        indexIdentifier: String,
+        limit: Int,
+        sourceIDs: Set<UUID>? = nil
+    ) async throws -> VectorSearchResult {
+        try ensureMigrated()
+        guard limit > 0, !vector.isEmpty, sourceIDs?.isEmpty != true else { return VectorSearchResult() }
+        let search: EmbeddingVectorIndex.SearchResult
+        do {
+            // A cached source can be a few writes behind while it is being
+            // brought up to date, and its deleted chunks are dropped below,
+            // so a few more are asked for than are returned.
+            search = try await vectorIndex.nearest(
+                to: vector,
+                indexIdentifier: indexIdentifier,
+                sourceIDs: sourceIDs,
+                limit: limit + max(limit, 8),
+                from: self
+            )
+        } catch {
+            logger.notice("Vector search failed in the vector index; keyword results stand alone")
+            return VectorSearchResult(failed: true)
         }
-        let bestIDs = scored.sorted { $0.1 > $1.1 }.prefix(limit).map(\.0)
-        return try bestIDs.compactMap { id in
-            guard let row = try connection.row("SELECT id, document_id, source_id, text, start_offset, end_offset, page_number, line_start, line_end FROM chunks WHERE id = ? AND is_deleted = 0", [.text(id.uuidString)]) else { return nil }
-            return try StoredChunk(row: row)
+        // The chunk rows decide what is still live and still inside the
+        // requested sources.
+        let chunks = try liveChunks(ids: search.hits.map(\.chunkID), sourceIDs: sourceIDs)
+        let matches = search.hits.compactMap { hit in
+            chunks[hit.chunkID].map { VectorChunkMatch(chunk: $0, cosineSimilarity: hit.cosineSimilarity) }
         }
+        return VectorSearchResult(
+            matches: Array(matches.prefix(limit)),
+            searchedSourceIDs: search.searchedSourceIDs,
+            pendingSourceIDs: search.pendingSourceIDs,
+            skippedSourceIDs: search.skippedSourceIDs
+        )
+    }
+
+    /// Cache counters of the in-memory vector index (counts and bytes only).
+    func vectorIndexStatistics() async -> EmbeddingVectorIndex.Statistics {
+        await vectorIndex.statistics()
+    }
+
+    /// Returns once the in-memory vector index is not loading anything.
+    func waitForVectorIndex() async {
+        await vectorIndex.waitUntilIdle()
+    }
+
+    /// Change counters per source for one index identifier, kept by
+    /// triggers on the `embeddings` table: `revision` moves on every insert,
+    /// update and delete of a stored vector (including deletes cascaded from
+    /// chunks and documents), `removals` on deletes, `rewrites` on updates in
+    /// place. One tiny indexed read per search.
+    func embeddingRevisions(indexIdentifier: String) throws -> [UUID: EmbeddingRevision] {
+        try ensureMigrated()
+        var revisions: [UUID: EmbeddingRevision] = [:]
+        for row in try connection.rows(
+            "SELECT source_id, revision, removals, rewrites FROM embedding_revisions WHERE index_identifier = ?",
+            [.text(indexIdentifier)]
+        ) {
+            revisions[try row.uuid("source_id")] = EmbeddingRevision(
+                revision: try row.integer("revision"),
+                removals: try row.integer("removals"),
+                rewrites: try row.integer("rewrites")
+            )
+        }
+        return revisions
+    }
+
+    /// Row IDs of one source's vectors under one identifier in
+    /// `(after, through]`, ascending. Answered from
+    /// `embeddings_identifier_source_index` alone (an index entry ends in the
+    /// row ID), without reading a vector.
+    func embeddingRowIDs(
+        sourceID: UUID,
+        indexIdentifier: String,
+        after start: Int64?,
+        through end: Int64,
+        limit: Int
+    ) throws -> [Int64] {
+        try ensureMigrated()
+        var rowIDs: [Int64] = []
+        rowIDs.reserveCapacity(limit)
+        try connection.forEachRow(
+            """
+            SELECT id FROM embeddings
+            WHERE index_identifier = ? AND source_id = ? AND id > ? AND id <= ?
+            ORDER BY id
+            LIMIT ?
+            """,
+            [
+                .text(indexIdentifier), .text(sourceID.uuidString),
+                .integer(Int(start ?? Int64.min)), .integer(Int(end)), .integer(limit)
+            ]
+        ) { statement in
+            rowIDs.append(sqlite3_column_int64(statement, 0))
+        }
+        return rowIDs
+    }
+
+    /// Answered from `embeddings_identifier_source_index` alone.
+    func embeddingVectorCount(sourceID: UUID, indexIdentifier: String) throws -> Int {
+        try ensureMigrated()
+        return try connection.integer(
+            "SELECT COUNT(*) FROM embeddings WHERE index_identifier = ? AND source_id = ?",
+            [.text(indexIdentifier), .text(sourceID.uuidString)]
+        )
+    }
+
+    func embeddingVectorPage(
+        sourceID: UUID,
+        indexIdentifier: String,
+        dimension: Int,
+        after cursor: Int64?,
+        limit: Int
+    ) throws -> EmbeddingVectorPage {
+        try ensureMigrated()
+        guard dimension > 0, limit > 0 else { return EmbeddingVectorPage() }
+        let byteCount = dimension * EmbeddingVectorCodec.bytesPerComponent
+        // This runs once per stored vector of a source, in a debug build too,
+        // so each row is a few C calls and one copy straight from SQLite's
+        // buffer into the page: no row dictionary, no `Data`, no `String`.
+        // Rows are read in `id` order: the order they were inserted and lie
+        // in the file, so a cold load is mostly sequential I/O, and vectors
+        // added later always come after the cursor
+        // (`embeddings_identifier_source_index` ends in the row ID like every
+        // index, and serves this query directly).
+        var chunkIDs: [UUID] = []
+        chunkIDs.reserveCapacity(limit)
+        var rowIDs: [Int64] = []
+        rowIDs.reserveCapacity(limit)
+        var rowCount = 0
+        var lastRowID = cursor
+        var vectors = try [Float](unsafeUninitializedCapacity: limit * dimension) { buffer, initializedCount in
+            try connection.forEachRow(
+                """
+                SELECT id, chunk_id, vector FROM embeddings
+                WHERE index_identifier = ? AND source_id = ? AND id > ?
+                ORDER BY id
+                LIMIT ?
+                """,
+                [
+                    .text(indexIdentifier), .text(sourceID.uuidString),
+                    .integer(Int(cursor ?? Int64.min)), .integer(limit)
+                ]
+            ) { statement in
+                rowCount += 1
+                lastRowID = sqlite3_column_int64(statement, 0)
+                var id: uuid_t = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+                // A vector of another dimension cannot be compared with the query.
+                guard let text = sqlite3_column_text(statement, 1),
+                      withUnsafeMutableBytes(of: &id, { bytes in
+                          uuid_parse(
+                              UnsafeRawPointer(text).assumingMemoryBound(to: CChar.self),
+                              bytes.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                          )
+                      }) == 0,
+                      let blob = sqlite3_column_blob(statement, 2),
+                      Int(sqlite3_column_bytes(statement, 2)) == byteCount else { return }
+                EmbeddingVectorCodec.decode(
+                    blob,
+                    byteCount: byteCount,
+                    into: buffer.baseAddress! + chunkIDs.count * dimension
+                )
+                chunkIDs.append(UUID(uuid: id))
+                rowIDs.append(lastRowID ?? 0)
+                initializedCount = chunkIDs.count * dimension
+            }
+        }
+        if chunkIDs.count < limit {
+            // Do not keep a full page of capacity for a partly filled one.
+            let componentCount = chunkIDs.count * dimension
+            vectors = componentCount == 0 ? [] : [Float](unsafeUninitializedCapacity: componentCount) { buffer, initializedCount in
+                vectors.withUnsafeBufferPointer { filled in
+                    buffer.baseAddress!.update(from: filled.baseAddress!, count: componentCount)
+                }
+                initializedCount = componentCount
+            }
+        }
+        return EmbeddingVectorPage(chunkIDs: chunkIDs, rowIDs: rowIDs, vectors: vectors, cursor: lastRowID, hasMore: rowCount == limit)
+    }
+
+    private func liveChunks(ids: [UUID], sourceIDs: Set<UUID>?) throws -> [UUID: StoredChunk] {
+        guard !ids.isEmpty else { return [:] }
+        let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
+        let rows = try connection.rows(
+            """
+            SELECT c.id, c.document_id, c.source_id, c.text, c.start_offset, c.end_offset, c.page_number, c.line_start, c.line_end
+            FROM chunks c
+            WHERE c.id IN (\(placeholders)) AND \(Self.liveChunkPredicate)
+            """,
+            ids.map { .text($0.uuidString) }
+        )
+        var chunks: [UUID: StoredChunk] = [:]
+        for row in rows {
+            let chunk = try StoredChunk(row: row)
+            guard sourceIDs?.contains(chunk.sourceID) != false else { continue }
+            chunks[chunk.id] = chunk
+        }
+        return chunks
     }
 
     /// Returns a small, secondary evidence set that shares an extracted entity with direct matches.
@@ -1452,9 +1691,9 @@ actor NotchBrainDatabase: VectorStore {
     ) throws -> [EmbeddingWorkItem] {
         try ensureMigrated()
         guard limit > 0 else { return [] }
-        return try connection.rows(
+        let rows = try connection.rows(
             """
-            SELECT c.id AS id, c.text AS text
+            SELECT c.id AS id, c.text AS text, c.document_id AS document_id
             FROM chunks c
             LEFT JOIN embeddings e ON e.chunk_id = c.id AND e.index_identifier = ?
             WHERE c.source_id = ? AND c.id > ? AND \(Self.liveChunkPredicate)
@@ -1471,8 +1710,36 @@ actor NotchBrainDatabase: VectorStore {
                 .text(afterChunkID?.uuidString ?? ""),
                 .text(indexIdentifier), .double(now.timeIntervalSince1970), .integer(limit)
             ]
-        ).map { row in
-            EmbeddingWorkItem(chunkID: try row.uuid("id"), text: try row.text("text"))
+        )
+        guard !rows.isEmpty else { return [] }
+
+        // What the embedded header is built from. Read once per document of
+        // the batch, not joined per chunk: the dates sit behind the document
+        // text, and SQLite walks that text to reach them.
+        let sourceKind = try connection.row(
+            "SELECT kind FROM sources WHERE id = ?",
+            [.text(sourceID.uuidString)]
+        ).map { try $0.text("kind") } ?? ""
+        let documentIDs = Array(Set(try rows.map { try $0.text("document_id") }))
+        var headers: [String: (title: String, date: Date?)] = [:]
+        for row in try connection.rows(
+            "SELECT id, title, created_at, modified_at FROM documents WHERE id IN (\(Array(repeating: "?", count: documentIDs.count).joined(separator: ",")))",
+            documentIDs.map(SQLiteValue.text)
+        ) {
+            headers[try row.text("id")] = (
+                try row.text("title"),
+                row.optionalDate("modified_at") ?? row.optionalDate("created_at")
+            )
+        }
+        return try rows.map { row in
+            let header = headers[try row.text("document_id")]
+            return EmbeddingWorkItem(
+                chunkID: try row.uuid("id"),
+                text: try row.text("text"),
+                title: header?.title ?? "",
+                date: header?.date,
+                sourceKind: sourceKind
+            )
         }
     }
 
@@ -1878,10 +2145,22 @@ actor NotchBrainDatabase: VectorStore {
         )
     }
 
+    /// Stores a chunk's vector, replacing any it had. Callers run it inside
+    /// a transaction. A replaced vector is deleted and inserted again rather
+    /// than updated, so it gets a new row ID: the in-memory index then sees
+    /// one removal and one addition instead of having to reread the source.
     private func insert(_ embedding: StoredEmbedding) throws {
+        try connection.execute("DELETE FROM embeddings WHERE chunk_id = ?", [.text(embedding.chunkID.uuidString)])
         try connection.execute(
-            "INSERT INTO embeddings(chunk_id, vector, index_identifier, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(chunk_id) DO UPDATE SET vector = excluded.vector, index_identifier = excluded.index_identifier, updated_at = excluded.updated_at",
-            [.text(embedding.chunkID.uuidString), .blob(try JSONEncoder().encode(embedding.vector)), .text(embedding.indexIdentifier), .double(embedding.updatedAt.timeIntervalSince1970)]
+            """
+            INSERT INTO embeddings(chunk_id, source_id, index_identifier, updated_at, vector)
+            VALUES (?, (SELECT source_id FROM chunks WHERE id = ?), ?, ?, ?)
+            """,
+            [
+                .text(embedding.chunkID.uuidString), .text(embedding.chunkID.uuidString),
+                .text(embedding.indexIdentifier), .double(embedding.updatedAt.timeIntervalSince1970),
+                .blob(EmbeddingVectorCodec.encode(embedding.vector))
+            ]
         )
     }
 
@@ -2159,7 +2438,55 @@ private let migrations: [DatabaseMigration] = [
             "CREATE TABLE IF NOT EXISTS source_file_fingerprints (source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE, fingerprint_key TEXT NOT NULL, byte_count INTEGER NOT NULL, modified_at REAL, document_external_ids BLOB, PRIMARY KEY (source_id, fingerprint_key)) WITHOUT ROWID"
         ],
         afterStatements: moveFileFingerprintsOutOfRecordJSON
-    )
+    ),
+    // Vector storage format `f32le-unit-v1`: raw little-endian Float32, unit
+    // length. The old rows held JSON arrays embedded without task prefixes or
+    // headers; none of them can be searched any more, so the table is rebuilt
+    // empty and the embedding backfill refills it.
+    // - `id` is AUTOINCREMENT: never reused, so every stored vector has an ID
+    //   no earlier vector had. A vector is replaced by deleting its row and
+    //   inserting a new one, so the in-memory index can read "everything
+    //   added since" from a cursor and find deleted rows by comparing IDs.
+    // - `source_id` lets vectors be read per source without touching `chunks`.
+    // - `vector` is the last column, so the others are read without it.
+    // - The triggers keep change counters per source and index identifier
+    //   that the in-memory index checks before each search: `revision` on any
+    //   change, `removals` when a row is deleted (or moved away by an update),
+    //   `rewrites` when an update changes a row in place. They also fire for
+    //   deletes cascaded from chunks, documents and sources.
+    DatabaseMigration(version: 25, statements: [
+        "DROP TABLE IF EXISTS embeddings",
+        "CREATE TABLE embeddings (id INTEGER PRIMARY KEY AUTOINCREMENT, chunk_id TEXT NOT NULL UNIQUE REFERENCES chunks(id) ON DELETE CASCADE, source_id TEXT NOT NULL, index_identifier TEXT NOT NULL, updated_at REAL NOT NULL, vector BLOB NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS embeddings_identifier_chunk_index ON embeddings(index_identifier, chunk_id)",
+        "CREATE INDEX IF NOT EXISTS embeddings_identifier_source_index ON embeddings(index_identifier, source_id)",
+        "CREATE TABLE IF NOT EXISTS embedding_revisions (source_id TEXT NOT NULL, index_identifier TEXT NOT NULL, revision INTEGER NOT NULL, removals INTEGER NOT NULL, rewrites INTEGER NOT NULL, PRIMARY KEY (source_id, index_identifier)) WITHOUT ROWID",
+        """
+        CREATE TRIGGER IF NOT EXISTS embeddings_revision_after_insert AFTER INSERT ON embeddings BEGIN
+            INSERT INTO embedding_revisions(source_id, index_identifier, revision, removals, rewrites)
+            VALUES (NEW.source_id, NEW.index_identifier, 1, 0, 0)
+            ON CONFLICT(source_id, index_identifier) DO UPDATE SET revision = revision + 1;
+        END
+        """,
+        """
+        CREATE TRIGGER IF NOT EXISTS embeddings_revision_after_update AFTER UPDATE ON embeddings BEGIN
+            INSERT INTO embedding_revisions(source_id, index_identifier, revision, removals, rewrites)
+            VALUES (OLD.source_id, OLD.index_identifier, 1, 1, (NEW.source_id IS OLD.source_id AND NEW.index_identifier IS OLD.index_identifier))
+            ON CONFLICT(source_id, index_identifier) DO UPDATE SET revision = revision + 1, removals = removals + 1,
+                rewrites = rewrites + (NEW.source_id IS OLD.source_id AND NEW.index_identifier IS OLD.index_identifier);
+            INSERT INTO embedding_revisions(source_id, index_identifier, revision, removals, rewrites)
+            SELECT NEW.source_id, NEW.index_identifier, 1, 0, 1
+            WHERE NEW.source_id IS NOT OLD.source_id OR NEW.index_identifier IS NOT OLD.index_identifier
+            ON CONFLICT(source_id, index_identifier) DO UPDATE SET revision = revision + 1, rewrites = rewrites + 1;
+        END
+        """,
+        """
+        CREATE TRIGGER IF NOT EXISTS embeddings_revision_after_delete AFTER DELETE ON embeddings BEGIN
+            INSERT INTO embedding_revisions(source_id, index_identifier, revision, removals, rewrites)
+            VALUES (OLD.source_id, OLD.index_identifier, 1, 1, 0)
+            ON CONFLICT(source_id, index_identifier) DO UPDATE SET revision = revision + 1, removals = removals + 1;
+        END
+        """
+    ])
 ]
 
 private enum SQLiteValue {
@@ -2275,6 +2602,25 @@ private final class SQLiteConnection: @unchecked Sendable {
                 }
             }
             result.append(SQLiteRow(values: values))
+        }
+    }
+
+    /// Steps a query and hands each row's statement to `body`, which reads the
+    /// columns it needs with the `sqlite3_column_*` functions. For bulk reads
+    /// where a dictionary and a `Data` copy per row would dominate.
+    func forEachRow(
+        _ sql: String,
+        _ values: [SQLiteValue] = [],
+        _ body: (OpaquePointer) throws -> Void
+    ) throws {
+        let statement = try prepare(sql)
+        defer { sqlite3_finalize(statement) }
+        try bind(values, to: statement)
+        while true {
+            let state = sqlite3_step(statement)
+            if state == SQLITE_DONE { return }
+            guard state == SQLITE_ROW else { throw error() }
+            try body(statement)
         }
     }
 
@@ -2453,13 +2799,4 @@ private extension StoredMessage {
             groundingSourceIDs: (try? JSONDecoder().decode([String].self, from: row.data("grounding_source_ids"))) ?? []
         )
     }
-}
-
-private func cosineSimilarity(_ lhs: [Float], _ rhs: [Float]) -> Double {
-    guard lhs.count == rhs.count, !lhs.isEmpty else { return -.infinity }
-    let dot = zip(lhs, rhs).reduce(Float.zero) { $0 + $1.0 * $1.1 }
-    let lhsLength = sqrt(lhs.reduce(Float.zero) { $0 + $1 * $1 })
-    let rhsLength = sqrt(rhs.reduce(Float.zero) { $0 + $1 * $1 })
-    guard lhsLength > 0, rhsLength > 0 else { return -.infinity }
-    return Double(dot / (lhsLength * rhsLength))
 }

@@ -58,6 +58,10 @@ struct RetrievalTrace: Equatable, Sendable {
     /// skips retrieval, or evidence inherited from the conversation), so
     /// `candidates` says nothing about ranking quality.
     let retrievalRan: Bool
+    /// What the semantic (vector) step of the last retrieval stage covered,
+    /// counts only: searched, still loading, over the memory cap, failed.
+    /// `nil` when no semantic step ran.
+    let semanticSearch: VectorSearchSummary?
     /// Ranked candidates of the last retrieval stage that ran, before
     /// per-source and budget truncation; at most `candidateLimit`.
     let candidates: [RetrievalTraceItem]
@@ -83,12 +87,14 @@ struct RetrievalTrace: Equatable, Sendable {
         rankedCandidates: [RetrievalTraceItem]?,
         evidence: [RetrievalEvidence],
         documents: [RetrievalTraceEvidence] = [],
+        semanticSearch: VectorSearchSummary? = nil,
         terminal: String,
         answer: String
     ) {
         self.plan = plan
         self.route = route
         self.retrievalRan = rankedCandidates != nil
+        self.semanticSearch = semanticSearch
         let rankedCandidates = rankedCandidates ?? []
         self.candidates = Array(rankedCandidates.prefix(Self.candidateLimit))
         let tracedEvidence = evidence.map { evidence in
@@ -120,6 +126,8 @@ struct RetrievalTraceRecorder: Sendable {
     let route: String
     /// `nil` until a retrieval stage has run.
     var rankedCandidates: [RetrievalTraceItem]?
+    /// What the semantic step covered; `nil` until one has run.
+    var semanticSearch: VectorSearchSummary?
 
     func emit(
         terminal: String,
@@ -134,6 +142,7 @@ struct RetrievalTraceRecorder: Sendable {
             rankedCandidates: rankedCandidates,
             evidence: evidence,
             documents: documents(),
+            semanticSearch: semanticSearch,
             terminal: terminal,
             answer: answer
         ))

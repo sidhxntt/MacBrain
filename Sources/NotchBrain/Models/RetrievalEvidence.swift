@@ -51,6 +51,9 @@ struct EvidenceSearchResult: Equatable, Sendable {
     /// truncation, best first. Identifiers and titles only; surfaced solely
     /// through an opt-in `RetrievalTraceSink`.
     var rankedCandidates: [RetrievalTraceItem] = []
+    /// What the semantic (vector) step covered, counts only; `nil` when no
+    /// semantic step ran for this result.
+    var semanticSearch: VectorSearchSummary?
 
     static let empty = Self(evidence: [], isLowConfidence: true)
 }

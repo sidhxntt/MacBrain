@@ -59,14 +59,14 @@ struct SourceFingerprintStorageTests {
         )
         try RawSQLite.execute("""
             DROP TABLE source_file_fingerprints;
-            DELETE FROM schema_migrations WHERE version = 24;
+            DELETE FROM schema_migrations WHERE version >= 24;
             PRAGMA user_version = 23;
             """, at: fixture.databaseURL)
 
         let database = try NotchBrainDatabase(url: fixture.databaseURL)
         try await database.migrate()
 
-        #expect(await database.schemaVersion == 24)
+        #expect(await database.schemaVersion == NotchBrainDatabase.currentSchemaVersion)
         #expect(try RawSQLite.integer("SELECT COUNT(*) FROM source_file_fingerprints", at: fixture.databaseURL) == 4)
         #expect(try RawSQLite.integer(
             "SELECT instr(CAST(record_json AS TEXT), 'documentExternalIDs') FROM source_records",

@@ -81,6 +81,13 @@ actor IndexingJobCoordinator {
     /// job, so later jobs in this process start from it.
     private var learnedEmbeddingBatchSize: Int?
     private var embeddedChunkCountBySource: [UUID: Int] = [:]
+    /// Output sizes seen from models (by canonical name) whose output did not
+    /// have the size their configuration expects; such vectors are stored
+    /// under an identifier naming the size they really have.
+    private var learnedOutputDimensions: [String: Int] = [:]
+    /// Output-size changes seen in the current drain. A model that keeps
+    /// changing size must not keep the drain restarting.
+    private var outputDimensionChangesInDrain = 0
 
     init(database: NotchBrainDatabase) {
         self.init(database: database, configuration: Configuration())
@@ -172,6 +179,7 @@ actor IndexingJobCoordinator {
     }
 
     private func drain() async {
+        outputDimensionChangesInDrain = 0
         repeat {
             rerunRequested = false
             guard let request = latestRequest else { break }
@@ -181,13 +189,21 @@ actor IndexingJobCoordinator {
     }
 
     private func runPass(_ request: DrainRequest) async {
-        let indexIdentifier = EmbeddingIndex.currentIdentifier(embeddingModel: request.embeddingModel)
         let passStartedAt = now()
         sourceRetryNotBefore = sourceRetryNotBefore.filter { $0.value > passStartedAt }
         if let resumeAt = embeddingResumeNotBefore, resumeAt <= passStartedAt {
             embeddingResumeNotBefore = nil
         }
         var embeddingIsHalted = request.embeddingModel.isEmpty || embeddingResumeNotBefore != nil
+        if !embeddingIsHalted {
+            await recheckLearnedOutputDimension(request)
+        }
+        let indexIdentifier = await currentIndexIdentifier(embeddingModel: request.embeddingModel)
+
+        if !request.embeddingModel.isEmpty,
+           (try? await database.metadata(EmbeddingIndex.metadataKey)) != indexIdentifier {
+            try? await database.setMetadata(EmbeddingIndex.metadataKey, value: indexIdentifier)
+        }
 
         if !embeddingIsHalted,
            let queued = try? await database.queueEmbeddingBackfill(
@@ -225,6 +241,13 @@ actor IndexingJobCoordinator {
                     rerunRequested = true
                 case .paused:
                     return
+                case .outputDimensionChanged(let dimension):
+                    // Every job of this pass would write under the old
+                    // identifier. The next pass starts over under the new one.
+                    await learnOutputDimension(dimension, embeddingModel: request.embeddingModel)
+                    outputDimensionChangesInDrain += 1
+                    rerunRequested = outputDimensionChangesInDrain <= 2
+                    return
                 case .failed(let stopsEmbeddingPass):
                     let retryAt = now().addingTimeInterval(configuration.failureCooldown.timeInterval)
                     sourceRetryNotBefore[job.sourceID] = retryAt
@@ -235,6 +258,48 @@ actor IndexingJobCoordinator {
                 }
             }
         }
+    }
+
+    /// The identifier vectors are written under: the configured one, or the
+    /// one for the output size last seen from this model if that differed.
+    private func currentIndexIdentifier(embeddingModel: String) async -> String {
+        let model = EmbeddingModelConfiguration.canonicalName(of: embeddingModel)
+        if !model.isEmpty, learnedOutputDimensions[model] == nil,
+           let stored = try? await database.metadata(EmbeddingIndex.outputDimensionMetadataKey),
+           let separator = stored.lastIndex(of: "|"),
+           stored[..<separator] == model,
+           let dimension = Int(stored[stored.index(after: separator)...]) {
+            learnedOutputDimensions[model] = dimension
+        }
+        return EmbeddingIndex.identifier(embeddingModel: embeddingModel, outputDimension: learnedOutputDimensions[model])
+    }
+
+    /// While vectors are written under a learned output size, one small
+    /// request per pass checks that the model still has that size, so the
+    /// expected model coming back is noticed even when nothing else needs
+    /// embedding. Costs nothing in the normal case: no size was learned.
+    private func recheckLearnedOutputDimension(_ request: DrainRequest) async {
+        let model = EmbeddingModelConfiguration.canonicalName(of: request.embeddingModel)
+        _ = await currentIndexIdentifier(embeddingModel: request.embeddingModel)
+        guard let learned = learnedOutputDimensions[model],
+              let output = try? await request.provider.embeddingsOnce(model: request.embeddingModel, input: [Self.modelCheckInput]),
+              let dimension = output.first?.values.count, dimension > 0, dimension != learned else { return }
+        await learnOutputDimension(dimension, embeddingModel: request.embeddingModel)
+    }
+
+    private func learnOutputDimension(_ dimension: Int, embeddingModel: String) async {
+        let model = EmbeddingModelConfiguration.canonicalName(of: embeddingModel)
+        let expected = EmbeddingModelConfiguration.resolve(embeddingModel).dimensions.nativeCount ?? dimension
+        // The expected size again: nothing to remember, nothing to re-check.
+        learnedOutputDimensions[model] = dimension == expected ? nil : dimension
+        try? await database.setMetadata(
+            EmbeddingIndex.outputDimensionMetadataKey,
+            value: dimension == expected ? "" : "\(model)|\(dimension)"
+        )
+        // Counts only.
+        logger.notice(
+            "Embedding model output size changed: dimensions \(dimension, privacy: .public), configuration expects \(expected, privacy: .public); vectors are stored under an identifier for this size and older ones are re-embedded"
+        )
     }
 
     private func processEmbedding(
@@ -248,6 +313,7 @@ actor IndexingJobCoordinator {
             provider: provider,
             embeddingModel: embeddingModel,
             indexIdentifier: indexIdentifier,
+            inputConfiguration: EmbeddingModelConfiguration.resolve(embeddingModel),
             batchSize: max(1, min(configuration.embeddingBatchSize, learnedEmbeddingBatchSize ?? .max))
         )
         guard await sourceExists(run.job.sourceID) else {
@@ -303,6 +369,8 @@ actor IndexingJobCoordinator {
                 }
             case .paused:
                 return await pause(run)
+            case .outputDimensionChanged(let dimension):
+                return await pauseForOutputDimension(dimension, run: run)
             case .stopped(let stop):
                 return await fail(run, stop: stop)
             }
@@ -344,6 +412,8 @@ actor IndexingJobCoordinator {
             return .done
         case .paused:
             return .paused
+        case .outputDimensionChanged(let dimension):
+            return .outputDimensionChanged(dimension)
         case .failed(let failure):
             if let stop = EmbeddingStop(endingJobAfter: failure) { return .stopped(stop) }
             guard items.count > 1 else {
@@ -450,6 +520,8 @@ actor IndexingJobCoordinator {
             return .done
         case .paused:
             return .paused
+        case .outputDimensionChanged(let dimension):
+            return .outputDimensionChanged(dimension)
         case .failed(let failure):
             if let stop = EmbeddingStop(endingJobAfter: failure) { return .stopped(stop) }
             do {
@@ -485,17 +557,26 @@ actor IndexingJobCoordinator {
         run: inout EmbeddingRun
     ) async -> EmbeddingStoreResult {
         let vectors: [InferenceEmbedding]
-        switch await self.vectors(for: items.map(\.text), policy: policy, run: &run) {
+        // Each chunk is embedded with the model's document prefix and a
+        // one-line header (title, date, kind of source).
+        let inputs = items.map(run.inputConfiguration.documentInput(for:))
+        switch await self.vectors(for: inputs, policy: policy, run: &run) {
         case .vectors(let received): vectors = received
         case .paused: return .paused
         case .failed(let failure): return .failed(failure)
+        }
+        // A model whose output size is not the one the identifier names is
+        // not the model the identifier describes: nothing is stored under it.
+        let outputDimension = vectors.first?.values.count ?? 0
+        if EmbeddingIndex.identifier(embeddingModel: run.embeddingModel, outputDimension: outputDimension) != run.indexIdentifier {
+            return .outputDimensionChanged(outputDimension)
         }
         do {
             let storedCount = try await database.saveEmbeddings(
                 zip(items, vectors).map { item, vector in
                     StoredEmbedding(
                         chunkID: item.chunkID,
-                        vector: vector.values,
+                        vector: run.inputConfiguration.storedVector(from: vector.values),
                         indexIdentifier: run.indexIdentifier,
                         updatedAt: now()
                     )
@@ -530,6 +611,18 @@ actor IndexingJobCoordinator {
                 let vectors = try await run.provider.embeddingsOnce(model: run.embeddingModel, input: texts)
                 guard vectors.count == texts.count, vectors.allSatisfy({ !$0.values.isEmpty }) else {
                     throw IncompleteEmbeddingBatch()
+                }
+                // An output with no direction (all zeros) or a non-finite
+                // component would be stored as a vector that matches nothing
+                // or everything alike. It counts as a failed input, so the
+                // batch is split until the input stands alone and is set
+                // aside, and the model check catches a model that does this
+                // for every input.
+                let outputDimension = vectors[0].values.count
+                guard vectors.allSatisfy({
+                    $0.values.count == outputDimension && run.inputConfiguration.usableStoredVector(from: $0.values) != nil
+                }) else {
+                    throw UnusableEmbeddingOutput()
                 }
                 try Task.checkCancellation()
                 return .vectors(vectors)
@@ -613,6 +706,19 @@ actor IndexingJobCoordinator {
         return .paused
     }
 
+    /// The model's output size no longer matches the identifier this job
+    /// writes under. Nothing of the batch was stored; the job stays open and
+    /// the next pass runs it under the identifier for the new size.
+    private func pauseForOutputDimension(_ dimension: Int, run: EmbeddingRun) async -> EmbeddingJobOutcome {
+        var job = run.job
+        job.state = .pending
+        job.attempts = max(0, job.attempts - 1)
+        job.detail = "The embedding model's output size changed after \(run.embeddedCount) chunks; continues under a new index."
+        job.updatedAt = now()
+        _ = await checkpoint(job)
+        return .outputDimensionChanged(dimension)
+    }
+
     private func fail(_ run: EmbeddingRun, stop: EmbeddingStop) async -> EmbeddingJobOutcome {
         var job = run.job
         job.state = .failed
@@ -662,6 +768,9 @@ private enum EmbeddingJobOutcome {
     /// Stepped aside for other open index work; still has chunks to embed.
     case yielded
     case paused
+    /// The model returned outputs of this size, which the identifier the
+    /// pass writes under does not name.
+    case outputDimensionChanged(Int)
     case failed(stopsEmbeddingPass: Bool)
 }
 
@@ -671,6 +780,7 @@ private struct EmbeddingRun {
     let provider: any InferenceProvider
     let embeddingModel: String
     let indexIdentifier: String
+    let inputConfiguration: EmbeddingModelConfiguration
     /// Chunks per request. Halved when a batch times out and its parts do not.
     var batchSize: Int
     var embeddedCount = 0
@@ -724,6 +834,7 @@ private enum EmbeddingRequestResult {
 private enum EmbeddingStoreResult {
     case stored
     case paused
+    case outputDimensionChanged(Int)
     case failed(EmbeddingAttemptFailure)
 }
 
@@ -731,11 +842,16 @@ private enum EmbeddingRangeResult {
     /// Every chunk of the range is stored or set aside.
     case done
     case paused
+    case outputDimensionChanged(Int)
     case stopped(EmbeddingStop)
 }
 
 private struct IncompleteEmbeddingBatch: LocalizedError {
     var errorDescription: String? { "The local embedding model returned incomplete results." }
+}
+
+private struct UnusableEmbeddingOutput: LocalizedError {
+    var errorDescription: String? { "The local embedding model returned an output with no direction or a non-finite value." }
 }
 
 /// What an embed failure means for the retry policy.
@@ -757,6 +873,10 @@ private enum EmbeddingFailure: Equatable {
     /// or an unreadable or incomplete response. Retry with backoff, then
     /// split the batch.
     case serverFault
+    /// The model answered, but an output has no direction (all zeros) or a
+    /// non-finite component. Asking again gives the same answer, so the batch
+    /// is split to find the input.
+    case unusableOutput
     /// The local database could not read or store the batch. Not the model's
     /// doing, so other sources are still tried.
     case storage
@@ -767,6 +887,8 @@ private enum EmbeddingFailure: Equatable {
             self = .cancelled
         } else if error is IncompleteEmbeddingBatch {
             self = .serverFault
+        } else if error is UnusableEmbeddingOutput {
+            self = .unusableOutput
         } else if let clientError = error as? OllamaClientError {
             switch clientError {
             case .cancelled: self = .cancelled
@@ -790,7 +912,7 @@ private enum EmbeddingFailure: Equatable {
     var isRetryable: Bool {
         switch self {
         case .unreachable, .timedOut, .serverFault, .unknown: true
-        case .cancelled, .modelUnavailable, .rejected, .storage: false
+        case .cancelled, .modelUnavailable, .rejected, .unusableOutput, .storage: false
         }
     }
 
@@ -799,7 +921,7 @@ private enum EmbeddingFailure: Equatable {
     var stopsEmbeddingPass: Bool {
         switch self {
         case .unreachable, .modelUnavailable: true
-        case .cancelled, .timedOut, .rejected, .serverFault, .storage, .unknown: false
+        case .cancelled, .timedOut, .rejected, .serverFault, .unusableOutput, .storage, .unknown: false
         }
     }
 
@@ -811,6 +933,7 @@ private enum EmbeddingFailure: Equatable {
         case .modelUnavailable: "model-unavailable"
         case .rejected: "rejected"
         case .serverFault: "server-fault"
+        case .unusableOutput: "unusable-output"
         case .storage: "storage"
         case .unknown: "other"
         }

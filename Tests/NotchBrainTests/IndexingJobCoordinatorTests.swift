@@ -49,7 +49,11 @@ final class IndexingJobCoordinatorTests: XCTestCase {
         await coordinator.processPending(using: FixedEmbeddingProvider(), embeddingModel: "test-embed")
 
         let jobs = try await database.indexingJobs(sourceID: sourceID)
-        let nearest = try await database.nearest(to: [0.5, 0.5], limit: 1)
+        let nearest = try await database.nearest(
+            to: [0.5, 0.5],
+            indexIdentifier: EmbeddingIndex.currentIdentifier(embeddingModel: "test-embed"),
+            limit: 1
+        )
         XCTAssertTrue(jobs.allSatisfy { $0.state == .completed })
         XCTAssertEqual(nearest, [chunk.id])
     }

@@ -551,7 +551,10 @@ struct EmbeddingBackfillTests {
 
         // Two batches of the large job, then the small job, then the rest of
         // the large job without another stop (nothing else is open by then).
-        let order = await provider.log.requests.compactMap { $0.first?.split(separator: " ").first.map(String.init) }
+        // The chunk text is the last line of what is embedded (the header line comes first).
+        let order = await provider.log.requests.compactMap {
+            $0.first?.split(separator: "\n").last?.split(separator: " ").first.map(String.init)
+        }
         #expect(order == ["LARGE", "LARGE", "SMALL", "LARGE", "LARGE", "LARGE", "LARGE", "LARGE"])
         let largeJob = try #require(try await fixture.embeddingJobs(largeSourceID).first)
         let smallJob = try #require(try await fixture.embeddingJobs(smallSourceID).first)
@@ -590,7 +593,10 @@ struct EmbeddingBackfillTests {
         await IndexingJobCoordinator(database: fixture.database)
             .processPending(using: provider, embeddingModel: Self.model)
 
-        let order = await provider.log.requests.compactMap { $0.first?.split(separator: " ").first.map(String.init) }
+        // The chunk text is the last line of what is embedded (the header line comes first).
+        let order = await provider.log.requests.compactMap {
+            $0.first?.split(separator: "\n").last?.split(separator: " ").first.map(String.init)
+        }
         #expect(order == ["SYNCED-LATER", "BACKFILLED-LATER", "FAILED-FIRST"])
     }
 
@@ -690,7 +696,11 @@ struct EmbeddingBackfillTests {
         try await fixture.database.remove(chunkID: items[0].chunkID)
 
         let stored = try await fixture.database.saveEmbeddings(items.map {
-            StoredEmbedding(chunkID: $0.chunkID, vector: [0.6, 0.8], indexIdentifier: Self.model)
+            StoredEmbedding(
+                chunkID: $0.chunkID,
+                vector: [0.6, 0.8],
+                indexIdentifier: EmbeddingIndex.currentIdentifier(embeddingModel: Self.model)
+            )
         })
 
         #expect(stored == 3)
@@ -978,8 +988,13 @@ struct EmbeddingIndexMigrationTests {
         // indexes and a table, so those are dropped. Migration 15 replaced the
         // keyword index and added a column and two indexes, so the version 13
         // single-column keyword index is put back and the rest removed.
+        // Migration 25 rebuilt the vector table, so the version 13 table is
+        // put back with four JSON vectors stored under the bare model name.
         _ = try runProcess("/usr/bin/sqlite3", [databaseURL.path, """
-            DROP INDEX embeddings_identifier_chunk_index;
+            DROP TABLE embeddings;
+            DROP TABLE embedding_revisions;
+            CREATE TABLE embeddings (chunk_id TEXT PRIMARY KEY NOT NULL REFERENCES chunks(id) ON DELETE CASCADE, vector BLOB NOT NULL, index_identifier TEXT NOT NULL, updated_at REAL NOT NULL);
+            INSERT INTO embeddings SELECT id, CAST('[0.6,0.8]' AS BLOB), 'test-embed', 0 FROM chunks ORDER BY id LIMIT 4;
             DROP INDEX chunks_live_source_index;
             DROP INDEX documents_deleted_index;
             DROP TABLE embedding_failures;
@@ -1008,14 +1023,23 @@ struct EmbeddingIndexMigrationTests {
         let database = try NotchBrainDatabase(url: databaseURL)
         try await database.migrate()
 
-        // Migrations 14, 15, 23 and 24 all ran, in that order, and left their
-        // indexes, column, keyword index and table behind.
+        // Migrations 14, 15, 23, 24 and 25 all ran, in that order, and left
+        // their indexes, column, keyword index and tables behind.
         #expect(await database.schemaVersion == NotchBrainDatabase.currentSchemaVersion)
-        #expect(NotchBrainDatabase.currentSchemaVersion == 24)
+        #expect(NotchBrainDatabase.currentSchemaVersion == 25)
         let after = try runProcess("/usr/bin/sqlite3", ["-readonly", databaseURL.path, """
             SELECT group_concat(version, ',') FROM (SELECT version FROM schema_migrations WHERE version > 13 ORDER BY applied_at, version);
             """ + addedByLaterMigrations])
-        #expect(after.split(separator: "\n").map(String.init) == ["14,15,23,24", "6", "1", "3"])
+        #expect(after.split(separator: "\n").map(String.init) == ["14,15,23,24,25", "6", "1", "3"])
+        // Migration 24's fingerprint table and migration 25's vector tables
+        // live side by side.
+        let tables = try runProcess("/usr/bin/sqlite3", ["-readonly", databaseURL.path, """
+            SELECT group_concat(name, ',') FROM (SELECT name FROM sqlite_master
+            WHERE name IN ('source_file_fingerprints', 'embeddings', 'embedding_revisions', 'embeddings_identifier_source_index',
+                           'embeddings_revision_after_insert', 'embeddings_revision_after_update', 'embeddings_revision_after_delete')
+            ORDER BY name);
+            """])
+        #expect(tables.trimmingCharacters(in: .whitespacesAndNewlines) == "embedding_revisions,embeddings,embeddings_identifier_source_index,embeddings_revision_after_delete,embeddings_revision_after_insert,embeddings_revision_after_update,source_file_fingerprints")
 
         // Keyword search works on the rebuilt index, including by a word form
         // only the new stemming index matches.
@@ -1027,24 +1051,27 @@ struct EmbeddingIndexMigrationTests {
         #expect(try await database.chunks(ids: chunkIDs).count == 6)
         let jobs = try await database.indexingJobs(sourceID: sourceID)
         #expect(Set(jobs.map(\.state)) == [.failed, .completed])
-        #expect(try await database.embeddingCoverage(indexIdentifier: "test-embed")[sourceID]
-            == EmbeddingCoverage(embeddedChunkCount: 4, liveChunkCount: 6))
+        // The four old vectors were JSON under the bare model name: migration
+        // 25 removed them, and every chunk waits for a vector in the new format.
+        let identifier = EmbeddingIndex.currentIdentifier(embeddingModel: "test-embed")
+        #expect(try await database.embeddingCoverage(indexIdentifier: identifier)[sourceID]
+            == EmbeddingCoverage(embeddedChunkCount: 0, liveChunkCount: 6))
 
         // And the upgraded database does the work the new build expects of it:
         // the failed job is re-opened, a chunk can be set aside, the rest embed.
-        let missing = try await database.chunksMissingEmbedding(sourceID: sourceID, indexIdentifier: "test-embed", limit: 10)
-        #expect(Set(missing.map(\.chunkID)) == Set(chunkIDs.suffix(2)))
+        let missing = try await database.chunksMissingEmbedding(sourceID: sourceID, indexIdentifier: identifier, limit: 10)
+        #expect(Set(missing.map(\.chunkID)) == Set(chunkIDs))
         #expect(try await database.recordEmbeddingFailure(
             chunkID: missing[0].chunkID,
-            indexIdentifier: "test-embed",
+            indexIdentifier: identifier,
             category: "rejected",
             initialRetryDelay: 3_600,
             maximumRetryDelay: 86_400
         ) == 1)
-        #expect(try await database.queueEmbeddingBackfill(indexIdentifier: "test-embed") == [sourceID: 1])
+        #expect(try await database.queueEmbeddingBackfill(indexIdentifier: identifier) == [sourceID: 5])
         await IndexingJobCoordinator(database: database)
             .processPending(using: ScriptedEmbeddingProvider(), embeddingModel: "test-embed")
-        #expect(try await database.embeddingCoverage(indexIdentifier: "test-embed")[sourceID]
+        #expect(try await database.embeddingCoverage(indexIdentifier: identifier)[sourceID]
             == EmbeddingCoverage(embeddedChunkCount: 5, liveChunkCount: 6, skippedChunkCount: 1))
         #expect(try await database.indexingJobs(sourceID: sourceID).allSatisfy { $0.state == .completed })
     }
@@ -1066,7 +1093,8 @@ struct IndexDiagnosticsScriptTests {
             if call > 1 { throw OllamaClientError.connection("could not reach Ollama") }
         }
         await coordinator.processPending(using: provider, embeddingModel: "test-embed")
-        let embedded = try #require(try await fixture.database.embeddingCoverage(indexIdentifier: "test-embed").values.map(\.embeddedChunkCount).max())
+        let identifier = EmbeddingIndex.currentIdentifier(embeddingModel: "test-embed")
+        let embedded = try #require(try await fixture.database.embeddingCoverage(indexIdentifier: identifier).values.map(\.embeddedChunkCount).max())
 
         let script = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -1075,13 +1103,14 @@ struct IndexDiagnosticsScriptTests {
             .appendingPathComponent("scripts/index-diagnostics.sh")
         let output = try runProcess(
             "/bin/bash",
-            [script.path, "--db", fixture.databaseURL.path, "--identifier", "test-embed"]
+            // No --identifier: the script reads the one the pass recorded.
+            [script.path, "--db", fixture.databaseURL.path]
         )
 
         #expect(embedded == 5 || embedded == 7)
         // The fixture's connection is open, so its write-ahead log is in use.
         #expect(output.contains("open mode:                read-only (using the write-ahead log that is present)"))
-        #expect(output.contains("test-embed"))
+        #expect(output.contains("current index identifier: \(identifier)"))
         #expect(output.contains("ollama unreachable"))
         // Overall coverage: 5 or 7 of the 12 live chunks.
         #expect(output.contains(String(format: "%.1f%%", 100.0 * Double(embedded) / 12.0)))
@@ -1130,7 +1159,7 @@ struct IndexDiagnosticsScriptTests {
             .appendingPathComponent("scripts/index-diagnostics.sh")
         let output = try runProcess(
             "/bin/bash",
-            [script.path, "--db", databaseAtRest.path, "--identifier", "test-embed"],
+            [script.path, "--db", databaseAtRest.path],
             environment: ["TMPDIR": scratch.path]
         )
 

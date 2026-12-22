@@ -22,9 +22,10 @@
 #
 #   --db          Database to inspect. Default: the app's database,
 #                 ~/Library/Application Support/MacBrain/macbrain.sqlite
-#   --identifier  The current embedding index identifier (today this is the
-#                 embedding model name). Default: the model selected in the
-#                 app's settings, or nomic-embed-text.
+#   --identifier  The current embedding index identifier. Default: the one the
+#                 app last recorded in the database (model, prefix scheme,
+#                 header scheme and storage format), or, for a database the
+#                 app has not indexed with yet, the selected model name.
 
 set -euo pipefail
 
@@ -54,13 +55,6 @@ if [ ! -f "$DB" ]; then
     exit 1
 fi
 
-if [ -z "$IDENTIFIER" ]; then
-    IDENTIFIER="$(defaults read com.macbrain.app "MacBrain.Ollama.selectedEmbeddingModel" 2>/dev/null || true)"
-    [ -n "$IDENTIFIER" ] || IDENTIFIER="nomic-embed-text"
-fi
-case "$IDENTIFIER" in
-    *"'"*) echo "error: the identifier must not contain a single quote" >&2; exit 2 ;;
-esac
 
 # SQLite reads the database through a file: URI so the open mode can be
 # stated exactly. The path is made absolute and the characters a URI treats
@@ -102,6 +96,18 @@ if [ "$(scalar "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name
     echo "error: this does not look like a NotchBrain database (index tables are missing)" >&2
     exit 1
 fi
+
+if [ -z "$IDENTIFIER" ]; then
+    # The indexing pass records the identifier it writes vectors under.
+    IDENTIFIER="$(scalar "SELECT value FROM app_metadata WHERE key = 'embedding_index_identifier';" 2>/dev/null || true)"
+fi
+if [ -z "$IDENTIFIER" ]; then
+    IDENTIFIER="$(defaults read com.macbrain.app "MacBrain.Ollama.selectedEmbeddingModel" 2>/dev/null || true)"
+    [ -n "$IDENTIFIER" ] || IDENTIFIER="nomic-embed-text"
+fi
+case "$IDENTIFIER" in
+    *"'"*) echo "error: the identifier must not contain a single quote" >&2; exit 2 ;;
+esac
 
 # A chunk is live when neither it nor its document is soft-deleted. Written
 # this way so SQLite never has to load a document's text to test the flag.

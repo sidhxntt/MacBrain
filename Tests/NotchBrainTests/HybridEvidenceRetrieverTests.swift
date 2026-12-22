@@ -34,6 +34,29 @@ final class HybridEvidenceRetrieverTests: XCTestCase {
         XCTAssertEqual(result.evidence.first?.sourcePath, "/tmp/product/launch.md")
         XCTAssertEqual(result.evidence.first?.startOffset, 0)
         XCTAssertFalse(result.isLowConfidence)
+        XCTAssertEqual(result.semanticSearch, VectorSearchSummary(matchCount: 2, searchedSourceCount: 1))
+    }
+
+    /// A semantic step that cannot run is reported as failed, not as "no
+    /// match", and keyword evidence still comes back.
+    func testFailedSemanticStepIsReportedAndKeywordEvidenceStands() async throws {
+        let database = try NotchBrainDatabase(url: try temporaryDatabaseURL())
+        let source = StoredSource(kind: "folder", displayName: "Product")
+        let lexical = try await insert(
+            database, source: source, title: "Launch", text: "The launch checklist is ready.", path: "/tmp/launch.md", vector: [1, 0]
+        )
+
+        for provider in [FixedEmbeddingProvider(vector: [0, 0]), FixedEmbeddingProvider(vector: [.nan, 1])] {
+            let result = try await HybridEvidenceRetriever(database: database, provider: provider, embeddingModel: "test-embed")
+                .search("launch checklist", limit: 4)
+            XCTAssertEqual(result.semanticSearch, .failed)
+            XCTAssertEqual(result.evidence.map(\.chunkID), [lexical.id])
+        }
+        let withoutProvider = try await HybridEvidenceRetriever(database: database, embeddingModel: "test-embed")
+            .search("launch checklist", limit: 4)
+        XCTAssertEqual(withoutProvider.semanticSearch, .failed)
+        let lexicalOnly = try await HybridEvidenceRetriever(database: database).searchLexical("launch", limit: 4)
+        XCTAssertNil(lexicalOnly.semanticSearch)
     }
 
     func testHybridSearchDiversifiesSourcesAndCapsContext() async throws {
@@ -163,7 +186,7 @@ final class HybridEvidenceRetrieverTests: XCTestCase {
         try await database.save(source: source)
         let document = StoredDocument(sourceID: source.id, externalID: path, title: title, text: text, sourceLabel: source.displayName, modifiedAt: .now, metadata: ["path": path])
         let chunk = StoredChunk(documentID: document.id, sourceID: source.id, text: text, startOffset: 0, endOffset: text.utf16.count)
-        try await database.replace(document: document, chunks: [chunk], embeddings: [StoredEmbedding(chunkID: chunk.id, vector: vector, indexIdentifier: "test-embed")])
+        try await database.replace(document: document, chunks: [chunk], embeddings: [StoredEmbedding(chunkID: chunk.id, vector: vector, indexIdentifier: EmbeddingIndex.currentIdentifier(embeddingModel: "test-embed"))])
         return chunk
     }
 

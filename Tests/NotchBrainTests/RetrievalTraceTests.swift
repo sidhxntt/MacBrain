@@ -39,6 +39,9 @@ final class RetrievalTraceTests: XCTestCase {
         XCTAssertEqual(trace.evidence.map(\.citationID), ["S1"])
         XCTAssertEqual(trace.evidence.first?.item, top, "Evidence resolves to its ranked candidate.")
         XCTAssertEqual(trace.citations, trace.evidence)
+        // The semantic step ran and searched nothing: no source has vectors
+        // yet. Nothing is pending, left out or failed.
+        XCTAssertEqual(trace.semanticSearch, VectorSearchSummary())
     }
 
     func testTraceMarksRawEvidenceFallbackWhenTheModelOmitsCitations() async throws {

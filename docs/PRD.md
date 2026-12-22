@@ -75,6 +75,17 @@ The app should support a full local index of:
 
 The user must be able to choose which sources and folders are indexed.
 
+Answer-accuracy requirements for the retrieval path:
+
+- Keyword and meaning-based search run together for every evidence search, and an exact name, identifier, or title still ranks first.
+- A general question ("What is Kubernetes?") is answered without the user's local content, even when a local note shares its topic.
+- A personal question phrased without "my" ("When is the dentist?") still searches the user's data; when nothing is found it says so instead of answering from general knowledge.
+- Date, person, and status questions ("meetings next week", "emails from Sam", "overdue reminders", "newest note") are answered from the connectors' stored fields, not by keyword luck.
+- Follow-ups search afresh for the earlier question plus the new one; a model's earlier answer is never used as evidence.
+- The prompt carries the local date, so "tomorrow" and "last Friday" resolve to the right days.
+- Index-format upgrades (chunking, embeddings) re-index by themselves after an update; the user never deletes files.
+- Accuracy is measured on the user's own data with an opt-in harness whose questions and results never leave the Mac (see `eval/README.md`).
+
 ### 4.4 Citations and evidence
 
 Every knowledge-backed answer should show source chips or cards containing, where available:
@@ -97,6 +108,9 @@ Sources:
 - Project brief — `Projects/Acme/plan.md`
 
 The assistant should not present unsupported claims as fact.
+
+<!-- T11-VERIFY -->
+Each cited sentence is checked against the excerpt it cites: its numbers, dates, email addresses, identifiers, and capitalized names must appear there. An answer that fails is regenerated once with the unsupported tokens named, and otherwise replaced by the evidence excerpts. When a question about the user's own data finds no accepted evidence, the reply is a fixed "not found in your connected sources" sentence naming the scope, without a model call.
 
 ### 4.5 Current-context awareness
 
@@ -285,9 +299,10 @@ SwiftUI should own the visual interface, while AppKit should handle edge attachm
 
 - SQLite for metadata, conversations, memories, documents, chunks, and indexing state.
 - SQLite FTS5 for keyword search.
-- `sqlite-vec` or equivalent for vector similarity.
-- Hybrid retrieval using keyword and vector results.
-- Optional reranking for difficult queries.
+- Vector similarity without a third-party extension: normalized Float32 vectors in SQLite, searched from an in-memory 16-bit matrix with Accelerate (`nomic-embed-text` truncated to 256 of 768 dimensions).
+- Hybrid retrieval using keyword (field-weighted BM25) and vector results, fused by reciprocal rank fusion.
+- A local intent check and relevance gate before any local evidence reaches the model.
+- Optional reranking for difficult queries (not yet built).
 - Incremental indexing with file hashes and modification timestamps.
 - Stale-source pruning when files are deleted or moved.
 
@@ -297,7 +312,7 @@ SwiftUI should own the visual interface, while AppKit should handle edge attachm
 - PDFKit connector.
 - Git CLI or Swift Git library.
 - Apple Notes through AppleScript/JXA or available macOS automation APIs.
-- Apple Mail/IMAP connector in a later phase.
+- Apple Mail through its local store (Envelope Index plus full `.emlx` bodies; Full Disk Access). IMAP is not planned.
 - Clipboard via `NSPasteboard`.
 - Screenshot/OCR through Screen Capture and Vision APIs in a later phase.
 
@@ -370,6 +385,8 @@ Do not tightly couple the UI to local-rag internals; use a stable local interfac
 - Indexing should be incremental rather than repeatedly processing entire sources.
 - Model and memory pressure should be visible but unobtrusive.
 - The app should degrade gracefully when Ollama is unavailable or a model cannot fit in memory.
+- The intent check in front of the relevance gate should add at most 0.5 s at the median; it times out after 1.5 s and the rule gate decides alone.
+- A connector sync fails only when it stops making progress (120 s without a heartbeat), not because a large source takes long.
 
 ## 15. Error handling
 
@@ -453,6 +470,11 @@ The MVP is successful if a user can:
 6. Ask a follow-up question.
 7. Add or remove a durable memory.
 8. Use the product without sending data to the cloud.
+
+Answer accuracy is tracked on the user's own questions with `make eval` (hit@6, hit@16, MRR, evidence hit, answer correctness, and leak failures for general questions), and the relevance gate on a held-out question set the implementation was never tuned against (general-question leak rate at most 5%, personal-question recall at least 0.75).
+
+<!-- NUMBERS:eval-overall -->
+<!-- NUMBERS:heldout-gate -->
 
 The decisive product test is:
 

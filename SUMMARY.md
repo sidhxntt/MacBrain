@@ -35,23 +35,31 @@ sends only those excerpts, together with the question, to Ollama.
 ```mermaid
 flowchart TD
     A[User connects Apple Notes] --> B[macOS asks for permission]
-    B -->|Allowed| C[Apple Notes connector reads the selected notes]
+    B -->|Allowed| C[Apple Notes connector reads the notes]
     B -->|Denied| X[NotchBrain shows a recovery message<br/>and does not read Notes]
 
-    C --> D[NotchBrain saves useful note details<br/>title, date, note ID, and text]
-    D --> E[Long notes are split into<br/>smaller readable chunks]
-    E --> F[Keyword index: FTS5<br/>finds exact words, names, and IDs]
-    E --> G[Vector index: embeddings<br/>find similar meanings]
+    C --> D[NotchBrain saves useful note details<br/>title, ISO 8601 date, note ID, and text]
+    D --> E[Long notes are split at headings,<br/>paragraphs, then sentences]
+    E --> F[Keyword index: FTS5 ranked by BM25F<br/>title, body, and metadata weighted]
+    E --> G[Vector index: local embeddings<br/>find similar meanings]
     F --> H[Private local search library<br/>stored on the Mac]
     G --> H
 
-    I[User asks: What is in my note about Aurora?] --> J[NotchBrain searches the local library]
+    I[User asks: What is in my note about Aurora?] --> Y{Asks for a date,<br/>person, or status?}
+    Y -->|Yes| T[Typed connector query<br/>events, mail, messages, reminders, notes]
+    Y -->|No| J[Keyword and meaning-based search together]
     H --> J
-    J --> K[Hybrid retrieval combines<br/>keyword and meaning-based matches]
-    K --> L[NotchBrain keeps only the best<br/>small set of relevant excerpts]
-    L --> M[Bounded prompt<br/>question + excerpts + citation details]
+    H --> T
+    J --> K[Reciprocal rank fusion<br/>orders the candidates]
+    K --> Q[Intent check: the local chat model<br/>labels the question personal or general]
+    Q --> R[Relevance gate keeps only evidence<br/>the question is actually about]
+    R -->|Personal question, nothing accepted| Z[Fixed reply: not found<br/>in your connected sources]
+    R --> L[Small evidence set<br/>at most 2 chunks per document]
+    L --> M[Bounded prompt<br/>today's date + question + excerpts]
     M --> N[Local Ollama model]
-    N --> O[Answer in NotchBrain]
+    N --> V[Citation check: the numbers, dates,<br/>and names of each cited sentence<br/>must appear in its excerpt]
+    V --> O[Answer in NotchBrain]
+    T --> O
     L --> P[Source card and citation<br/>open the original Apple Note]
     O --> P
 ```
@@ -63,17 +71,26 @@ same broad path:
 
 ```text
 Connector → normalized local documents → chunking and indexing →
-keyword + vector retrieval → selected evidence → Ollama → citations
+keyword + vector retrieval → fusion → intent check and relevance gate →
+selected evidence → Ollama → citation check → citations
 ```
 
 What changes is the source-specific information and access boundary. A PDF
 provides a file name and page number; a folder provides a path and heading; a
 Git repository provides repository, branch, commit, and file facts; mail
-provides sender, subject, date, and message/thread details; browser data
-provides a page title and URL. Each connector therefore needs its own
-permission, parser, stable identity, refresh strategy, and way to open the
-original source. Once its data has been normalized into NotchBrain’s common local
-document format, the indexing, retrieval, RAG, and citation flow is the same.
+provides sender, recipients, subject, date, mailbox, and the full message body
+read from Mail's local store; Messages provides one document per conversation
+and day; browser data provides a page title, URL, and visit time. Each
+connector therefore needs its own permission, parser, stable identity, refresh
+strategy, and way to open the original source. Once its data has been
+normalized into NotchBrain’s common local document format, the indexing,
+retrieval, RAG, and citation flow is the same.
+
+Questions that ask for a date range, a person, or a status ("meetings next
+week", "emails from Sam", "overdue reminders", "newest note") take a different
+route: a typed query over the connector's stored fields answers them directly,
+with the matching items as sources. If that query finds nothing, the question
+is searched like any other.
 
 ### Step 1: Connect Notes deliberately
 
@@ -84,27 +101,43 @@ that Notes are unavailable and continues to work with other connected sources.
 ### Step 2: Index the notes
 
 **Indexing** means preparing notes for fast local search. NotchBrain saves a
-consistent local record for each permitted note: its title, text, date, stable
-identity, and enough location information to open the original later. It then
-divides long notes into smaller chunks, so a question about one paragraph does
-not require putting a whole long note into a model prompt.
+consistent local record for each permitted note: its title, text, date
+(normalized to ISO 8601 with a time-zone offset), stable identity, and enough
+location information to open the original later. It then divides long notes
+into smaller chunks, so a question about one paragraph does not require putting
+a whole long note into a model prompt.
 
 Chunking happens **before** NotchBrain builds the keyword and vector indexes. It
 operates on the note’s searchable text/content; title, date, note ID, and
 source location are retained as metadata so a retrieved chunk can still be
-identified and cited. In short: one note becomes several content chunks, then
-each chunk can be added to the keyword and vector indexes.
+identified and cited. The chunker (version 2) splits on structure: headings
+first, then blank-line paragraphs, then sentences, up to 1,200 characters per
+chunk, with overlap only when one paragraph has to be cut. When the chunker
+version changes, NotchBrain re-chunks every affected source on its next sync
+by itself; nobody has to delete the index.
 
 NotchBrain builds two complementary local search aids from those chunks:
 
 - **Keyword index (SQLite FTS5):** finds exact words, names, IDs, paths, and
-  quoted phrases, such as `Aurora` or `AUR-LOCAL-042`.
-- **Vector index (embeddings):** finds similar meaning. It represents each
-  chunk as a list of numbers, so “launch date” can find a note saying “ship on
-  September 15,” even when the exact words differ.
+  quoted phrases, such as `Aurora` or `AUR-LOCAL-042`. Each chunk is indexed in
+  three columns (title, body, and selected metadata values such as sender,
+  attendees, folder, or URL host) with stemming and accent folding, and ranked
+  by a field-weighted BM25 (BM25F): a title match counts three times a body
+  match and a metadata match twice, and each column is length-normalized on
+  its own, so a short contact card no longer outranks a full note.
+- **Vector index (embeddings):** finds similar meaning. Each chunk is embedded
+  with a one-line header (title, date, and source kind) and the model's
+  document prefix (`search_document:` for `nomic-embed-text`). For
+  `nomic-embed-text`, NotchBrain keeps the first 256 of its 768 dimensions
+  (Matryoshka truncation), stored as normalized Float32 and held in memory as
+  16-bit floats under a 512 MB cap. Embedding runs in batches of 32 with
+  retries and backoff, so a busy or restarting Ollama no longer leaves most of
+  the index without vectors; each source shows its embedding coverage.
 
 The vector index is not a separate cloud database. It is local data used with
-NotchBrain’s SQLite-backed knowledge library.
+NotchBrain’s SQLite-backed knowledge library. Changing the embedding model,
+prefixes, dimensions, header, or storage format changes the index identifier,
+and every chunk is re-embedded in the background.
 
 ### Step 3: RAG — retrieve evidence, augment the prompt, and generate an answer
 
@@ -118,17 +151,48 @@ RAG has three connected parts:
 - **Augmentation:** include the selected chunks in the prompt.
 - **Generation:** Ollama writes the answer using that evidence.
 
-For “What is in my note about Aurora?”, NotchBrain searches both indexes.
-Keyword search finds direct mentions of Aurora; vector search finds passages
-with related meaning. This combination is **hybrid retrieval**.
+For “What is in my note about Aurora?”, NotchBrain searches both indexes at
+once. Keyword search finds direct mentions of Aurora; vector search finds
+passages with related meaning. This combination is **hybrid retrieval**. The
+two ranked lists are merged by reciprocal rank fusion (each candidate scores
+`1 / (60 + rank)` in every list that has it), because BM25 and cosine scores
+are on unrelated scales; the raw scores travel with each candidate for the
+next step.
 
-NotchBrain removes duplicates, keeps only authorized excerpts, and applies a
-size budget. Sending every note would be slow, use too much memory, and make
-it easier for the model to mix unrelated facts. If vector search is unavailable,
+Before any local excerpt reaches the model, NotchBrain decides whether the
+question is about the user's own data at all. The **intent check** sends the
+question (and the previous question, for a follow-up) to the selected local
+chat model and asks for one word, PERSONAL or GENERAL. No note, title, or
+excerpt is part of that request, and the log records only the label and the
+time it took. If the model does not answer within 1.5 seconds, the **rule
+gate** (`EvidenceAcceptancePolicy`) decides alone, as it did before. The
+label then steers the gate:
+
+- **Personal:** evidence is accepted by the keyword rules for personal
+  questions, by meaning (top cosine at least 0.60), or by a tie to the user's
+  record. If nothing passes, NotchBrain replies that it could not find the
+  answer in the connected sources instead of answering from general
+  knowledge.
+- **General:** only evidence tied to the user's own record (an identifier, the
+  record's title, a named person, the user's own dates) is kept. A general
+  question such as "What is Kubernetes?" is answered from general knowledge
+  even when a local note about Kubernetes exists.
+
+NotchBrain removes duplicates and near-duplicate passages (such as quoted
+mail threads), keeps at most two chunks per document, passes chunks whole, and
+fits everything into an 8,192-token context with 1,024 tokens reserved for the
+answer. Sending every note would be slow, use too much memory, and make it
+easier for the model to mix unrelated facts. If vector search is unavailable,
 keyword search can still return useful evidence.
 
+A follow-up ("and when is it due?") runs a fresh search for the earlier
+question plus the new one, and may carry over at most two chunks the previous
+answer cited. The model's own earlier answer is never used as evidence.
+
 NotchBrain does not feed the complete index to the model. It sends only the
-small, relevant, sorted evidence set for the user’s current question.
+small, relevant, sorted evidence set for the user’s current question, plus
+today's local date, weekday, and time, so "tomorrow" and "next week" mean the
+right days.
 
 For the Aurora question, Ollama might receive:
 
@@ -145,4 +209,46 @@ Evidence from an authorized local note:
 Ollama receives this small relevant package—not the entire Apple Notes library.
 NotchBrain attaches a citation/source card so the user can inspect the original
 note. The model is asked to acknowledge missing or conflicting evidence rather
-than present a guess as fact.
+than present a guess as fact. When the excerpts do not hold the answer, the
+model replies with a fixed signal and NotchBrain shows a not-found sentence
+with the closest matches instead of an invented answer.
+
+<!-- T11-VERIFY -->
+### Step 4: Check the answer before showing it
+
+A citation proves only that an excerpt exists. NotchBrain also checks that the
+excerpt supports the sentence that cites it: every number, date (in any
+format), email address, identifier (version string, ticket or order number,
+URL or host), and capitalized name in a cited sentence must appear, after
+normalization, in the excerpt or excerpts it cites. Sentence-initial capitals
+and common words are ignored. If a sentence fails, the model is asked once
+more with an instruction naming the unsupported tokens; if the second answer
+fails too, NotchBrain shows the evidence excerpts instead. Citation markers
+that point nowhere (`[Q3]`, `[S9]` when there are six excerpts) and markers
+copied from earlier answers in the conversation are removed before the
+history is sent to the model.
+
+When a question is about the user's own data (the intent check says personal,
+the question uses personal wording, names a source, or the user picked a
+source) and no evidence is accepted, NotchBrain replies with a fixed sentence
+naming the scope, without calling the model. That reply is never cached.
+Typed connector queries keep their own "nothing found" texts, and general
+questions are unaffected.
+
+### Cached answers
+
+Answers can be replayed from a local response cache. The cache key holds a
+pipeline version, the chat model, the embedding index identifier, the source
+revision, the local day, and the time zone, so an answer written by an older
+retrieval or prompt, or on another day, is never replayed. Questions that
+depend on the date ("due tomorrow", "next meeting", "latest email"), follow-ups,
+questions with attached context, and not-found replies are never cached.
+
+## Measuring answer accuracy
+
+`make eval` runs the real answer pipeline over a private copy of the user's
+own index against a gitignored questions file (`eval/questions.local.json`)
+and writes counts and metrics only, never answers or titles. See
+[eval/README.md](eval/README.md).
+
+<!-- NUMBERS:eval-overall -->

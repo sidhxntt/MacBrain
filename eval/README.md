@@ -86,7 +86,7 @@ next run.
 | `NOTCHBRAIN_EVAL_PREPARE_BUDGET_MIN` | `30` (minutes the `embed` step may run) |
 | `NOTCHBRAIN_EVAL_PREPARED_CACHE` | `0`; `1` keeps the prepared copy for the next run |
 | `NOTCHBRAIN_EVAL_PREPARED_CACHE_DIR` | `eval/snapshots` in this checkout |
-| `NOTCHBRAIN_EVAL_INTENT` | on (the app's intent check in front of the rule gate); `off` measures the rule gate alone |
+| `NOTCHBRAIN_EVAL_INTENT` | on (the app's intent check, asked with `NOTCHBRAIN_LIVE_CHAT_MODEL`, in front of the rule gate); `off` measures the rule gate alone |
 
 To score against a fixed copy of your data (for example one taken before an
 index-format change), put the copy in `eval/snapshots/<name>/` and set
@@ -196,6 +196,16 @@ NOTCHBRAIN_EVAL_RESULTS_DIR="$PWD/eval/results" \
 make -C ../notchbrain-baseline eval
 ```
 
+### What the pipeline under test does
+
+The harness exercises the app's own answer path, so a result reflects:
+keyword (BM25F) and vector candidates fused by reciprocal rank fusion; the
+intent check and relevance gate; typed connector queries for date, person
+and status questions (route `connector-query`, or `structured-fallback`
+when the typed operation found nothing); the token-budgeted prompt with
+today's date; the not-found sentinel; and the citation checks. The intent
+check sends only the question to the local chat model, like the app.
+
 ## 3. Read the results
 
 Each run writes `eval/results/<yyyyMMdd-HHmmss>-<git short sha>.md` (summary)
@@ -216,6 +226,7 @@ per category. Both are also printed to the test log.
 | Fallback | Answers that are raw evidence excerpts instead of a model answer (terminal `citation-fallback` or `lexical-fallback`). |
 | Leak failures | Public questions that failed the leak check. |
 | Semantic | Questions where vector search contributed at least one retrieval candidate, out of the questions for which a semantic (vector) step ran. `0/n` means vector search ran but found nothing — on a migrated copy without `embed`, usually because no vectors exist. |
+| Citation supported <!-- T11-VERIFY --> | Answers whose cited sentences all passed the citation support check, out of the answers that cite evidence. |
 
 Which questions a column counts:
 
@@ -238,7 +249,7 @@ when a metric does not apply):
 |---|---|
 | `id`, `category`, `connector` | From the questions file. |
 | `route` | How the question was planned: `evidence-search`, `connector-query`, `structured-fallback` (a typed date/person/status operation found nothing, so the question was searched like any other), `connector-capability`, `system`, `casual`, `restricted`, or `none` without a trace. |
-| `terminal` | How it ended, e.g. `ready`, `citation-fallback`, `local-not-found`, `file-ready`, `connector-query`, `local-no-evidence`, `timeout`. `local-not-found` means the model was given evidence and reported that it does not hold the answer; the answer is then a fixed sentence plus the closest matches, not model text. |
+| `terminal` | How it ended, e.g. `ready`, `citation-fallback`, `local-not-found`, `file-ready`, `connector-query`, `local-no-evidence`, `timeout`. `local-not-found` means the model was given evidence and reported that it does not hold the answer; the answer is then a fixed sentence plus the closest matches, not model text. `local-no-evidence` means the relevance gate accepted nothing for a question about your own data (or a named source), and the fixed "couldn't find this in your connected sources" reply was given without calling the model. |
 | `candidateCount`, `evidenceCount` | Traced retrieval candidates (at most 16) and pieces of local content used. |
 | `latencyMs` | Time to the complete answer. |
 | `expectedRank` | 1-based rank of the expected item among the candidates; `null` when it is absent or ranking does not apply. |
@@ -248,6 +259,8 @@ when a metric does not apply):
 | `fallback`, `answerCorrect`, `answerCorrectModel` | As above. |
 | `semanticSearch` | What the semantic step of the last retrieval stage covered, counts only: `matches` (vector candidates), `searched` (sources scored), `pending` (sources still loading when the search stopped waiting), `skipped` (sources over the vector memory cap), `failed` (the question could not be embedded or searched). `null` when no semantic step ran. |
 | `semantic` | `matches` > 0; `null` when no semantic step ran. |
+| `gate` | Why the relevance gate let local evidence in or kept it out; `null` when no retrieval stage ran. Fixed reason codes, flags and scores only, no text: `lexicalAccepted`, `lexicalReason`, `basis` (`none`, `scope`, `identifier`, `keyword`, `named-person`), `topicTieFailed`, `followUp`, `changedTopic`, `publicForm`, `localWording`, `allowsSemantic`, `allowsStrictSemantic`, `strictTierClause`, `semanticAccepted`, `semanticReason`, `asksForUserRecord`, `topCosine`, `topLexicalCoverage`, `semanticCoverageIncomplete`, and the intent check: `intent` (`personal`, `general`, `unavailable` when it gave no label, `null` when it was not asked), `intentLatencyMs`, `intentDecision` (`classifier`, `fallback`, `rules`). |
+| `citationSupported` <!-- T11-VERIFY --> | Whether every cited sentence passed the citation support check (its numbers, dates, email addresses, identifiers and capitalized names appear in the cited excerpts); numbers or enums only, `null` when the answer cites nothing. |
 
 The JSON also holds `summary` (overall and per connector), `categorySummary`,
 `skipped` (question ID to reason), and `preparation`:

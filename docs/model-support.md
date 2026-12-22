@@ -22,6 +22,21 @@ The rest of the app depends on a provider-neutral interface:
 
 The embedding role is configured independently; `bge-m3` or `nomic-embed-text` are recommended starting points. Exact model tags remain configurable because availability changes.
 
+The chat model has a second, small job: the **intent check**. Before local evidence is used, NotchBrain asks the selected chat model whether the question is PERSONAL (depends on the user's own records) or GENERAL (general knowledge, how-to, news, advice). The request holds a fixed instruction, the question, and for a follow-up the previous question; never a note, title, or excerpt. It uses temperature 0, `num_predict` 4, and the chat's own context size and keep-alive, so Ollama does not reload the model between the check and the answer. It times out after 1.5 s; a cold, busy, or missing model gives no label and the rule-based relevance gate decides alone. The intent check runs beside meaning-based search, so a warm model adds little to the answer time. <!-- NUMBERS:intent-latency -->
+
+## Embedding models
+
+`EmbeddingModelConfiguration` holds what each embedding model needs:
+
+- **Task prefixes.** `nomic-embed-text` (v1 and v1.5) requires `search_document: ` before indexed passages and `search_query: ` before questions; Ollama sends input unchanged, so NotchBrain adds them. Other models get none unless configured.
+- **Stored dimensions.** For `nomic-embed-text`, `nomic-embed-text:v1.5`, and `nomic-embed-text:137m-v1.5-fp16`, NotchBrain keeps the first 256 of the 768 output dimensions (Matryoshka representation learning) and re-normalizes them: a third of the memory for a small loss in retrieval quality. Other models keep their native size. A model that returns an unexpected size is stored whole under its own identifier.
+- **Header.** Each chunk is embedded as prefix + one header line (title, date, source kind) + text.
+- **Index identifier.** Model, prefix scheme, dimension scheme, header scheme, and storage format (`f32le-unit-v1`) form the identifier stored with every vector. Vector search only compares vectors under the query's identifier, and changing any part re-embeds the index in the background. Embedding coverage per source is shown in the source list.
+
+Embedding requests go in batches of 32 chunks; failures retry with exponential backoff (2 s doubling to 60 s, 5 attempts, fewer on timeouts), a batch that keeps failing is split to set aside only the chunk the model cannot embed, and a set-aside chunk is retried after an hour, doubling to a day. Folder sources share a budget of 150,000 embedded chunks in priority order; the rest stay searchable by keyword. <!-- NUMBERS:embedding-coverage -->
+
+Vector search holds 16-bit vectors in memory under a 512 MB cap (raise or lower it with `defaults write com.macbrain.app MacBrain.VectorIndex.memoryLimitMB <MB>`). At 256 dimensions one vector costs 536 bytes. <!-- NUMBERS:vector-search-latency -->
+
 ## Hardware policy
 
 The primary target is an Apple-silicon Mac with 24 GB unified memory. The app considers macOS, GPU, CPU, neural engine, Xcode, other apps, model weights, KV cache, embeddings, and context as one shared budget. It should recommend the balanced profile by default, warn before selecting a potentially oversized model, cap evidence and conversation context, and unload idle models where supported.
@@ -30,7 +45,12 @@ Memory pressure or slow generation must produce a clear recommendation: reduce m
 
 ## Prompt and streaming contract
 
-Prompts contain system instructions, the user query, bounded conversation history, authorized live context, and evidence with stable citation IDs. The answerer must distinguish evidence from inference and state when evidence is missing or conflicting. UI state handles partial output, cancellation, timeout, provider failure, and retry without duplicating messages.
+Prompts contain system instructions, the local date (ISO and human-readable), weekday and time, the user query, bounded conversation history, authorized live context labelled as user-provided, and evidence with stable citation IDs. The answerer must distinguish evidence from inference and state when evidence is missing or conflicting; when the excerpts do not contain the answer it replies `NOT_IN_SOURCES`, which NotchBrain turns into a fixed not-found sentence with the closest matches. UI state handles partial output, cancellation, timeout, provider failure, and retry without duplicating messages.
+
+`PromptBudgetPolicy` fixes the budget: `num_ctx` 8,192 tokens, `num_predict` 1,024 for the answer, 512 tokens of headroom for the estimate's error, at most 6 evidence items and 8 history messages. Token counts are estimated from text density (digits, non-Latin scripts, and identifiers count more per character). Requests set `truncate: false` and `shift: false`, so an overflowing prompt fails visibly instead of Ollama silently dropping its start. The streaming watchdog is progress-based: a long answer that keeps producing tokens is not cut off. An answer that stops at the length limit carries a note and is not cached.
+
+<!-- T11-VERIFY -->
+After generation, each cited sentence is checked against its excerpts (numbers, dates, email addresses, identifiers, capitalized names). A failed check triggers one retry with a corrective instruction naming the unsupported tokens; a second failure shows the excerpts instead. Excerpt text is never logged.
 
 ## Setup and recovery
 

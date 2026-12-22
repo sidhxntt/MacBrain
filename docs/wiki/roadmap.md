@@ -4,11 +4,26 @@
 
 The codebase contains the native sidebar and activation policy, SQLite/migrations, source records and connector lifecycle, deterministic chunking, lexical-first/hybrid retrieval, evidence acceptance/citation validation, local chat/memory records, Ollama integration, local system routing, and connector/real-backend stress coverage. These are implemented foundations with focused tests, not a claim that every source or machine-dependent behavior has shipped as a polished release.
 
+## Answer-accuracy work (December 2026)
+
+Delivered on the `answer-accuracy` branch (plan: `docs/plans/2026-12-20-answer-accuracy.md`):
+
+- Real-data eval harness (`make eval`, `make eval-prepared`) with a gitignored questions file.
+- Retrieval: structural chunker v2, BM25F keyword ranking, Matryoshka 256-dimension vectors with task prefixes and headers, reciprocal rank fusion of keyword and vector candidates, batched and retried embedding with backfill and coverage.
+- Relevance: a local intent check (personal or general) in front of the rule gate, with the rule gate as fallback; fresh retrieval for follow-ups; today's date in the prompt; a larger answer and token-aware budget; not-found replies instead of guesses.
+- Typed connector queries for dates, people, and status, with a date-phrase resolver; a versioned response cache.
+- Connectors: progress-based sync watchdog and backoff, calendar slicing, browser and Safari history with locked-database copies, full Mail bodies from `.emlx` including Trash, Messages `attributedBody`, folder size control.
+- Citation support check and deterministic not-found reply. <!-- T11-VERIFY -->
+
+<!-- NUMBERS:eval-baseline-comparison -->
+
 ## MVP hardening work
 
 - Perform clean-machine onboarding, real Ollama/model setup, stream cancellation, and recovery acceptance.
 - Exercise source selection, denial, revocation, pause/resume, deletion, and reauthorization on real macOS permissions.
 - Run representative source corpora for indexing time, query latency, memory pressure, citation usefulness, and connector failure recovery.
+- Re-tune gate thresholds (cosine 0.45 / 0.60 / 0.70 / 0.72) from the cosines the eval records, and re-measure Mail and Messages on a snapshot taken after the new build has re-synced them.
+- Reranking for difficult queries, and a stronger answer to "personal or general" for questions the intent check mislabels.
 - Verify multi-display/Spaces/focus behavior and package/sign/notarize the release path.
 - Keep the acceptance corpus current as connector and retrieval behavior changes.
 

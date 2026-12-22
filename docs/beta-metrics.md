@@ -13,6 +13,34 @@ The beta passes its product test when a clean-machine user can open the sidebar,
 - Unsupported or conflicting fixture questions produce an uncertainty response rather than an invented fact in at least 95% of runs.
 - Incremental indexing does not duplicate unchanged documents or retain deleted fixture sources.
 
+## Real-data answer accuracy
+
+Fixture targets say little about a user's own mix of notes, mail, and messages, so answer accuracy is also measured on the user's data with the opt-in harness in `eval/README.md` (`make eval`; `make eval-prepared` first brings an older snapshot to the current index format). The user writes at least 20 questions whose answers they know into the gitignored `eval/questions.local.json`; the harness runs the real pipeline over a private copy of the index and writes metrics only.
+
+| Metric | What it measures |
+|---|---|
+| hit@6, hit@16, MRR | Retrieval: is the expected item among the first 6 / 16 ranked candidates, and how high. |
+| Evidence hit | The expected item reached the model (or the structured answer). |
+| Answer correct | Every expected fact is in the answer and the expected item is cited. |
+| Answer correct (model) | The same, counting raw-excerpt fallbacks as wrong. |
+| Leak failures | General questions that used local content. Target: 0. |
+| Fallback | Answers that are raw excerpts instead of model text. |
+| Citation supported <!-- T11-VERIFY --> | Share of cited sentences whose numbers, dates, identifiers, and names appear in the cited excerpts. |
+
+Results are broken down per connector and per category (lookup, structured, follow-up, public). Every run is recorded with its commit; compare runs on the same snapshot only, and treat one or two questions either way as model noise.
+
+<!-- NUMBERS:eval-overall -->
+<!-- NUMBERS:eval-by-category -->
+<!-- NUMBERS:eval-by-connector -->
+<!-- NUMBERS:eval-baseline-comparison -->
+
+### Relevance gate on held-out questions
+
+The gate is also measured on a held-out set of synthetic questions that was never shown to the people tuning it: general questions next to local notes on the same topic, personal questions with and without "my", and ambiguous ones. Targets: general-question leak rate at most 5%, personal-question recall at least 0.75, no added leaks on the real-data eval, and median intent-check latency at most 0.5 s.
+
+<!-- NUMBERS:heldout-gate -->
+<!-- NUMBERS:intent-latency -->
+
 ## Responsiveness and reliability
 
 - Sidebar activation feels immediate and does not block on indexing or model startup.
@@ -27,6 +55,9 @@ The beta passes its product test when a clean-machine user can open the sidebar,
 - Context assembly stays within the selected model’s configured budget.
 - The app surfaces memory pressure and provides a smaller-model or search-only fallback.
 - Indexing and generation do not produce unbounded queues or retain cancelled request content.
+- Embedding coverage reaches every live chunk within each source's budget after a sync, without manual retries. <!-- NUMBERS:embedding-coverage -->
+- A large developer folder indexes within a bounded number of chunks and peak memory. <!-- NUMBERS:folder-index-size -->
+- Vector search over the whole index stays well under the responder's retrieval budget. <!-- NUMBERS:vector-search-latency -->
 
 ## Privacy gates
 
@@ -34,4 +65,4 @@ Release is blocked if a default flow sends content to a hosted service, indexes 
 
 ## Beta report
 
-Each beta build records version, OS/hardware class, selected model profile, fixture result counts, latency buckets, error categories, and privacy-test results. Reports exclude source text, prompts, responses, paths, identifiers, and raw telemetry unless the user explicitly exports a diagnostic bundle.
+Each beta build records version, OS/hardware class, selected model profile, fixture result counts, real-data eval summary (counts and rates only), latency buckets, error categories, and privacy-test results. Reports exclude source text, prompts, responses, paths, identifiers, and raw telemetry unless the user explicitly exports a diagnostic bundle.

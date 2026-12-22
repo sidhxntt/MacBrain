@@ -10,9 +10,40 @@ Connector implementations translate native records to `ConnectorDocument`/source
 
 ## Index lifecycle
 
-`LocalSourceCoordinator` reads a connector, applies exclusions, fingerprints relevant content, and delegates changed work to the local repository/database. `DocumentChunker` uses deterministic chunks and stable identities. `IndexingJobCoordinator` tracks resumable embedding/graph work. A reconciled source generation updates changed documents, prunes absent external IDs, refreshes health, and becomes visible atomically.
+`LocalSourceCoordinator` reads a connector, applies exclusions, fingerprints relevant content, and delegates changed work to the local repository/database. `DocumentChunker` (version 2) splits on headings, blank-line paragraphs, then sentences, up to 1,200 characters, and keeps stable identities; a version change re-chunks affected sources on their next sync. `IndexingJobCoordinator` tracks resumable embedding/graph work. A reconciled source generation updates changed documents, prunes absent external IDs, refreshes health, and becomes visible atomically.
+
+### Sync watchdog and retries
+
+Connectors report a heartbeat (per file, batch, or row page) through `SyncHeartbeat`. A sync fails only after 120 s without progress, with a 2-hour overall cap, measured on a clock that stands still while the Mac sleeps. A failed sync keeps the last verified generation. Sources that never synced successfully retry with exponential backoff (5 minutes, doubling to 2 hours) and are picked up again on launch. Folder scans check for cancellation inside enumeration and read loops, and a cancelled `git` process is terminated.
+
+### Embedding jobs
+
+Chunks are embedded in batches of 32 per `/api/embed` request with exponential backoff (2 s doubling to 60 s, 5 attempts). A batch that keeps failing is split until only the chunk the model rejects is set aside (retried after 1 h, doubling to 24 h). Progress is persisted, a long job yields to other index work every 64 batches, and a backfill on launch and after each sync queues every chunk without a vector under the current index identifier. Source health shows embedded / total chunks.
+
+### Keyword and vector indexes
+
+`chunks_fts` has title, body, and meta columns (metadata values only: sender, recipients, attendees, location, folder, list, calendar, chat, author, URL host; no keys, IDs, or paths), tokenized with `porter unicode61 remove_diacritics 2`, and ranked by `notchbrain_bm25f`, a BM25F function with per-column length normalization (title weight 3, meta 2, body 1). Vectors are embedded with the model's task prefix and a title/date/kind header; `nomic-embed-text` keeps 256 of its 768 dimensions. They are stored as normalized Float32 under an index identifier, so a change of model, prefix, dimension, header, or format re-embeds everything.
 
 While a source refreshes, retrieval uses its prior verified state. An incomplete scan is not a new source generation. A paused source preserves prior local data but stops refresh; access revocation removes eligibility until reauthorization and successful sync; deletion removes documents, chunks, embeddings, and FTS records from retrieval.
+
+## Connector specifics
+
+- **Apple Mail** reads Mail's local store (Full Disk Access): the Envelope Index for headers and the `.emlx` / `.partial.emlx` files for full bodies, MIME-decoded (text/plain preferred, HTML stripped, quoted-printable, base64, charsets; 64 KiB cap). Trash is indexed and labelled as Trash; Junk and Drafts are skipped. Every sync reconciles the whole envelope, so deleted or moved mail leaves the index, but reads message files only for new or changed mail, newest first (the newest 20,000 messages are kept; a large first sync continues over several syncs). Fresh mail comes before retries of unreadable files, and per-file denial is counted rather than failing the source.
+- **Messages** decodes text kept only in `attributedBody` and builds one document per conversation and day, split after a fixed number of messages; only changed days are rebuilt.
+- **Calendar** fetches events in one-year slices from two years back to one year ahead (EventKit returns nothing for an open-ended range). Repeating events are expanded from 30 days back to 90 days ahead and described by one series document outside that window. All-day events keep their local day.
+- **Browser profiles** read bookmarks, history, Reading List, downloads, and tabs; Safari history comes from `History.db`. Databases are opened read-only with a busy timeout, and a locked one (Chromium or Firefox while the browser runs) is read from a private temporary copy that is deleted afterwards. Permission, lock, and read failures surface as errors, not as an empty profile.
+- **Books** reports a missing library as unavailable.
+- **Git** bounds `git log` to 5,000 commits and maps a TCC denial to needs-authorization.
+- **Apple Notes** pages its AppleScript (25 notes per script) with yields and heartbeats, and maps a timeout and a missing app to distinct errors.
+- Connector dates (Mail sent date, Notes modified, Messages date, and others) are written as ISO 8601 with an offset at ingestion, so typed date queries and "newest" / "oldest" answers sort correctly.
+
+The source list distinguishes "scan succeeded, no items" from a failure.
+
+## Folder size control
+
+A developer folder is mostly output nobody asks about. `FolderIndexingRules` leaves out, by name and size while listing: dependency, build, and tool-cache directories (`node_modules`, `.venv`, `__pycache__`, `target`, `.next`, `.cache`, and others); `out/` and `generated/` next to a build marker; lock files; minified bundles, `*.map`, and chunk files; data dumps (`*.csv`, `*.jsonl`, `*.sqlite*`, `*.db` and similar above 256 KiB, `*.json` above 512 KiB); code files above 1 MB and documents (Markdown, text, PDF) above 10 MB; extensionless files that do not sniff as text; and linked Git worktrees verifiably duplicating a repository the scan also reads (the "Index duplicate Git worktrees" setting includes them). By content, when a file is read: minified files (most bytes in lines over 1,000 characters), and chunks past 200 per code file or 1,000 per document. Folder sources share an embedding budget of 150,000 chunks, filled in priority order; the rest stay keyword-searchable, and the source shows how far its semantic index reaches.
+
+<!-- NUMBERS:folder-index-size -->
 
 ## Exclusions and limits
 

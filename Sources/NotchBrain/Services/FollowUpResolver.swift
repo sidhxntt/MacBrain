@@ -10,6 +10,15 @@ struct FollowUpContext: Equatable, Sendable {
     let retrievalQuery: String
     /// Index chunks the previous answer cited, in citation order.
     let citedChunkIDs: [UUID]
+    /// Content words of the new question that none of the earlier questions
+    /// used (not request verbs, time words or source names): what this
+    /// question adds. "What about the bathroom?" adds `bathroom`.
+    var newContentTerms: [String] = []
+    /// "What about <something new>?": the question may change the topic, so
+    /// its new words must be tied to the conversation by evidence before the
+    /// earlier questions and cited chunks are used
+    /// (`EvidenceAcceptancePolicy.tiesNewTopic`).
+    var shiftsTopic = false
 }
 
 /// Decides whether a question continues the previous source-grounded answer
@@ -39,13 +48,31 @@ struct FollowUpResolver: Sendable {
     static let maximumEarlierQuestionCharacters = 400
 
     /// `nil` when `question` stands on its own, or when the previous answer
-    /// cited no local source.
-    func resolve(question: String, conversation: [ChatMessage]) -> FollowUpContext? {
-        guard let previousAnswer = conversation.last(where: { $0.role == .assistant }),
-              !previousAnswer.groundingSourceIDs.isEmpty else {
-            return nil
-        }
+    /// cited no local source and the question before it was not about the
+    /// user either.
+    ///
+    /// A question about the user that found nothing ("When is my dentist
+    /// appointment?" → not found) is still continued by its follow-ups
+    /// ("What about next week?", "And Riya's?"): they are searched with its
+    /// words, so they keep its personal wording and its source, and carry no
+    /// chunks. A general question answered without sources ("Who was Ada
+    /// Lovelace?") is not.
+    ///
+    /// - Parameter previousAsksAboutUser: The relevance gate's own reading of
+    ///   the previous question (it may be accepted by meaning, or by the
+    ///   strict tier, over what keyword search found for it), when the
+    ///   caller has one; otherwise its wording decides (`asksAboutUser(_:)`).
+    func resolve(
+        question: String,
+        conversation: [ChatMessage],
+        previousAsksAboutUser: Bool? = nil
+    ) -> FollowUpContext? {
+        guard let previousAnswer = conversation.last(where: { $0.role == .assistant }) else { return nil }
         let asked = conversation.filter { $0.role == .user }.map(\.text)
+        if previousAnswer.groundingSourceIDs.isEmpty {
+            guard let previous = asked.last,
+                  previousAsksAboutUser ?? Self.asksAboutUser(previous) else { return nil }
+        }
         guard continuesConversation(question, after: asked.last) else { return nil }
 
         // "When is it due?" then "Who approved it?": walk back through the
@@ -73,11 +100,77 @@ struct FollowUpResolver: Sendable {
         earlier.reverse()
 
         let query = earlier.map { String($0.prefix(Self.maximumEarlierQuestionCharacters)) } + [question]
+        let newTerms = newContentTerms(of: question, after: chain)
         return FollowUpContext(
             earlierQuestions: earlier,
             retrievalQuery: query.joined(separator: "\n"),
-            citedChunkIDs: previousAnswer.groundingChunkIDs
+            citedChunkIDs: previousAnswer.groundingChunkIDs,
+            newContentTerms: newTerms,
+            shiftsTopic: !newTerms.isEmpty && opensWithTopicShift(question)
+                && SourceVocabulary().scope(in: question) == nil
         )
+    }
+
+    /// The previous question when the previous answer cited nothing: the
+    /// one `previousAsksAboutUser` is about.
+    static func uncitedPreviousQuestion(in conversation: [ChatMessage]) -> String? {
+        guard let previousAnswer = conversation.last(where: { $0.role == .assistant }),
+              previousAnswer.groundingSourceIDs.isEmpty else { return nil }
+        return conversation.last(where: { $0.role == .user })?.text
+    }
+
+    /// A question about the user's own material: personal wording, a
+    /// private attribute or a date of the user's time, or a named source,
+    /// and not a general-knowledge form.
+    static func asksAboutUser(_ question: String) -> Bool {
+        let form = QuestionForm(question)
+        guard !form.isPublic else { return false }
+        return form.isLocalWording || form.refersToUserLife || SourceVocabulary().scope(in: question) != nil
+    }
+
+    /// Content words of `question` that the earlier questions did not use.
+    func newContentTerms(of question: String, after earlierQuestions: [String]) -> [String] {
+        let earlier = Set(earlierQuestions.flatMap { SourceVocabulary.normalize($0).tokens })
+        var seen = Set<String>()
+        return SourceVocabulary.normalize(question).tokens.filter { token in
+            Self.isContentWord(token)
+                && !earlier.contains(token)
+                && !Self.requestVerbs.contains(token)
+                && !Self.leadIns.contains(token)
+                && token != "same"
+                && !Self.reflexives.contains(token)
+                && !Self.timeWords.contains(token)
+                && !Self.sourceWords.contains(token)
+                && seen.insert(token).inserted
+        }
+    }
+
+    /// "What about …", "How about …", "Same for …", and bare phrases ("And
+    /// Kubernetes?", "Docker images?").
+    private func opensWithTopicShift(_ question: String) -> Bool {
+        let all = SourceVocabulary.normalize(question).tokens
+        let tokens = all.drop(while: Self.leadIns.contains)
+        let text = tokens.joined(separator: " ")
+        return Self.topicShiftOpeners.contains { text.hasPrefix($0 + " ") }
+            || Self.isFragmentFollowUp(all)
+    }
+
+    /// A phrase of content words only: at most three after "and"/"also"/
+    /// "same for", at most two on its own.
+    static func isFragmentFollowUp(_ allTokens: [String]) -> Bool {
+        var tokens = allTokens[...]
+        var joined = false
+        if tokens.starts(with: ["same", "for"]) {
+            tokens = tokens.dropFirst(2)
+            joined = true
+        }
+        while let first = tokens.first, leadIns.contains(first) {
+            if ["and", "also", "plus"].contains(first) { joined = true }
+            tokens = tokens.dropFirst()
+        }
+        guard !tokens.isEmpty, tokens.count <= (joined ? 3 : 2) else { return false }
+        return tokens.allSatisfy { isContentWord($0) && !requestVerbs.contains($0) || $0 == "the" }
+            && tokens.contains(where: isContentWord)
     }
 
     /// Whether `question` reads as a continuation, judged by its wording alone.
@@ -97,6 +190,9 @@ struct FollowUpResolver: Sendable {
         let hasIdentifier = EvidenceAcceptancePolicy().containsDistinctiveIdentifier(in: question)
         if wording.isGeneralKnowledgeQuestion(hasIdentifier: hasIdentifier) { return false }
         if wording.opensLikeContinuation { return true }
+        // "And Kubernetes?", "Also the bathroom?", "Same for Riya?", "Docker
+        // images?": a bare phrase after an answer asks the same about it.
+        if Self.isFragmentFollowUp(prompt.tokens) { return true }
         // "When?", "How much?", "Why not?": nothing here can be searched for.
         if tokens.allSatisfy(Self.functionWords.contains) { return true }
 
@@ -171,6 +267,22 @@ struct FollowUpResolver: Sendable {
             let free = (bodyStart..<tokens.count).filter(isFreeContentWord)
             if free.isEmpty { return false }
 
+            // "Explain that in simpler terms": a request about the thing just
+            // shown, whatever else it says.
+            if FollowUpResolver.requestOpeners.contains(opener),
+               references.contains(bodyStart),
+               FollowUpResolver.demonstratives.contains(tokens[bodyStart]) {
+                return false
+            }
+            // "How do I contact him?", "Who is she meeting on Friday?", "What
+            // are they charging?": a person the question does not introduce.
+            // A plural with more to say is generic: "How do they make cheese?".
+            if let person = references.first(where: { FollowUpResolver.personalPronouns.contains(tokens[$0]) }),
+               !namesItsOwnAntecedent(before: person) {
+                let isPlural = FollowUpResolver.pluralPronouns.contains(tokens[person])
+                if !isPlural || free.count <= 1 { return false }
+            }
+
             // "How does it work?", "What is it called?": one closing word
             // about a single thing the question points back to.
             let subject = tokens[bodyStart]
@@ -222,6 +334,23 @@ struct FollowUpResolver: Sendable {
                 if tokens[end..<reference].contains(where: FollowUpResolver.clauseBreaks.contains) { return true }
             }
 
+            // "Rust ownership: is it like RAII?", "Kubernetes pods - are they
+            // VMs?", "Tokyo in winter - what is it like?": a phrase in new
+            // words opens the question and the pronoun's clause follows it.
+            if let clauseStart = (1..<max(1, reference)).first(where: { FollowUpResolver.topicClauseOpeners.contains(tokens[$0]) }),
+               reference - clauseStart <= 2,
+               tokens[..<clauseStart].contains(where: isNew),
+               tokens[..<clauseStart].allSatisfy({ isNew($0) || FollowUpResolver.topicLinkers.contains($0) }) {
+                return true
+            }
+            // "People keep telling me Rust is hard, is it?": a tag after a
+            // claim the question makes in new words.
+            if reference == tokens.count - 1, reference >= 2,
+               FollowUpResolver.topicClauseOpeners.contains(tokens[reference - 1]),
+               tokens[..<(reference - 1)].contains(where: ["is", "are", "s", "re"].contains),
+               tokens[..<(reference - 1)].contains(where: isNew) {
+                return true
+            }
             // "What's Kubernetes and how does it work?", "Did Sam reply and
             // what did he say?": a clause in new words only, then a conjunction
             // before the pronoun. Not a bare request ("summarize and explain
@@ -239,6 +368,21 @@ struct FollowUpResolver: Sendable {
         }
     }
 
+    /// "Is it safe to eat raw eggs?", "Does it rain a lot in Seattle?", "How
+    /// much does it cost to rent a car?": the question opens on an `it` that
+    /// stands for nothing or for the clause that follows, a general-knowledge
+    /// frame (`EvidenceAcceptancePolicy.isPublicKnowledgeForm`).
+    static func opensWithDummyIt(_ tokens: [String]) -> Bool {
+        guard let index = tokens.prefix(4).firstIndex(of: "it"), index > 0,
+              tokens[..<index].allSatisfy(dummyItOpeners.contains) else { return false }
+        return isDummyIt(at: index, in: tokens)
+    }
+
+    private static let dummyItOpeners: Set<String> = [
+        "is", "does", "will", "would", "can", "could", "should", "was",
+        "how", "long", "much", "why", "what", "when", "where",
+    ]
+
     /// True when the word at `index` refers to something outside the question.
     private static func pointsBack(at index: Int, in tokens: [String]) -> Bool {
         let previous = index > 0 ? tokens[index - 1] : nil
@@ -246,13 +390,25 @@ struct FollowUpResolver: Sendable {
         switch tokens[index] {
         case "it":
             return !isDummyIt(at: index, in: tokens)
-        case "its", "they", "them", "their", "theirs", "he", "him", "his",
-             "she", "her", "hers", "those":
+        case "they":
+            // "They told me sourdough is gluten free, really?", "They say
+            // Rust is hard": people in general reporting a claim.
+            return !isGenericThey(at: index, in: tokens)
+        case "its", "them", "their", "theirs", "he", "him", "his",
+             "she", "her", "hers", "those",
+             // Hinglish: "uska number kya hai?", "unhone kya bola?".
+             "uska", "uski", "uske", "usko", "usne", "unka", "unki", "unke", "unko", "unhe", "unhone", "iska", "iski", "iske":
             return true
         case "this", "these":
             // "this week" and "this Mac" point at the present, not at the conversation.
             return next.map { !presentNouns.contains($0) } ?? true
         case "that":
+            // "Somebody emailed me that Kubernetes pods are deprecated":
+            // `that` opens the clause reported to the user.
+            if let previous, ["me", "us"].contains(previous), let next, isContentWord(next),
+               tokens[(index + 1)...].prefix(4).contains(where: reportedClauseVerbs.contains) {
+                return false
+            }
             return !introducesClause(thatAt: index, in: tokens)
         case "there":
             // "Who else was there?" refers back; "is there a meeting" does not.
@@ -279,11 +435,36 @@ struct FollowUpResolver: Sendable {
            rest[..<weather].allSatisfy(weatherLinkers.contains) {
             return true
         }
+        // "is it cold in Oslo", "why does it get dark early in winter".
         if let temperature = rest.prefix(3).firstIndex(where: temperatureWords.contains),
            rest[..<temperature].allSatisfy(weatherLinkers.contains),
-           temperature + 1 < rest.count,
-           weatherSettings.contains(rest[temperature + 1]) {
+           rest[(temperature + 1)...].prefix(3).contains(where: weatherSettings.contains) {
             return true
+        }
+        // "why is it called Kubernetes": `it` is the name that follows.
+        if let naming = rest.prefix(2).firstIndex(where: namingWords.contains),
+           rest[..<naming].allSatisfy(predicateLinkers.contains),
+           rest[(naming + 1)...].contains(where: isContentWord) {
+            return true
+        }
+        // "Is GitHub Copilot worth it?": `it` is the subject named before.
+        if index > 0, tokens[index - 1] == "worth", index == tokens.count - 1,
+           tokens[..<(index - 1)].contains(where: isContentWord) {
+            return true
+        }
+        // "Kubernetes autoscaler how it works", "Rust borrow checker why it
+        // fails": `it` is the subject the question named just before the
+        // question word. Not "I don't know how it works" or "Explain why it
+        // failed", where nothing is named.
+        if index >= 2, index + 1 < tokens.count, embeddedQuestionWords.contains(tokens[index - 1]),
+           isContentWord(tokens[index - 2]), !requestVerbs.contains(tokens[index - 2]),
+           !knowingWords.contains(tokens[index - 2]) {
+            return true
+        }
+        // "is it worth it to learn Rust": the second `it` is the clause too.
+        if index > 0, tokens[index - 1] == "worth",
+           let infinitive = rest.prefix(2).firstIndex(of: "to"), infinitive + 2 < rest.count {
+            return rest[(infinitive + 2)...].contains(where: isContentWord)
         }
 
         guard let predicate = rest.prefix(3).firstIndex(where: { !predicateLinkers.contains($0) }),
@@ -303,6 +484,22 @@ struct FollowUpResolver: Sendable {
         return rest[predicate] == "worth" && after.contains(where: isContentWord)
     }
 
+    /// "They told me X is Y", "They say X causes Y": `they` opens the
+    /// question, a reporting verb follows, and the claim has a verb of its own.
+    private static func isGenericThey(at index: Int, in tokens: [String]) -> Bool {
+        guard index == 0, tokens.count > 3, genericReportingVerbs.contains(tokens[1]) else { return false }
+        let claim = tokens[2...].drop(while: { ["me", "us", "that"].contains($0) })
+        return claim.contains(where: isContentWord) && claim.contains(where: reportedClauseVerbs.contains)
+    }
+
+    private static let genericReportingVerbs: Set<String> = [
+        "say", "said", "says", "told", "tell", "claim", "claimed", "reckon", "think", "thought",
+    ]
+
+    private static let reportedClauseVerbs: Set<String> = [
+        "is", "are", "was", "were", "s", "re", "will", "can", "causes", "cause", "makes", "make",
+    ]
+
     /// "the email that Sam sent", "did Sam say that the launch moved": `that`
     /// joins a clause to the words before it instead of pointing back.
     private static func introducesClause(thatAt index: Int, in tokens: [String]) -> Bool {
@@ -315,6 +512,25 @@ struct FollowUpResolver: Sendable {
     private static func isContentWord(_ token: String) -> Bool {
         token.count > 1 && !functionWords.contains(token) && !speakerWords.contains(token)
     }
+
+    /// Open an embedded question: "… how it works".
+    private static let embeddedQuestionWords: Set<String> = ["how", "why", "what", "where", "when"]
+
+    /// Say what the speaker knows or wants about the clause, not name its
+    /// subject: "not sure how it works", "remember why it failed".
+    private static let knowingWords: Set<String> = [
+        "know", "knows", "knew", "understand", "see", "wonder", "wondering", "sure", "idea", "clue",
+        "remember", "forgot", "forget", "learn", "ask", "asked", "unclear", "confused", "curious",
+        "figure", "care", "matter", "matters", "decide", "decided", "said", "says", "mentioned",
+        "told", "wrote", "remind", "don", "dont", "didn", "doesn", "isn", "wasn", "out", "guess",
+    ]
+
+    /// Say nothing new about the topic: "And the passport itself?", "What
+    /// about them instead?".
+    private static let reflexives: Set<String> = [
+        "itself", "themselves", "himself", "herself", "yourself", "myself", "ourselves",
+        "instead", "though", "either", "anyway", "now",
+    ]
 
     /// Words that only hand the turn over; ignored at the start of a question.
     private static let leadIns: Set<String> = [
@@ -344,7 +560,7 @@ struct FollowUpResolver: Sendable {
     ]
 
     /// Words that carry no topic. A question made only of these is elliptical.
-    private static let functionWords: Set<String> = [
+    static let functionWords: Set<String> = [
         "what", "when", "where", "who", "whom", "whose", "which", "why", "how",
         "is", "are", "was", "were", "be", "been", "do", "does", "did", "can", "could",
         "will", "would", "should", "shall", "may", "might", "must", "has", "have", "had",
@@ -359,12 +575,12 @@ struct FollowUpResolver: Sendable {
 
     /// The user and the assistant. Not topics, but a question about them
     /// ("what can you do") is not elliptical either.
-    private static let speakerWords: Set<String> = [
+    static let speakerWords: Set<String> = [
         "i", "me", "my", "mine", "we", "us", "our", "you", "your",
     ]
 
     /// What the user asks the assistant to do; not a topic.
-    private static let requestVerbs: Set<String> = [
+    static let requestVerbs: Set<String> = [
         "summarize", "summarise", "explain", "define", "describe", "translate", "rewrite",
         "write", "teach", "tell", "show", "list", "give", "find", "check", "compare", "read",
     ]
@@ -396,9 +612,19 @@ struct FollowUpResolver: Sendable {
 
     private static let conjunctions: Set<String> = ["and", "but", "or", "because"]
 
+    /// Open the clause after a topic phrase: "Rust ownership: is it …",
+    /// "Tokyo in winter - what is it like".
+    private static let topicClauseOpeners: Set<String> = [
+        "is", "are", "was", "were", "does", "do", "did", "can", "will", "isn", "aren",
+        "what", "how", "why", "where", "when", "who",
+    ]
+
+    /// Join the words of a topic phrase: "Tokyo in winter".
+    private static let topicLinkers: Set<String> = ["in", "of", "for", "on", "at", "with", "the", "a", "an"]
+
     /// After these, a noun is the attribute asked for: "what time", "how many
     /// people".
-    private static let attributeQuestionWords: Set<String> = [
+    static let attributeQuestionWords: Set<String> = [
         "what", "which", "whose", "much", "many",
     ]
 
@@ -425,6 +651,43 @@ struct FollowUpResolver: Sendable {
 
     private static let weatherSettings: Set<String> = [
         "in", "outside", "today", "tomorrow", "tonight", "now", "during", "at",
+        "winter", "summer", "night", "evening", "morning",
+    ]
+
+    /// `it` before these stands for the name that follows.
+    private static let namingWords: Set<String> = ["called", "named", "spelled", "pronounced"]
+
+    /// General-knowledge openers that ask the assistant to do something.
+    private static let requestOpeners: Set<String> = ["explain", "define", "translate", "write", "teach me"]
+
+    private static let demonstratives: Set<String> = ["that", "this", "those", "these"]
+
+    /// Pronouns that stand for people.
+    private static let personalPronouns: Set<String> = [
+        "he", "him", "his", "she", "her", "hers", "they", "them", "their", "theirs",
+    ]
+
+    /// Often generic ("how do they make cheese").
+    private static let pluralPronouns: Set<String> = ["they", "them", "their", "theirs"]
+
+    /// Openers that may move to a new topic.
+    private static let topicShiftOpeners = ["what about", "how about"]
+
+    /// Dates and times: they narrow a topic, they do not change it.
+    static let timeWords: Set<String> = [
+        "today", "tomorrow", "tonight", "yesterday", "week", "weekend", "month", "year",
+        "morning", "afternoon", "evening", "night", "next", "last", "earlier", "later",
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        "january", "february", "march", "april", "june", "july", "august", "september",
+        "october", "november", "december", "time", "date", "day",
+    ]
+
+    /// Names of sources; a question that names one switches source, not topic.
+    static let sourceWords: Set<String> = [
+        "notes", "note", "mail", "email", "emails", "inbox", "calendar", "reminders",
+        "reminder", "contacts", "contact", "messages", "message", "photos", "books",
+        "files", "file", "folder", "documents", "repo", "repository", "browser",
+        "bookmarks", "history",
     ]
 
     /// May stand between `it` and a weather word.

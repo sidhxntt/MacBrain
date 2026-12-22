@@ -22,6 +22,9 @@ struct StreamingChatResponder: ChatResponder {
     /// How often a request waiting for its first token tells the caller it
     /// is alive (`ResponseActivity.writing`).
     let firstTokenHeartbeat: Duration
+    /// Labels a question personal or general in front of the rule gate.
+    /// `nil` leaves the rule gate alone in charge.
+    let intentClassifier: (any QuestionIntentClassifying)?
 
     init(
         provider: any InferenceProvider,
@@ -38,7 +41,8 @@ struct StreamingChatResponder: ChatResponder {
         connectorQueryService: ConnectorQueryService? = nil,
         systemQueryService: SystemQueryService? = nil,
         retrievalTrace: RetrievalTraceSink? = nil,
-        firstTokenHeartbeat: Duration = .seconds(5)
+        firstTokenHeartbeat: Duration = .seconds(5),
+        intentClassifier: (any QuestionIntentClassifying)? = nil
     ) {
         self.provider = provider
         self.repository = repository
@@ -59,6 +63,7 @@ struct StreamingChatResponder: ChatResponder {
         )
         self.retrievalTrace = retrievalTrace
         self.firstTokenHeartbeat = firstTokenHeartbeat
+        self.intentClassifier = intentClassifier
     }
 
     func respond(to prompt: String) async throws -> String {
@@ -204,64 +209,33 @@ struct StreamingChatResponder: ChatResponder {
                     return
                 }
 
-                // `fresh` is what this question's own search returned;
-                // `retrieval` is what the model sees: `fresh` plus, for a
-                // follow-up, chunks the previous answer cited.
+                // `fresh` is what this question's own search returned and the
+                // gate accepted; `retrieval` is what the model sees: `fresh`
+                // plus, for a follow-up, chunks the previous answer cited.
                 var fresh = EvidenceSearchResult.empty
                 var carriedOver = EvidenceSearchResult.empty
                 var retrieval = EvidenceSearchResult.empty
-                var retrievalQuery = prompt
-                var shouldEnrichLexicalEvidence = false
+                var stage = RetrievalStage(question: prompt)
                 if searchesEvidence {
                     request.activity?.report(.searching)
-                    // Evidence always comes from a fresh search. A follow-up is
-                    // searched together with the questions it continues, and
-                    // keeps a bounded share of the chunks its previous answer
-                    // cited; the previous answer's text is never evidence.
-                    let followUp = queryPlanner.followUp(
+                    stage = await gatherLexicalEvidence(
                         prompt: prompt,
-                        conversation: conversation
-                    )
-                    retrievalQuery = followUp?.retrievalQuery ?? prompt
-
-                    let lexical = await Self.retrieveLexicalEvidence(
-                        retrievalQuery,
-                        repository: repository,
-                        timeout: retrievalTimeout,
-                        sourceKinds: evidenceScope
-                    )
-                    let acceptance = EvidenceAcceptancePolicy().evaluate(
-                        prompt: retrievalQuery,
+                        conversation: conversation,
                         scope: evidenceScope,
-                        lexical: lexical
+                        allowsIntent: trace.route != "structured-fallback"
                     )
-                    if evidenceScope != nil || acceptance.accepted {
-                        fresh = lexical
-                        shouldEnrichLexicalEvidence = !lexical.evidence.isEmpty
-                    }
-                    if let followUp, !followUp.citedChunkIDs.isEmpty {
-                        carriedOver = await Self.retrieveCitedEvidence(
-                            followUp.citedChunkIDs,
-                            repository: repository,
-                            timeout: retrievalTimeout,
-                            sourceKinds: evidenceScope
-                        )
-                    }
+                    // A follow-up that turned out to change the topic loses
+                    // the source it inherited along with the rest.
+                    evidenceScope = stage.scope
+                    fresh = stage.lexicalAcceptance.accepted ? stage.lexical : .empty
+                    carriedOver = stage.carriedOver
                     retrieval = fresh.carryingOver(carriedOver).fitting()
-                    trace.rankedCandidates = lexical.rankedCandidates
+                    trace.rankedCandidates = stage.lexical.rankedCandidates
                     trace.carriedOver = carriedOver.rankedCandidates
+                    trace.gate = stage.gateTrace
                     Self.logger.info(
-                        "lexical_count=\(lexical.evidence.count, privacy: .public) accepted=\(acceptance.accepted) reason=\(acceptance.reason, privacy: .public) follow_up=\(followUp != nil) cited_count=\(carriedOver.evidence.count, privacy: .public)"
+                        "lexical_count=\(stage.lexical.evidence.count, privacy: .public) accepted=\(stage.lexicalAcceptance.accepted) reason=\(stage.lexicalAcceptance.reason, privacy: .public) follow_up=\(stage.followUp != nil) topic_tie_failed=\(stage.topicTieFailed) semantic_allowed=\(stage.allowsSemantic) cited_count=\(carriedOver.evidence.count, privacy: .public)"
                     )
-
-                    if evidenceScope != nil, retrieval.evidence.isEmpty {
-                        let response = Self.scopedNoEvidenceMessage
-                        continuation.yield(response)
-                        trace.emit(terminal: "local-no-evidence", answer: response)
-                        continuation.finish()
-                        Self.logTerminal("local-no-evidence", startedAt: requestStartedAt)
-                        return
-                    }
                 }
 
                 let selectedModel = await selectedModel()
@@ -282,6 +256,14 @@ struct StreamingChatResponder: ChatResponder {
                         )
                         continuation.finish()
                         Self.logTerminal("lexical-fallback", startedAt: requestStartedAt)
+                    } else if evidenceScope != nil {
+                        // Meaning-based search needs the model runtime; keyword
+                        // search found nothing in the named sources.
+                        let response = Self.noEvidenceMessage(semanticIncomplete: false)
+                        continuation.yield(response)
+                        trace.emit(terminal: "local-no-evidence", answer: response)
+                        continuation.finish()
+                        Self.logTerminal("local-no-evidence", startedAt: requestStartedAt)
                     } else {
                         continuation.yield(Self.providerUnavailableMessage)
                         trace.emit(
@@ -294,19 +276,139 @@ struct StreamingChatResponder: ChatResponder {
                     return
                 }
 
-                if shouldEnrichLexicalEvidence {
-                    fresh = await Self.retrieveEvidence(
-                        retrievalQuery,
-                        repository: repository,
-                        provider: provider,
-                        embeddingModel: await selectedEmbeddingModel(),
-                        timeout: retrievalTimeout,
-                        sourceKinds: evidenceScope,
-                        lexicalFallback: fresh
+                // The intent check (`QuestionIntentClassifying`) runs beside
+                // meaning-based search, after keyword search, whose titles
+                // are its only view of the user's items. Named sources, a
+                // follow-up to a cited answer and a typed route's fallback
+                // keep the rule gate.
+                let classifier = searchesEvidence && stage.consultsIntent ? intentClassifier : nil
+                if searchesEvidence, stage.runsHybrid || classifier != nil {
+                    let searchesMeaning = stage.runsHybrid || (classifier != nil && !stage.skipsEnrichment)
+                    let hybridSearch: Task<EvidenceSearchResult, Never>?
+                    if searchesMeaning {
+                        let embeddingModel = await selectedEmbeddingModel()
+                        let (query, focus, keywordMatches) = (stage.retrievalQuery, stage.focusQuery, stage.lexical.keywordMatches)
+                        let reportsCoverage = !stage.lexicalAcceptance.accepted
+                        let (repository, provider, timeout, scope, lexicalFallback) =
+                            (repository, provider, retrievalTimeout, evidenceScope, fresh)
+                        hybridSearch = Task {
+                            await Self.retrieveEvidence(
+                                query,
+                                focusQuery: focus,
+                                reportsCoverage: reportsCoverage,
+                                keywordMatches: keywordMatches,
+                                repository: repository,
+                                provider: provider,
+                                embeddingModel: embeddingModel,
+                                timeout: timeout,
+                                sourceKinds: scope,
+                                lexicalFallback: lexicalFallback
+                            )
+                        }
+                    } else {
+                        hybridSearch = nil
+                    }
+                    var intent: QuestionIntent?
+                    var intentLatencyMs: Int?
+                    if let classifier {
+                        let startedAt = ContinuousClock.now
+                        let input = Self.intentInput(stage: stage, conversation: conversation)
+                        // Cancelling the answer while the check runs stops
+                        // the search that runs beside it too.
+                        intent = await withTaskCancellationHandler {
+                            await classifier.classify(input, model: selectedModel)
+                        } onCancel: {
+                            hybridSearch?.cancel()
+                        }
+                        intentLatencyMs = Self.milliseconds(startedAt.duration(to: .now))
+                        if intent == nil {
+                            // Decided by the rule gate only because the check
+                            // gave no label (a cold or busy model): the next
+                            // ask may get one, so this answer is not replayed.
+                            request.grounding?.markProvisional()
+                        }
+                    }
+                    let decision: HybridDecision
+                    switch intent {
+                    case .general:
+                        // Only what the rule gate accepted by a tie to the
+                        // user's own record, never by a shared topic or by
+                        // meaning.
+                        let hybrid = stage.runsHybrid ? await Self.awaiting(hybridSearch) : nil
+                        if hybrid == nil { hybridSearch?.cancel() }
+                        decision = Self.generalDecision(stage: stage, hybrid: hybrid, unchanged: fresh)
+                    case .personal:
+                        let hybrid = await Self.awaiting(hybridSearch)
+                        decision = Self.personalDecision(stage: stage, hybrid: hybrid)
+                    case nil:
+                        if stage.runsHybrid, let hybrid = await Self.awaiting(hybridSearch) {
+                            decision = Self.ruleDecision(stage: stage, hybrid: hybrid)
+                        } else {
+                            hybridSearch?.cancel()
+                            decision = HybridDecision(fresh: fresh, gate: stage.gateTrace, ending: .unchanged)
+                        }
+                    }
+                    var gate = decision.gate
+                    if classifier != nil {
+                        gate.intent = intent.map { $0 == .personal ? .personal : .general } ?? .unavailable
+                        gate.intentLatencyMs = intentLatencyMs
+                        gate.intentDecision = intent == nil ? .fallback : .classifier
+                    }
+                    Self.logger.info(
+                        "intent=\(gate.intent?.rawValue ?? "not-asked", privacy: .public) decision=\(gate.intentDecision.rawValue, privacy: .public) intent_ms=\(intentLatencyMs ?? -1, privacy: .public)"
                     )
-                    retrieval = fresh.carryingOver(carriedOver).fitting()
-                    trace.rankedCandidates = fresh.rankedCandidates
-                    trace.semanticSearch = fresh.semanticSearch
+                    fresh = decision.fresh
+                    retrieval = decision.ending == .general && fresh.evidence.isEmpty
+                        ? .empty : fresh.carryingOver(carriedOver).fitting()
+                    if let hybrid = decision.hybrid {
+                        trace.rankedCandidates = hybrid.rankedCandidates
+                        trace.semanticSearch = hybrid.semanticSearch
+                    }
+                    trace.gate = gate
+
+                    let coverageIncomplete = decision.hybrid?.semanticCoverageIncomplete ?? false
+                    switch decision.ending {
+                    case .rules:
+                        let searchIncomplete = stage.aboutUser && !decision.semanticAccepted && coverageIncomplete
+                        if retrieval.evidence.isEmpty,
+                           evidenceScope != nil || (searchIncomplete && stage.isLookup) || stage.asksForUserRecord {
+                            // Nothing in the named sources; a lookup about the
+                            // user that meaning-based search could not yet check
+                            // everywhere; or a lookup about the user that nothing
+                            // matched: never answered from general knowledge.
+                            let response = evidenceScope != nil
+                                ? Self.noEvidenceMessage(semanticIncomplete: coverageIncomplete)
+                                : searchIncomplete ? Self.personalQuestionWhileIndexingMessage : Self.personalQuestionNotFoundMessage
+                            continuation.yield(response)
+                            trace.emit(terminal: "local-no-evidence", answer: response)
+                            continuation.finish()
+                            Self.logTerminal("local-no-evidence", startedAt: requestStartedAt)
+                            return
+                        }
+                        if retrieval.evidence.isEmpty, searchIncomplete {
+                            // "Write a birthday message for my mom": answered by
+                            // the model, which is told local search is incomplete.
+                            retrieval.notesIncompleteLocalSearch = true
+                        }
+                    case .personal:
+                        let searchIncomplete = !decision.semanticAccepted && coverageIncomplete
+                        if retrieval.evidence.isEmpty, stage.asksSomethingOfRecords {
+                            // The question is about the user's own records and
+                            // none passed: never a general answer.
+                            let response = searchIncomplete
+                                ? Self.personalQuestionWhileIndexingMessage : Self.personalQuestionNotFoundMessage
+                            continuation.yield(response)
+                            trace.emit(terminal: "local-no-evidence", answer: response)
+                            continuation.finish()
+                            Self.logTerminal("local-no-evidence", startedAt: requestStartedAt)
+                            return
+                        }
+                        if retrieval.evidence.isEmpty, searchIncomplete {
+                            retrieval.notesIncompleteLocalSearch = true
+                        }
+                    case .general, .unchanged:
+                        break
+                    }
                 }
 
                 let parts = Self.promptParts(
@@ -327,6 +429,446 @@ struct StreamingChatResponder: ChatResponder {
             continuation.onTermination = { _ in task.cancel() }
         }
     }
+
+    /// The keyword half of the retrieval stage, before the model runtime is
+    /// checked: follow-up resolution, keyword search, the keyword gate and
+    /// the chunks a follow-up carries over. Meaning-based search runs after
+    /// the check (it needs the runtime), over `retrievalQuery`, when
+    /// `runsHybrid`.
+    private func gatherLexicalEvidence(
+        prompt: String,
+        conversation: [ChatMessage],
+        scope: Set<SourceConnectorKind>?,
+        allowsIntent: Bool
+    ) async -> RetrievalStage {
+        let policy = EvidenceAcceptancePolicy()
+        var stage = RetrievalStage(question: prompt)
+        stage.scope = scope
+        // Evidence always comes from a fresh search. A follow-up is searched
+        // together with the questions it continues, and keeps a bounded share
+        // of the chunks its previous answer cited; the previous answer's text
+        // is never evidence.
+        stage.followUp = queryPlanner.followUp(prompt: prompt, conversation: conversation)
+        // The previous answer cited nothing and its question's wording says
+        // nothing about the user: the gate judges that question on what
+        // keyword search finds for it, as it did when it was asked ("Which
+        // gateway is on the todo?" then "And the deadline?").
+        let resolver = FollowUpResolver()
+        if stage.followUp == nil,
+           let previous = FollowUpResolver.uncitedPreviousQuestion(in: conversation),
+           !FollowUpResolver.asksAboutUser(previous),
+           resolver.continuesConversation(prompt, after: previous) {
+            let previousLexical = await Self.retrieveLexicalEvidence(
+                previous,
+                repository: repository,
+                timeout: retrievalTimeout,
+                sourceKinds: scope
+            )
+            if policy.asksAboutUser(prompt: previous, scope: scope, lexical: previousLexical) {
+                stage.followUp = resolver.resolve(question: prompt, conversation: conversation, previousAsksAboutUser: true)
+                stage.continuesLookup = stage.followUp != nil
+            }
+        }
+        if let followUp = stage.followUp {
+            stage.retrievalQuery = followUp.retrievalQuery
+            stage.acceptancePrompt = followUp.retrievalQuery
+            // "What about the bathroom?": the one new word is searched on its
+            // own too, so the earlier question's words cannot drown it.
+            if followUp.shiftsTopic {
+                stage.focusQuery = followUp.newContentTerms.joined(separator: " ")
+            }
+        }
+        stage.lexical = await Self.retrieveLexicalEvidence(
+            stage.retrievalQuery,
+            focusQuery: stage.focusQuery,
+            repository: repository,
+            timeout: retrievalTimeout,
+            sourceKinds: scope
+        )
+        if let followUp = stage.followUp, !followUp.citedChunkIDs.isEmpty {
+            stage.carriedOver = await Self.retrieveCitedEvidence(
+                followUp.citedChunkIDs,
+                repository: repository,
+                timeout: retrievalTimeout,
+                sourceKinds: scope
+            )
+        }
+
+        // "What about Kubernetes?" after a question about the Aurora launch:
+        // unless some chunk ties the new word to the conversation, the
+        // question changed the topic. It is then searched on its own, carries
+        // nothing over, and its own words must pass the gate.
+        if let followUp = stage.followUp, followUp.shiftsTopic,
+           !policy.tiesNewTopic(
+               newTerms: followUp.newContentTerms,
+               earlierQuestions: followUp.earlierQuestions,
+               evidence: stage.lexical.evidence,
+               cited: stage.carriedOver.evidence
+           ) {
+            stage.topicTieFailed = true
+            stage.followUp = nil
+            stage.carriedOver = .empty
+            // Its scope came from the earlier question (`LocalQueryPlanner`);
+            // a question that changes the topic names no source of its own
+            // (`FollowUpContext.shiftsTopic`).
+            stage.scope = nil
+            stage.focusQuery = nil
+            stage.retrievalQuery = prompt
+            stage.acceptancePrompt = prompt
+            stage.overlapPrompt = followUp.newContentTerms.joined(separator: " ")
+            stage.changedTopic = true
+            stage.lexical = await Self.retrieveLexicalEvidence(
+                prompt,
+                repository: repository,
+                timeout: retrievalTimeout,
+                sourceKinds: stage.scope
+            )
+        }
+
+        stage.lexicalAcceptance = policy.evaluate(
+            prompt: stage.acceptancePrompt,
+            scope: stage.scope,
+            lexical: stage.lexical,
+            overlapPrompt: stage.overlapPrompt,
+            changedTopic: stage.changedTopic
+        )
+        stage.resolvedFollowUp = stage.followUp != nil
+        let form = policy.questionForm(stage.acceptancePrompt, evidence: stage.lexical.evidence)
+        stage.actorNames = form.actorNames
+        stage.personNames = Array(Set(
+            LocalAnchor(form: form, evidence: stage.lexical.evidence).personNames
+                + (form.isPersonal ? form.actorNames : [])
+        )).sorted()
+        if stage.lexicalAcceptance.basis == .namedPerson {
+            stage.lexical = policy.keepingChunksNaming(stage.lexicalAcceptance.names, in: stage.lexical)
+        }
+        // "What did we discuss last Tuesday?", "Anything about the venue
+        // next week?": a question bounded by a date of the user's time reads
+        // the records dated inside it. Keyword evidence the gate accepted is
+        // never dropped for a date: its candidates dated in the range come
+        // first. Otherwise the keyword candidates in the range are read, and
+        // when none is, the records of that range that hold the question's
+        // topic (all of them when the date is the whole question).
+        if !stage.changedTopic, let range = policy.userTimeRange(of: stage.question, evidence: stage.lexical.evidence) {
+            stage.dateRange = range
+            if stage.lexicalAcceptance.accepted {
+                if policy.holdsRecordDated(in: range, stage.lexical, prompt: stage.question) {
+                    stage.lexical = policy.puttingDatedFirst(stage.lexical, in: range, prompt: stage.question)
+                } else {
+                    // No accepted candidate is of the question's dates: the
+                    // records of those dates that hold its topic go first,
+                    // up to half the evidence budget, and every accepted
+                    // chunk follows them.
+                    let candidates = await Self.retrieveDatedEvidence(
+                        range.interval,
+                        repository: repository,
+                        timeout: retrievalTimeout,
+                        sourceKinds: stage.scope,
+                        includesEditDated: EvidenceAcceptancePolicy.namesEditDatedRecords(QuestionForm(stage.question))
+                    )
+                    stage.lexical = policy.insertingDated(
+                        policy.keepingDated(candidates, in: range, prompt: stage.question),
+                        before: stage.lexical,
+                        limit: PromptBudgetPolicy.standard.maximumEvidenceItems / 2
+                    )
+                }
+            } else {
+                var dated = policy.keepingDated(stage.lexical, in: range, prompt: stage.question)
+                if dated.evidence.isEmpty {
+                    let candidates = await Self.retrieveDatedEvidence(
+                        range.interval,
+                        repository: repository,
+                        timeout: retrievalTimeout,
+                        sourceKinds: stage.scope,
+                        includesEditDated: EvidenceAcceptancePolicy.namesEditDatedRecords(QuestionForm(stage.question))
+                    )
+                    dated = policy.keepingDated(candidates, in: range, prompt: stage.question)
+                    // Found by date alone: meaning-based search cannot add to it.
+                    stage.skipsEnrichment = !dated.evidence.isEmpty
+                }
+                if !dated.evidence.isEmpty {
+                    stage.lexical = dated
+                    stage.lexicalAcceptance = EvidenceAcceptance(
+                        accepted: true,
+                        reason: "records dated in the question's date range",
+                        basis: .dateRange
+                    )
+                }
+            }
+        }
+        stage.isPersonalOrScoped = stage.scope != nil || form.isLocalWording
+        stage.isLocalWording = form.isLocalWording
+        stage.isLookup = form.isLookup || (form.isQuestionShaped && !stage.lexical.evidence.isEmpty)
+        stage.isPublicForm = form.isPublic
+        stage.allowsSemantic = policy.allowsSemanticAcceptance(
+            prompt: stage.acceptancePrompt,
+            scope: stage.scope,
+            lexical: stage.lexical,
+            changedTopic: stage.changedTopic
+        )
+        // A follow-up to a lookup the gate read by its evidence keeps that
+        // reading: its merged words dilute the keyword coverage the lookup
+        // had, so the strict tier checks it as it would have checked the
+        // lookup.
+        let continuesCheckedLookup = stage.continuesLookup && stage.followUp != nil && !stage.changedTopic
+            && stage.scope == nil && !QuestionForm(prompt).isPublic && !QuestionForm(prompt).asksForAdvice
+        if stage.allowsSemantic || stage.lexicalAcceptance.accepted {
+            stage.strictTier = .denied("not-needed")
+        } else {
+            let tier = policy.strictTier(
+                prompt: stage.acceptancePrompt,
+                scope: stage.scope,
+                lexical: stage.lexical,
+                changedTopic: stage.changedTopic
+            )
+            stage.strictTier = !tier.allowed && continuesCheckedLookup
+                ? EvidenceAcceptancePolicy.StrictTier(kind: .recordTie, clause: "follow-up")
+                : tier
+        }
+        stage.allowsStrictSemantic = stage.strictTier.allowed
+        // "When is the dentist appointment?", "What did Riya say about the
+        // venue?": a lookup about the user, not "What should I cook for my
+        // kids?" or "Write a birthday message for my mom". A question the
+        // strict tier may check only because a keyword candidate covers it
+        // ("Is the hashing ring balanced by default?") is not known to be
+        // about the user: when nothing is accepted it gets a general answer.
+        stage.aboutUser = stage.allowsSemantic || (stage.allowsStrictSemantic && form.refersToUserLife)
+        stage.asksForUserRecord = stage.scope == nil && !form.isPublic && stage.aboutUser
+            && (form.isLookup || (form.isQuestionShaped && !form.asksForAdvice))
+        stage.asksSomethingOfRecords = form.isLookup || (form.isQuestionShaped && !form.asksForAdvice)
+        stage.consultsIntent = allowsIntent && stage.scope == nil
+            && stage.followUp?.citedChunkIDs.isEmpty != false
+        // "What is COVID-19?": a general question accepted only by its
+        // identifier reads only the chunks that hold it, with no enrichment.
+        if stage.lexicalAcceptance.basis == .identifier,
+           policy.isGeneralQuestionNamingNothingLocal(prompt: stage.acceptancePrompt, lexical: stage.lexical) {
+            stage.lexical = policy.chunksHoldingIdentifier(prompt: stage.acceptancePrompt, in: stage.lexical)
+            stage.skipsEnrichment = true
+        }
+        return stage
+    }
+
+    /// The hybrid search's result, or `nil` when none ran. Cancelling the
+    /// answer stops waiting for it.
+    private static func awaiting(_ search: Task<EvidenceSearchResult, Never>?) async -> EvidenceSearchResult? {
+        guard let search else { return nil }
+        return await withTaskCancellationHandler {
+            await search.value
+        } onCancel: {
+            search.cancel()
+        }
+    }
+
+    private static func milliseconds(_ duration: Duration) -> Int {
+        Int(duration.components.seconds * 1_000) + Int(duration.components.attoseconds / 1_000_000_000_000_000)
+    }
+
+    /// What the intent check sees: the question, and the previous user
+    /// question when this one continues it. Nothing of the user's items:
+    /// the titles keyword search matched made the check call public
+    /// questions personal more often (controller experiment: 5 of 130
+    /// public and 8 of 20 generic-"I" questions with titles, 2 and 5
+    /// without).
+    private static func intentInput(stage: RetrievalStage, conversation: [ChatMessage]) -> QuestionIntentInput {
+        let previous = conversation.last(where: { $0.role == .user })?.text
+        let continues = previous != nil && (stage.followUp != nil || stage.changedTopic || stage.continuesLookup
+            || FollowUpResolver().continuesConversation(stage.question, after: previous))
+        return QuestionIntentInput(question: stage.question, previousQuestion: continues ? previous : nil)
+    }
+
+    /// The rule gate over a hybrid search's result: keyword evidence it
+    /// accepted is enriched, otherwise meaning alone may accept, in either
+    /// tier.
+    private static func ruleDecision(stage: RetrievalStage, hybrid: EvidenceSearchResult) -> HybridDecision {
+        let policy = EvidenceAcceptancePolicy()
+        var gate = stage.gateTrace
+        gate.topCosine = hybrid.topCosine
+        gate.semanticCoverageIncomplete = hybrid.semanticCoverageIncomplete
+        var fresh: EvidenceSearchResult
+        var semanticAccepted = false
+        if stage.lexicalAcceptance.accepted {
+            // A question about the user may take in what meaning
+            // found; any other only what is close in meaning.
+            fresh = stage.isPersonalOrScoped ? hybrid : policy.keepingKeywordOrCloseChunks(hybrid)
+            fresh = acceptedEnrichment(fresh, stage: stage, acceptance: stage.lexicalAcceptance, accepted: stage.lexical)
+        } else {
+            // Keyword evidence was too weak; meaning alone may
+            // still activate it for a personal or scoped question,
+            // or, at a stricter cosine and with a question word in
+            // the chunk, for a definite reference to the user's life.
+            var semantic: EvidenceAcceptance
+            if stage.allowsStrictSemantic {
+                let strict = policy.evaluateStrictSemantic(
+                    prompt: stage.acceptancePrompt,
+                    result: hybrid,
+                    kind: stage.strictTier.kind
+                )
+                semantic = strict.acceptance
+                fresh = strict.result
+            } else {
+                semantic = policy.evaluateSemantic(allowed: stage.allowsSemantic, result: hybrid)
+                fresh = semantic.accepted ? policy.semanticallySupported(hybrid) : .empty
+            }
+            (fresh, semantic) = keepingPeopleAsked(fresh, semantic: semantic, stage: stage)
+            semanticAccepted = semantic.accepted
+            gate.semanticReason = semantic.reason
+            gate.semanticAccepted = semantic.accepted
+            logger.info(
+                "semantic_accepted=\(semantic.accepted) reason=\(semantic.reason, privacy: .public) top_cosine=\(hybrid.topCosine ?? -1, privacy: .public) coverage_incomplete=\(hybrid.semanticCoverageIncomplete)"
+            )
+        }
+        return HybridDecision(fresh: fresh, gate: gate, hybrid: hybrid, semanticAccepted: semanticAccepted, ending: .rules)
+    }
+
+    /// The intent check said the question is about the user's own records
+    /// (redesign fix round 2, as at 69910ea): it is judged as a personal
+    /// question is. Keyword evidence passes the keyword checks a personal
+    /// question gets (`EvidenceAcceptancePolicy.evaluateAsPersonal`) and is
+    /// enriched with what meaning found; otherwise meaning alone may accept
+    /// at `semanticAcceptanceThreshold`, with the person filter; otherwise
+    /// a candidate tied to the question as the user's record
+    /// (`EvidenceAcceptancePolicy.evaluateRecordTied`). When nothing passes,
+    /// the caller gives the not-found reply.
+    private static func personalDecision(stage: RetrievalStage, hybrid: EvidenceSearchResult?) -> HybridDecision {
+        let policy = EvidenceAcceptancePolicy()
+        var gate = stage.gateTrace
+        gate.topCosine = hybrid?.topCosine
+        gate.semanticCoverageIncomplete = hybrid?.semanticCoverageIncomplete ?? false
+        let acceptance = stage.lexicalAcceptance.accepted ? stage.lexicalAcceptance : policy.evaluateAsPersonal(
+            prompt: stage.acceptancePrompt,
+            lexical: stage.lexical,
+            overlapPrompt: stage.overlapPrompt,
+            changedTopic: stage.changedTopic
+        )
+        if acceptance.accepted {
+            var accepted = stage.lexical
+            if acceptance.basis == .namedPerson {
+                accepted = policy.keepingChunksNaming(acceptance.names, in: accepted)
+            }
+            let enriched = hybrid.flatMap { $0.evidence.isEmpty ? nil : $0 } ?? accepted
+            let fresh = acceptedEnrichment(enriched, stage: stage, acceptance: acceptance, accepted: accepted, keepsMeaningFound: true)
+            gate.semanticReason = "personal intent: " + acceptance.reason
+            return HybridDecision(fresh: fresh, gate: gate, hybrid: hybrid, semanticAccepted: false, ending: .personal)
+        }
+        if let hybrid {
+            var semantic = policy.evaluateSemantic(allowed: true, result: hybrid)
+            var fresh = semantic.accepted ? policy.semanticallySupported(hybrid) : .empty
+            (fresh, semantic) = keepingPeopleAsked(fresh, semantic: semantic, stage: stage)
+            if semantic.accepted {
+                gate.semanticReason = semantic.reason
+                gate.semanticAccepted = true
+                return HybridDecision(fresh: fresh, gate: gate, hybrid: hybrid, semanticAccepted: true, ending: .personal)
+            }
+        }
+        // Neither the words nor meaning: a candidate tied to the question
+        // as the user's record still answers it.
+        var (tied, result) = policy.evaluateRecordTied(prompt: stage.acceptancePrompt, lexical: stage.lexical, hybrid: hybrid)
+        (result, tied) = keepingPeopleAsked(result, semantic: tied, stage: stage)
+        gate.semanticReason = "personal intent: " + (tied.accepted ? tied.reason : acceptance.reason)
+        return HybridDecision(fresh: tied.accepted ? result : .empty, gate: gate, hybrid: hybrid, semanticAccepted: false, ending: .personal)
+    }
+
+    /// The intent check said the question is general: the rule gate
+    /// decides as with no label, and of what it accepts only the chunks
+    /// tied to the question as the user's own record stay
+    /// (`EvidenceAcceptancePolicy.keepingRecordTied`): an identifier, the
+    /// record's title, a person named as a person, the user's own dates,
+    /// first-person wording about the user's items. What rests only on a
+    /// topic both share or on closeness in meaning is dropped.
+    private static func generalDecision(stage: RetrievalStage, hybrid: EvidenceSearchResult?, unchanged: EvidenceSearchResult) -> HybridDecision {
+        let rules = hybrid.map { ruleDecision(stage: stage, hybrid: $0) }
+            ?? HybridDecision(fresh: unchanged, gate: stage.gateTrace, ending: .unchanged)
+        var gate = rules.gate
+        let acceptance = rules.semanticAccepted
+            ? EvidenceAcceptance(accepted: true, reason: rules.gate.semanticReason ?? "semantic", basis: .keyword)
+            : stage.lexicalAcceptance
+        let kept = EvidenceAcceptancePolicy().keepingRecordTied(
+            rules.fresh,
+            prompt: stage.acceptancePrompt,
+            acceptance: acceptance,
+            changedTopic: stage.changedTopic
+        )
+        gate.semanticAccepted = gate.semanticAccepted.map { $0 && !kept.evidence.isEmpty }
+        if !rules.fresh.evidence.isEmpty {
+            gate.semanticReason = kept.evidence.isEmpty
+                ? "general intent: accepted evidence not tied to the user's record"
+                : "general intent: kept evidence tied to the user's record"
+        }
+        return HybridDecision(fresh: kept, gate: gate, hybrid: rules.hybrid, semanticAccepted: false, ending: .general)
+    }
+
+    /// Accepted keyword evidence and what the hybrid search adds to it,
+    /// under the question's person and dates.
+    private static func acceptedEnrichment(
+        _ hybrid: EvidenceSearchResult,
+        stage: RetrievalStage,
+        acceptance: EvidenceAcceptance,
+        accepted: EvidenceSearchResult,
+        keepsMeaningFound: Bool? = nil
+    ) -> EvidenceSearchResult {
+        let policy = EvidenceAcceptancePolicy()
+        var fresh = hybrid
+        if acceptance.basis == .namedPerson {
+            // "What did Karan send?": only what names Karan.
+            fresh = policy.keepingChunksNaming(acceptance.names, in: fresh)
+        }
+        if acceptance.basis == .dateRange, let range = stage.dateRange {
+            // What meaning adds stays inside the question's dates.
+            let dated = policy.keepingDated(fresh, in: range, prompt: stage.question)
+            fresh = dated.evidence.isEmpty ? stage.lexical : dated
+        } else if let range = stage.dateRange {
+            // Accepted by its words: none of them is dropped, and records
+            // of the question's dates come first. A question about the user
+            // keeps what meaning found after them; any other only what is
+            // dated inside the range.
+            fresh = policy.enrichingWithinDates(
+                fresh,
+                accepted: accepted,
+                in: range,
+                prompt: stage.question,
+                keepsMeaningFound: keepsMeaningFound ?? stage.isPersonalOrScoped
+            )
+        }
+        return fresh
+    }
+
+    /// A question about a named person is not answered from a chunk that
+    /// never names them, unless the chunk holds the rest of what is asked
+    /// ("the version bump").
+    private static func keepingPeopleAsked(
+        _ fresh: EvidenceSearchResult,
+        semantic: EvidenceAcceptance,
+        stage: RetrievalStage
+    ) -> (EvidenceSearchResult, EvidenceAcceptance) {
+        let people = stage.personNames.isEmpty ? stage.actorNames : stage.personNames
+        guard semantic.accepted, stage.scope == nil, !people.isEmpty else { return (fresh, semantic) }
+        let kept = EvidenceAcceptancePolicy().keepingChunksNaming(people, orHoldingTopicOf: stage.acceptancePrompt, in: fresh)
+        guard kept.evidence.isEmpty else { return (kept, semantic) }
+        return (kept, EvidenceAcceptance(accepted: false, reason: "semantic match does not name the person asked about"))
+    }
+
+    /// The reply when a question named sources and nothing in them matched.
+    static func noEvidenceMessage(semanticIncomplete: Bool) -> String {
+        semanticIncomplete ? scopedNoEvidenceWhileIndexingMessage : scopedNoEvidenceMessage
+    }
+
+    /// `scopedNoEvidenceMessage` while meaning-based search could not yet
+    /// see every item in the named sources.
+    static let scopedNoEvidenceWhileIndexingMessage = scopedNoEvidenceMessage + " " + indexStillPreparingNote
+
+    /// The reply when a question about the user found nothing while
+    /// meaning-based search could not yet see every item: "not indexed yet"
+    /// is never answered as "nothing relevant".
+    static let personalQuestionWhileIndexingMessage =
+        "I couldn't find this in your connected sources yet. " + indexStillPreparingNote
+
+    /// The reply when a lookup about the user's own records found nothing
+    /// the gate accepted: it is not answered from general knowledge.
+    static let personalQuestionNotFoundMessage =
+        "I couldn't find this in your connected sources. Try naming the source, a person or a word the item contains."
+
+    private static let indexStillPreparingNote =
+        "Meaning-based search is still being prepared for some of their items, so asking again once indexing finishes may find more."
 
     private static func planName(_ plan: LocalQueryPlan) -> String {
         switch plan {
@@ -560,6 +1102,11 @@ struct StreamingChatResponder: ChatResponder {
     static let groundedInstruction =
         "You are NotchBrain, a fast, capable assistant running entirely on this Mac. Answer only from the source blocks below. Each block's first line gives the record's title, source type, and its dates and people when known; CONTENT holds the record's text. Take facts from CONTENT, and use the first line to answer when, who, and which-record questions; a Reference line, when there is one, only locates the record and is not itself an answer. Answer every field the user requests and preserve identifiers, dates, email addresses, paths, capitalization, and punctuation verbatim. If the user asks for every exact fact, include every labeled CONTENT field except the lookup key; a field labeled Marker is a fact and must be included. If the source blocks do not contain the answer, reply with exactly \(NotFoundSentinel.token) and nothing else; never guess and never answer from general knowledge. If they contain part of the answer, give that part and say what is missing; if they conflict, say so explicitly. Work out relative dates such as today, tomorrow, or last week from the current local date given below. Use concise Markdown and do not reproduce the block labels. Every reply other than \(NotFoundSentinel.token) cites: end each sentence or bullet, including one that says what is missing, with its source block's exact bracketed citation ID, such as [S1], and never invent an ID."
 
+    /// Added to a general prompt when the question was about the user and
+    /// local search could not yet check every item.
+    static let incompleteLocalSearchNote =
+        "Local search is incomplete: some of the user's connected items are still being indexed. If the question is about the user's own records, say they may not be indexed yet instead of guessing."
+
     /// Closes a grounded system message. The citation rule is the one the
     /// model most often drops, in bulleted answers above all, so it is the
     /// last thing the model reads before the conversation. It gives no sample
@@ -582,7 +1129,10 @@ struct StreamingChatResponder: ChatResponder {
             of: systemProfile.promptContext,
             maximumTokens: budget.maximumProfileTokens
         )
-        guard !context.isEmpty else { return "\(generalInstruction)\n\n\(profile)" }
+        guard !context.isEmpty else {
+            let note = retrieval.notesIncompleteLocalSearch ? "\n\n\(incompleteLocalSearchNote)" : ""
+            return "\(generalInstruction)\(note)\n\n\(profile)"
+        }
         let confidence = retrieval.isLowConfidence ? "low — clearly state uncertainty" : "sufficient"
         return "\(groundedInstruction)\n\nSelected local evidence:\n\(context)\n\nRetrieval confidence: \(confidence)\n\n\(profile)\n\n\(citationReminder)"
     }
@@ -660,6 +1210,9 @@ struct StreamingChatResponder: ChatResponder {
     /// hostage; continue without retrieved evidence when that budget expires.
     private static func retrieveEvidence(
         _ query: String,
+        focusQuery: String?,
+        reportsCoverage: Bool,
+        keywordMatches: KeywordMatches?,
         repository: LocalSourceRepository,
         provider: any InferenceProvider,
         embeddingModel: String,
@@ -670,27 +1223,49 @@ struct StreamingChatResponder: ChatResponder {
         // A timeout means the semantic step did not finish: no vector result.
         var timedOut = lexicalFallback
         timedOut.semanticSearch = .failed
+        timedOut.semanticCoverageIncomplete = true
         return await boundedRetrieval(stage: "hybrid-retrieval", timeout: timeout, onTimeout: timedOut) {
             let enriched = await repository.searchEvidence(
                 query,
                 using: provider,
                 embeddingModel: embeddingModel,
-                sourceKinds: sourceKinds
+                sourceKinds: sourceKinds,
+                focusQuery: focusQuery,
+                reportsCoverage: reportsCoverage,
+                keywordMatches: keywordMatches
             )
+            guard enriched.evidence.isEmpty, !lexicalFallback.evidence.isEmpty else { return enriched }
             var fallback = lexicalFallback
             fallback.semanticSearch = enriched.semanticSearch
-            return enriched.evidence.isEmpty ? fallback : enriched
+            fallback.topCosine = enriched.topCosine
+            fallback.semanticCoverageIncomplete = enriched.semanticCoverageIncomplete
+            return fallback
         }
     }
 
     private static func retrieveLexicalEvidence(
         _ query: String,
+        focusQuery: String? = nil,
         repository: LocalSourceRepository,
         timeout: Duration,
         sourceKinds: Set<SourceConnectorKind>?
     ) async -> EvidenceSearchResult {
         await boundedRetrieval(stage: "lexical-retrieval", timeout: timeout, onTimeout: .empty) {
-            await repository.searchLexicalEvidence(query, sourceKinds: sourceKinds)
+            await repository.searchLexicalEvidence(query, sourceKinds: sourceKinds, focusQuery: focusQuery)
+        }
+    }
+
+    /// The first chunk of each record dated inside `interval`, under the
+    /// same source eligibility and scope as a search.
+    private static func retrieveDatedEvidence(
+        _ interval: DateInterval,
+        repository: LocalSourceRepository,
+        timeout: Duration,
+        sourceKinds: Set<SourceConnectorKind>?,
+        includesEditDated: Bool
+    ) async -> EvidenceSearchResult {
+        await boundedRetrieval(stage: "dated-retrieval", timeout: timeout, onTimeout: .empty) {
+            await repository.datedEvidence(in: interval, sourceKinds: sourceKinds, includesEditDated: includesEditDated)
         }
     }
 
@@ -708,6 +1283,8 @@ struct StreamingChatResponder: ChatResponder {
     }
 
     /// Runs one retrieval stage, giving up with `onTimeout` after `timeout`.
+    /// Cancelling the caller cancels the stage's work too (an embedding
+    /// request the intent check made unneeded) and returns `onTimeout`.
     private static func boundedRetrieval(
         stage: String,
         timeout: Duration,
@@ -730,7 +1307,12 @@ struct StreamingChatResponder: ChatResponder {
                 return
             }
         }
-        let result = await race.wait()
+        let result = await withTaskCancellationHandler {
+            await race.wait()
+        } onCancel: {
+            work.cancel()
+            Task { await race.resolve(onTimeout) }
+        }
         watchdog.cancel()
         logger.info(
             "stage=\(stage, privacy: .public) evidence_count=\(result.evidence.count, privacy: .public) duration=\(String(describing: startedAt.duration(to: .now)), privacy: .public)"
@@ -840,5 +1422,144 @@ private actor ProviderStatusTimeoutRace {
         self.result = result
         continuation?.resume(returning: result)
         continuation = nil
+    }
+}
+
+/// What the meaning-based step decided for one question.
+private struct HybridDecision {
+    /// How an empty result ends.
+    enum Ending {
+        /// The rule gate's own endings (not-found for a lookup about the
+        /// user, the scoped reply).
+        case rules
+        /// The intent check said personal: a lookup ends in a not-found
+        /// reply, never a general answer.
+        case personal
+        /// The intent check said general: no local evidence at all.
+        case general
+        /// No meaning-based step ran: the keyword stage's outcome stands.
+        case unchanged
+    }
+
+    var fresh: EvidenceSearchResult
+    var gate: RetrievalGateTrace
+    /// The hybrid search's result, for the trace; `nil` when it was not used.
+    var hybrid: EvidenceSearchResult?
+    var semanticAccepted = false
+    var ending: Ending
+}
+
+/// What the retrieval stage of one question decided, before and after the
+/// meaning-based step.
+private struct RetrievalStage {
+    /// The question as asked.
+    let question: String
+    var followUp: FollowUpContext?
+    /// The sources searched: the plan's scope, or none when a follow-up that
+    /// inherited it changed the topic.
+    var scope: Set<SourceConnectorKind>?
+    /// What both searches look for: the question, or for a follow-up the
+    /// questions it continues plus itself.
+    var retrievalQuery: String
+    /// The words the keyword gate judges: `retrievalQuery`, or a changed
+    /// topic's own new words.
+    var acceptancePrompt: String
+    /// A follow-up's new words, searched as their own weighted list.
+    var focusQuery: String?
+    /// The words the keyword overlap is judged on, when not
+    /// `acceptancePrompt`: a changed topic's own new words.
+    var overlapPrompt: String?
+    /// A "what about …" follow-up no evidence tied to the conversation.
+    var changedTopic = false
+    var topicTieFailed = false
+    /// Scoped, or worded about the user ("my", "the wifi password").
+    var isPersonalOrScoped = false
+    var isPublicForm = false
+    /// Asks to look something up ("What did my landlord say …?"), not to
+    /// write or plan something (`QuestionForm.isLookup`).
+    var isLookup = false
+    /// Accepted by identifier in a general-knowledge question: no hybrid.
+    var skipsEnrichment = false
+    var lexical = EvidenceSearchResult.empty
+    var carriedOver = EvidenceSearchResult.empty
+    var lexicalAcceptance = EvidenceAcceptance(accepted: false, reason: "no retrieval")
+    /// Meaning alone may activate evidence for this question.
+    var allowsSemantic = false
+    /// The stricter meaning tier may (`EvidenceAcceptancePolicy
+    /// .strictTier`): a definite reference to the user's life, or a lookup
+    /// tied to one of the user's records by more than a topic word.
+    var allowsStrictSemantic = false
+    /// The strict tier's decision and the clause that made it.
+    var strictTier = EvidenceAcceptancePolicy.StrictTier.denied("not-needed")
+    /// A follow-up to a previous question that cited nothing, continued
+    /// because the gate read that question as a lookup over its evidence
+    /// (`EvidenceAcceptancePolicy.asksAboutUser(prompt:scope:lexical:)`).
+    var continuesLookup = false
+    /// The range a question bounded by a date of the user's time names
+    /// (`EvidenceAcceptancePolicy.userTimeRange(of:)`).
+    var dateRange: DatePhraseRange?
+    /// Meaning may accept evidence because the question is about the user:
+    /// `allowsSemantic`, or the strict tier for a definite reference to the
+    /// user's life. Not the strict tier for a question only a keyword
+    /// candidate covers, which may be general.
+    var aboutUser = false
+    /// Names acting in the question ("What did Karan send?").
+    var actorNames = [String]()
+    /// People the question asks about: known people it names, and in a
+    /// personal question every capitalised actor. A chunk that names none
+    /// of them does not ground the answer.
+    var personNames = [String]()
+    /// A lookup in the user's own records that is not a general-knowledge
+    /// form: when nothing is accepted it ends in a not-found reply, never
+    /// in a model answer without evidence.
+    var asksForUserRecord = false
+    /// The question is a follow-up resolved against the conversation.
+    var resolvedFollowUp = false
+    /// The question's wording is about the user (`QuestionForm.isLocalWording`).
+    var isLocalWording = false
+    /// The intent check may decide this question: no named source, not a
+    /// follow-up to a cited answer, not a typed route's fallback.
+    var consultsIntent = false
+    /// Asks the user's records for something (a lookup, or a question that
+    /// asks no advice), not to write or plan: when the intent check says
+    /// personal and nothing passes, it gets the not-found reply.
+    var asksSomethingOfRecords = false
+
+    init(question: String) {
+        self.question = question
+        retrievalQuery = question
+        acceptancePrompt = question
+    }
+
+    /// Meaning-based search runs when it can change the outcome: keyword
+    /// evidence was accepted (and is enriched), or the question allows
+    /// acceptance by meaning. A general question that keyword search
+    /// rejected is never embedded.
+    var runsHybrid: Bool {
+        !skipsEnrichment && (lexicalAcceptance.accepted || allowsSemantic || allowsStrictSemantic)
+    }
+
+    var gateTrace: RetrievalGateTrace {
+        var gate = RetrievalGateTrace()
+        gate.lexicalAccepted = lexicalAcceptance.accepted
+        gate.lexicalReason = lexicalAcceptance.reason
+        gate.basis = lexicalAcceptance.basis.code
+        gate.allowsSemantic = allowsSemantic
+        gate.allowsStrictSemantic = allowsStrictSemantic
+        gate.strictTierClause = strictTier.clause
+        gate.topicTieFailed = topicTieFailed
+        gate.followUp = resolvedFollowUp
+        gate.changedTopic = changedTopic
+        gate.publicForm = isPublicForm
+        gate.localWording = isLocalWording
+        gate.asksForUserRecord = asksForUserRecord
+        let top = lexical.evidence.first?.signals
+        gate.topLexicalScore = top?.lexicalScore
+        gate.lexicalScorer = top?.lexicalScorer
+        gate.topLexicalCoverage = lexical.evidence.compactMap(\.signals.lexicalCoverage).max()
+        // Until the intent check answers: the rule gate decides.
+        gate.intent = consultsIntent ? .unavailable : nil
+        gate.intentDecision = consultsIntent ? .fallback : .rules
+        return gate
     }
 }

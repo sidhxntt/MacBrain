@@ -81,6 +81,9 @@ struct RetrievalTrace: Equatable, Sendable {
     let answer: String
     /// Evidence whose citation ID appears in `answer`, in evidence order.
     let citations: [RetrievalTraceEvidence]
+    /// Why the relevance gate let local evidence in or kept it out, with the
+    /// raw scores it judged (no text). `nil` when no retrieval stage ran.
+    let gate: RetrievalGateTrace?
 
     /// - Parameters:
     ///   - rankedCandidates: `nil` when no retrieval stage ran.
@@ -96,9 +99,11 @@ struct RetrievalTrace: Equatable, Sendable {
         evidence: [RetrievalEvidence],
         documents: [RetrievalTraceEvidence] = [],
         semanticSearch: VectorSearchSummary? = nil,
+        gate: RetrievalGateTrace? = nil,
         terminal: String,
         answer: String
     ) {
+        self.gate = gate
         self.plan = plan
         self.route = route
         self.retrievalRan = rankedCandidates != nil
@@ -139,6 +144,8 @@ struct RetrievalTraceRecorder: Sendable {
     var semanticSearch: VectorSearchSummary?
     /// Chunks the previous answer cited, loaded for a follow-up.
     var carriedOver: [RetrievalTraceItem] = []
+    /// The relevance gate's decision; `nil` until a retrieval stage has run.
+    var gate: RetrievalGateTrace?
 
     func emit(
         terminal: String,
@@ -155,8 +162,84 @@ struct RetrievalTraceRecorder: Sendable {
             evidence: evidence,
             documents: documents(),
             semanticSearch: semanticSearch,
+            gate: gate,
             terminal: terminal,
             answer: answer
         ))
     }
+}
+
+/// The relevance gate's inputs and outcome for one question, scores and fixed
+/// reason strings only, so the eval can re-tune the thresholds
+/// (`RetrievalConfiguration`) from real questions.
+struct RetrievalGateTrace: Equatable, Sendable {
+    var lexicalAccepted = false
+    var lexicalReason = ""
+    /// The question may be accepted by meaning (personal or source-scoped).
+    var allowsSemantic = false
+    /// `nil` when the semantic step did not have to decide (keyword evidence
+    /// was accepted) or did not run.
+    var semanticAccepted: Bool?
+    var semanticReason: String?
+    /// Raw keyword score of the top keyword candidate, on `lexicalScorer`'s
+    /// scale.
+    var topLexicalScore: Double?
+    var lexicalScorer: LexicalScorer?
+    /// Best share of the question's terms one keyword candidate matched.
+    var topLexicalCoverage: Double?
+    /// Best raw cosine of the semantic step; `nil` when it did not run.
+    var topCosine: Double?
+    var semanticCoverageIncomplete = false
+    /// A "what about …" follow-up whose new words no evidence tied to the
+    /// conversation, so it was treated as a new question.
+    var topicTieFailed = false
+    /// What let keyword evidence in (`EvidenceAcceptance.Basis.code`):
+    /// "none", "scope", "identifier", "keyword" or "named-person".
+    var basis = "none"
+    /// The stricter meaning tier was allowed (a definite reference to the
+    /// user's life without personal wording).
+    var allowsStrictSemantic = false
+    /// The fixed code of the strict tier's clause that decided it
+    /// (`EvidenceAcceptancePolicy.StrictTier.clause`): why it was allowed
+    /// ("record-tie", "life-reference", …) or turned down ("no-tie",
+    /// "not-a-lookup", "public-form", …), "not-needed" when keyword or
+    /// meaning acceptance already applied.
+    var strictTierClause = "not-needed"
+    /// The question was resolved as a follow-up of the conversation.
+    var followUp = false
+    /// The question was judged on its own new words after a topic change.
+    var changedTopic = false
+    /// The question read as a general-knowledge form.
+    var publicForm = false
+    /// The question's wording is about the user ("my", a private attribute,
+    /// a date of the user's own time).
+    var localWording = false
+    /// A lookup about the user's records: with nothing accepted it ends in a
+    /// not-found reply.
+    var asksForUserRecord = false
+
+    /// The intent check's label (`QuestionIntentClassifying`).
+    enum Intent: String, Equatable, Sendable {
+        case personal, general
+        /// Asked and no usable reply (error, timeout, unreadable), or no
+        /// classifier is configured.
+        case unavailable
+    }
+
+    /// What decided whether local evidence may be used.
+    enum IntentDecision: String, Equatable, Sendable {
+        /// The intent check's label.
+        case classifier
+        /// The rule gate, because the intent check gave no label.
+        case fallback
+        /// The rule gate, on a path that never asks the intent check: named
+        /// sources, a follow-up to a cited answer, a typed route's fallback.
+        case rules
+    }
+
+    /// `nil` when the intent check was not asked (`IntentDecision.rules`).
+    var intent: Intent?
+    /// How long the intent check took; `nil` when it was not run.
+    var intentLatencyMs: Int?
+    var intentDecision = IntentDecision.rules
 }

@@ -37,6 +37,9 @@ struct RealDataEvalConfiguration: Sendable {
         .appendingPathComponent("MacBrain", isDirectory: true)
     /// Prepared copies of one snapshot name kept when a new one is stored.
     var preparedCacheEntriesKept = 2
+    /// The intent check in front of the rule gate, as the app installs it;
+    /// `nil` runs the rule gate alone.
+    var intentClassifier: (any QuestionIntentClassifying)?
 }
 
 struct RealDataEvalResult: Sendable {
@@ -98,6 +101,7 @@ struct RealDataEvalRunner {
         let chatModel = configuration.chatModel
         let embeddingModel = configuration.embeddingModel
         let provider = provider
+        let intentClassifier = configuration.intentClassifier
         // One responder and one sink per question: a responder cancelled by
         // the watchdog may emit its trace late, and that trace must never be
         // read as the next question's.
@@ -108,7 +112,8 @@ struct RealDataEvalRunner {
                 selectedModel: { chatModel },
                 selectedEmbeddingModel: { embeddingModel },
                 fallback: LocalMockChatResponder(),
-                retrievalTrace: { traces.record($0) }
+                retrievalTrace: { traces.record($0) },
+                intentClassifier: intentClassifier
             )
         }
 

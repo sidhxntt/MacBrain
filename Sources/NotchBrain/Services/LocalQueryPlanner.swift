@@ -20,7 +20,7 @@ struct LocalQueryPlanner: Sendable {
         }
 
         let normalized = SourceVocabulary.normalize(prompt)
-        if Self.casualPrompts.contains(normalized.text) {
+        if Self.casualPrompts.contains(normalized.text) || Self.isAcknowledgement(prompt, normalized) {
             return .casual
         }
         if let systemPlan = systemPlan(for: normalized) {
@@ -35,6 +35,11 @@ struct LocalQueryPlanner: Sendable {
             return .connectorCapability(scope: scope)
         }
         let isPublicConcept = isPublicSourceConcept(normalized)
+        // "What's due tomorrow?" and "What's the latest email?" open like a
+        // definition but ask for records: a date phrase or a recency word
+        // follows the opener. Only a real definition ("What is a meeting?")
+        // keeps a connector noun from routing.
+        let definesConcept = isPublicConcept && !asksForRecords(prompt: prompt, normalized)
         // A date, person, status or folder filter on one connector is a typed
         // operation. Its scope stays the one the question named, so the
         // operation knows whether a noun ("meetings") or the user chose it.
@@ -42,18 +47,21 @@ struct LocalQueryPlanner: Sendable {
             prompt: prompt,
             normalized: normalized,
             explicitScope: scope,
-            isPublicConcept: isPublicConcept
+            isPublicConcept: definesConcept
         ) {
             return .connector(.structured(structured), scope: scope)
         }
         // "my next meeting", "the latest email": a personal noun is enough
         // scope for the single-purpose operations.
-        let nounScope = scope == nil && !isPublicConcept
+        let nounScope = scope == nil && !definesConcept
             ? StructuredQueryRouter.personalNounScope(in: normalized)
             : nil
         if let operation = connectorOperation(for: normalized, scope: scope, nounScope: nounScope) {
             return .connector(operation, scope: scope ?? (operation == .count ? nil : nounScope))
         }
+        // A general-knowledge form that named a source ("What is Apple Mail?")
+        // had its scope cleared on purpose; it never gets one back.
+        let clearedNamedSource = isPublicConcept && scope != nil
         if isPublicConcept {
             scope = nil
         }
@@ -63,9 +71,10 @@ struct LocalQueryPlanner: Sendable {
 
         // A follow-up that names no source keeps the source of the question it
         // continues: "when did she send it?" after a question about my mail
-        // still searches mail only. A question in a general-knowledge form had
-        // its scope cleared on purpose above and never gets one back.
-        if scope == nil, !isPublicConcept,
+        // still searches mail only, and so do "What is it?" and "How does it
+        // work?", which only point back. A general-knowledge question is not
+        // a follow-up at all (`FollowUpResolver`), so it inherits nothing.
+        if scope == nil, !clearedNamedSource,
            let followUp = followUp(prompt: prompt, conversation: conversation) {
             let vocabulary = SourceVocabulary(records: records)
             scope = followUp.earlierQuestions.reversed().lazy
@@ -214,17 +223,61 @@ struct LocalQueryPlanner: Sendable {
         ])
     }
 
+    /// The words after a definition opener ask for records, not a concept:
+    /// a date phrase ("What's due tomorrow?", "What are this week's
+    /// meetings?") or a recency or definite word right after the opener
+    /// ("What's the latest email?", "What is the next meeting?").
+    private func asksForRecords(prompt: String, _ normalized: NormalizedSourcePrompt) -> Bool {
+        if structuredRouter.dateResolver.bestMatch(in: prompt) != nil { return true }
+        let stripped = QuestionForm.strippingLeadIns(normalized.tokens)
+        guard let opener = EvidenceAcceptancePolicy.publicKnowledgeOpener(in: stripped.joined(separator: " ")) else {
+            return false
+        }
+        let body = stripped.dropFirst(opener.split(separator: " ").count)
+        let words = body.first == "the" ? body.dropFirst() : body
+        return words.first.map(Self.recencyWords.contains) ?? false
+    }
+
+    private static let recencyWords: Set<String> = [
+        "latest", "newest", "last", "next", "recent", "upcoming", "most", "earliest", "oldest", "first",
+    ]
+
     private func isPublicSourceConcept(_ prompt: NormalizedSourcePrompt) -> Bool {
+        // "So what is …", "Can you explain …": lead-ins do not hide the form.
+        let stripped = QuestionForm.strippingLeadIns(prompt.tokens).joined(separator: " ") + " "
         let publicPrefix = [
             "what is ", "what are ", "who is ", "who are ", "how does", "how do",
-            "explain", "define", "teach me", "write code"
-        ].contains { prompt.text.hasPrefix($0) }
+            "explain", "define", "teach me", "write code",
+            "what s ", "whats ", "what re ", "who s ", "why is ", "why are ", "why does ", "why do ",
+        ].contains { stripped.hasPrefix($0) }
         guard publicPrefix else { return false }
         return !prompt.containsAnyPhrase([
             "my", "our", "connected", "local", "indexed", "this repo", "this file",
             "this folder", "search", "find", "according to"
         ])
     }
+
+    /// "That's great, thanks", "Perfect, thank you so much": thanks and
+    /// praise with nothing to look up. A question mark keeps it a question.
+    private static func isAcknowledgement(_ prompt: String, _ normalized: NormalizedSourcePrompt) -> Bool {
+        guard !prompt.contains("?"), !normalized.tokens.isEmpty,
+              normalized.tokens.count <= 8,
+              normalized.tokens.contains(where: acknowledgementWords.contains) else { return false }
+        return normalized.tokens.allSatisfy { acknowledgementWords.contains($0) || acknowledgementFillers.contains($0) }
+    }
+
+    private static let acknowledgementWords: Set<String> = [
+        "thanks", "thank", "thx", "ty", "great", "perfect", "awesome", "cool", "nice",
+        "excellent", "brilliant", "wonderful", "lovely", "fantastic", "amazing", "helpful",
+        "appreciate", "appreciated", "cheers", "ok", "okay", "alright", "sounds", "makes",
+        "sense", "understood", "noted", "superb", "neat",
+    ]
+
+    private static let acknowledgementFillers: Set<String> = [
+        "that", "this", "it", "s", "is", "was", "you", "so", "very", "much", "really",
+        "a", "lot", "good", "got", "for", "the", "help", "all", "just", "oh", "wow", "and",
+        "super", "too", "again", "i", "me", "great", "helps", "helped",
+    ]
 
     private static let casualPrompts: Set<String> = [
         "hello", "hi", "hey", "what s up", "how are you", "how s it going",

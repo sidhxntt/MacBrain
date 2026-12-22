@@ -119,6 +119,20 @@ struct ResponseCachePolicyTests {
         #expect(!ResponseCachePolicy.mayStore(answer))
     }
 
+    /// Every no-evidence reply of the relevance gate, the indexing variants
+    /// included, is a constant the policy refuses (Task 8 fix round 5).
+    @Test(arguments: [
+        StreamingChatResponder.scopedNoEvidenceMessage,
+        StreamingChatResponder.scopedNoEvidenceWhileIndexingMessage,
+        StreamingChatResponder.personalQuestionWhileIndexingMessage,
+        StreamingChatResponder.noEvidenceMessage(semanticIncomplete: false),
+        StreamingChatResponder.noEvidenceMessage(semanticIncomplete: true),
+    ])
+    func everyNoEvidenceReplyIsNeverStored(_ answer: String) {
+        #expect(!ResponseCachePolicy.mayStore(answer))
+        #expect(!ResponseCachePolicy.mayStore("  " + answer + "\n"))
+    }
+
     @Test
     func completeAnswerIsStored() {
         #expect(ResponseCachePolicy.mayStore("Harbor Plumbing quoted 480 dollars [S1].\n\n### Sources\n- [S1] Plumber quote"))
@@ -391,7 +405,9 @@ struct ResponseCachePolicyTests {
         _ = try await Self.collect(responder.stream(ChatRequest(question: question)))
 
         #expect(fixture.traces.all.map(\.terminal) == ["local-no-evidence", "local-no-evidence"])
-        #expect(first == StreamingChatResponder.scopedNoEvidenceMessage)
+        // The fixture's notes have no vectors yet (their first backfill), so
+        // the reply says meaning-based search is still being prepared.
+        #expect(first == StreamingChatResponder.scopedNoEvidenceWhileIndexingMessage)
         #expect(await cache.writes == 0)
     }
 

@@ -884,6 +884,56 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
 
     static let structuredCandidateLimit = 100_000
 
+    /// The first chunk of each live document of `sourceIDs` dated inside
+    /// `interval`, newest first. A document's date is the first of
+    /// `metadataDateKeys` it holds as a UTC instant (an event's start, a
+    /// mail's sent date, a conversation's day, a reminder's due date, a
+    /// note's modification). A document holding none is not dated: when it
+    /// was indexed or modified is never its date. For a question bounded by a date of the user's time whose words no
+    /// chunk shares ("What did we discuss last Tuesday?").
+    func firstChunkIDsOfDocuments(
+        sourceIDs: Set<UUID>,
+        datedIn interval: DateInterval,
+        metadataDateKeys: [String],
+        limit: Int
+    ) throws -> [UUID] {
+        try ensureMigrated()
+        guard !sourceIDs.isEmpty, limit > 0 else { return [] }
+        guard metadataDateKeys.allSatisfy(Self.isSafeMetadataKey) else {
+            throw NotchBrainDatabaseError.sqlite("A dated evidence query used an invalid metadata key.")
+        }
+        let orderedSourceIDs = sourceIDs.sorted { $0.uuidString < $1.uuidString }
+        let placeholders = Array(repeating: "?", count: orderedSourceIDs.count).joined(separator: ",")
+        // Instants are ISO 8601 UTC text, which sorts as time does.
+        let keyed = metadataDateKeys.map { "NULLIF(json_extract(CAST(d.metadata AS TEXT), '$.\($0)'), '')" }
+        let instant = keyed.isEmpty ? "NULL" : keyed.count == 1 ? keyed[0] : "COALESCE(\(keyed.joined(separator: ", ")))"
+        // A bare column next to MIN() comes from the row holding the minimum
+        // (SQLite): the document's first chunk.
+        let rows = try connection.rows(
+            """
+            SELECT id FROM (
+                SELECT c.id AS id, MIN(c.start_offset) AS first_offset, d.sort_key AS sort_key, d.external_id AS external_id
+                FROM (
+                    SELECT id, external_id, \(instant) AS instant, \(instant) AS sort_key
+                    FROM documents d
+                    WHERE d.is_deleted = 0 AND d.source_id IN (\(placeholders))
+                ) d
+                JOIN chunks c ON c.document_id = d.id AND c.is_deleted = 0
+                WHERE d.instant IS NOT NULL AND d.instant >= ? AND d.instant < ?
+                GROUP BY d.id
+            )
+            ORDER BY sort_key DESC, external_id ASC
+            LIMIT ?
+            """,
+            orderedSourceIDs.map { .text($0.uuidString) } + [
+                .text(ConnectorMetadataDate.instantString(interval.start)),
+                .text(ConnectorMetadataDate.instantString(interval.end)),
+                .integer(limit),
+            ]
+        )
+        return rows.compactMap { try? UUID(uuidString: $0.text("id")) ?? nil }
+    }
+
     /// The user's own messages in the conversation documents with these IDs:
     /// occurrences of `StructuredDocumentFilter.myMessageMarker`, counted
     /// inside SQLite so no conversation text is loaded into memory.
@@ -1719,6 +1769,45 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
                 .integer(job.processedChunkCount), .text(job.id.uuidString)
             ]
         )
+    }
+
+    /// The sources among `sourceIDs` that meaning-based search cannot see in
+    /// full yet: a live chunk has no vector for `indexIdentifier`, and the
+    /// source is still being embedded (an open embedding job, or no vector
+    /// at all yet). Chunks the model could not embed (set aside in
+    /// `embedding_failures`) are not a gap, and neither is a source whose
+    /// last pass finished with chunks still missing: neither is "not indexed
+    /// yet". One existence probe per source, so it stops at the first gap.
+    func sourceIDsMissingVectors(indexIdentifier: String, sourceIDs: Set<UUID>) throws -> Set<UUID> {
+        try ensureMigrated()
+        var missing = Set<UUID>()
+        for sourceID in sourceIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
+            let source = SQLiteValue.text(sourceID.uuidString)
+            let gaps = try connection.rows(
+                """
+                SELECT 1 AS gap FROM chunks c
+                LEFT JOIN embeddings e ON e.chunk_id = c.id AND e.index_identifier = ?
+                WHERE c.source_id = ? AND e.chunk_id IS NULL AND \(Self.liveChunkPredicate)
+                  AND NOT EXISTS (SELECT 1 FROM embedding_failures f WHERE f.chunk_id = c.id AND f.index_identifier = ?)
+                LIMIT 1
+                """,
+                [.text(indexIdentifier), source, .text(indexIdentifier)]
+            )
+            guard !gaps.isEmpty else { continue }
+            let open = try connection.integer(
+                "SELECT COUNT(*) FROM indexing_jobs WHERE source_id = ? AND kind = 'embedding' AND state IN ('pending', 'processing')",
+                [source]
+            )
+            let embedded = try connection.rows(
+                """
+                SELECT 1 AS any_vector FROM embeddings e JOIN chunks c ON c.id = e.chunk_id
+                WHERE c.source_id = ? AND e.index_identifier = ? LIMIT 1
+                """,
+                [source, .text(indexIdentifier)]
+            )
+            if open > 0 || embedded.isEmpty { missing.insert(sourceID) }
+        }
+        return missing
     }
 
     /// Live chunks and how many of them have a vector for `indexIdentifier`,

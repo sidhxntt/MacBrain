@@ -2,6 +2,44 @@ import Testing
 @testable import NotchBrain
 
 struct LocalQueryPlannerTests {
+    /// "what's" is a public opener since Task 8, so a record question in it
+    /// must still plan as its spelled-out form does, and both route when a
+    /// date phrase or a recency word follows the opener (Task 8 fix round 5,
+    /// merge with typed operations).
+    @Test("A contraction plans like its spelled-out form", arguments: [
+        ("What's due tomorrow?", "What is due tomorrow?"),
+        ("What's due today?", "What is due today?"),
+        ("What's the latest email?", "What is the latest email?"),
+        ("What's the newest text message?", "What is the newest text message?"),
+        ("What's overdue this week?", "What is overdue this week?"),
+        ("What's on my calendar on Friday?", "What is on my calendar on Friday?"),
+        ("What're my meetings tomorrow?", "What are my meetings tomorrow?"),
+        ("What's the most recent email from Riya?", "What is the most recent email from Riya?"),
+        ("What's due next week?", "What is due next week?"),
+        ("Who's emailed me since Monday?", "Who has emailed me since Monday?"),
+    ])
+    func contractionPlansLikeItsSpelledOutForm(contracted: String, spelled: String) {
+        let planner = LocalQueryPlanner(dateResolver: DatePhraseResolver())
+        let short = planner.plan(prompt: contracted, records: [], conversation: [])
+        let long = planner.plan(prompt: spelled, records: [], conversation: [])
+        #expect(short == long, "\(contracted)")
+        if contracted.contains("due") || contracted.contains("latest") || contracted.contains("newest") {
+            guard case .connector = short else {
+                Issue.record("\(contracted) did not route to a connector: \(short)")
+                return
+            }
+        }
+    }
+
+    @Test("A definition of a connector noun is not a typed operation", arguments: [
+        "What's a meeting?", "What is an email?", "What are reminders?", "What's a text message?",
+        "What is the latest event in Formula 1?",
+    ])
+    func definitionOfAConnectorNounIsNotTyped(prompt: String) {
+        let plan = LocalQueryPlanner().plan(prompt: prompt, records: [], conversation: [])
+        if case .connector = plan { Issue.record("\(prompt) routed: \(plan)") }
+    }
+
     @Test(
         "Note count paraphrases produce the same structured plan",
         arguments: [
@@ -159,13 +197,27 @@ struct LocalQueryPlannerTests {
                 == .evidenceSearch(scope: nil),
             "A self-contained question does not inherit a source."
         )
-        for general in ["What is it?", "What is Kubernetes and how does it work?", "How does it work?"] {
+        for general in ["What is Kubernetes and how does it work?", "What's Kubernetes?", "Why is the sky blue?"] {
             #expect(
                 planner.plan(prompt: general, records: [], conversation: conversation)
                     == .evidenceSearch(scope: nil),
-                "A general-knowledge form never gets a source back: \(general)"
+                "A general-knowledge question never gets a source back: \(general)"
             )
         }
+        // A general-knowledge form that only points back is a follow-up and
+        // stays in the previous question's source.
+        for pointer in ["What is it?", "How does it work?"] {
+            #expect(
+                planner.plan(prompt: pointer, records: [], conversation: conversation)
+                    == .evidenceSearch(scope: [.appleMail]),
+                "A pure back-reference inherits the source: \(pointer)"
+            )
+        }
+        #expect(
+            planner.plan(prompt: "What is Apple Mail?", records: [], conversation: conversation)
+                == .evidenceSearch(scope: nil),
+            "A general-knowledge form that named a source keeps it cleared."
+        )
     }
 
     @Test

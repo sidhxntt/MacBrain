@@ -116,13 +116,16 @@ struct EvalQuestionScore: Codable, Equatable, Sendable {
     /// Vector search contributed at least one candidate; `nil` when no
     /// semantic step ran.
     var semantic: Bool? = nil
+    /// Why the relevance gate let local evidence in or kept it out: fixed
+    /// reason codes and scores, no text. `nil` when no retrieval stage ran.
+    var gate: EvalGateReason? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, category, connector, route, terminal, candidateCount, evidenceCount
         case latencyMilliseconds = "latencyMs"
         case expectedRank, hitAt6, hitAt16, evidenceHit, citationHit, factsMatched, leaked
         case fallback, answerCorrect, answerCorrectModel
-        case semanticSearch, semantic
+        case semanticSearch, semantic, gate
     }
 
     /// Writes every key; a metric that does not apply is an explicit `null`.
@@ -148,6 +151,95 @@ struct EvalQuestionScore: Codable, Equatable, Sendable {
         try container.encode(answerCorrectModel, forKey: .answerCorrectModel)
         try container.encode(semanticSearch, forKey: .semanticSearch)
         try container.encode(semantic, forKey: .semantic)
+        try container.encode(gate, forKey: .gate)
+    }
+}
+
+/// `RetrievalGateTrace` as the results file writes it: the gate's fixed
+/// reason strings, flags and raw scores, so a lost question says which
+/// rule turned its evidence away. No question or evidence text: the reason
+/// strings are constants of `EvidenceAcceptancePolicy`.
+struct EvalGateReason: Codable, Equatable, Sendable {
+    let lexicalAccepted: Bool
+    let lexicalReason: String
+    /// "none", "scope", "identifier", "keyword" or "named-person".
+    let basis: String
+    let topicTieFailed: Bool
+    let followUp: Bool
+    let changedTopic: Bool
+    let publicForm: Bool
+    let localWording: Bool
+    let allowsSemantic: Bool
+    let allowsStrictSemantic: Bool
+    /// The strict tier's fixed clause code (`RetrievalGateTrace.strictTierClause`).
+    let strictTierClause: String
+    let semanticAccepted: Bool?
+    let semanticReason: String?
+    let asksForUserRecord: Bool
+    let topCosine: Double?
+    let topLexicalCoverage: Double?
+    let semanticCoverageIncomplete: Bool
+    /// "personal", "general", "unavailable", or `null` when the intent
+    /// check was not asked (`RetrievalGateTrace.Intent`).
+    let intent: String?
+    /// Milliseconds the intent check took; `null` when it did not run.
+    let intentLatencyMs: Int?
+    /// "classifier", "fallback" or "rules" (`RetrievalGateTrace.IntentDecision`).
+    let intentDecision: String
+
+    /// Writes every key; a score that does not apply is an explicit `null`.
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(lexicalAccepted, forKey: .lexicalAccepted)
+        try container.encode(lexicalReason, forKey: .lexicalReason)
+        try container.encode(basis, forKey: .basis)
+        try container.encode(topicTieFailed, forKey: .topicTieFailed)
+        try container.encode(followUp, forKey: .followUp)
+        try container.encode(changedTopic, forKey: .changedTopic)
+        try container.encode(publicForm, forKey: .publicForm)
+        try container.encode(localWording, forKey: .localWording)
+        try container.encode(allowsSemantic, forKey: .allowsSemantic)
+        try container.encode(allowsStrictSemantic, forKey: .allowsStrictSemantic)
+        try container.encode(strictTierClause, forKey: .strictTierClause)
+        try container.encode(semanticAccepted, forKey: .semanticAccepted)
+        try container.encode(semanticReason, forKey: .semanticReason)
+        try container.encode(asksForUserRecord, forKey: .asksForUserRecord)
+        try container.encode(topCosine, forKey: .topCosine)
+        try container.encode(topLexicalCoverage, forKey: .topLexicalCoverage)
+        try container.encode(semanticCoverageIncomplete, forKey: .semanticCoverageIncomplete)
+        try container.encode(intent, forKey: .intent)
+        try container.encode(intentLatencyMs, forKey: .intentLatencyMs)
+        try container.encode(intentDecision, forKey: .intentDecision)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case lexicalAccepted, lexicalReason, basis, topicTieFailed, followUp, changedTopic, publicForm
+        case localWording, allowsSemantic, allowsStrictSemantic, strictTierClause, semanticAccepted, semanticReason
+        case asksForUserRecord, topCosine, topLexicalCoverage, semanticCoverageIncomplete
+        case intent, intentLatencyMs, intentDecision
+    }
+
+    init(_ gate: RetrievalGateTrace) {
+        lexicalAccepted = gate.lexicalAccepted
+        lexicalReason = gate.lexicalReason
+        basis = gate.basis
+        topicTieFailed = gate.topicTieFailed
+        followUp = gate.followUp
+        changedTopic = gate.changedTopic
+        publicForm = gate.publicForm
+        localWording = gate.localWording
+        allowsSemantic = gate.allowsSemantic
+        allowsStrictSemantic = gate.allowsStrictSemantic
+        strictTierClause = gate.strictTierClause
+        semanticAccepted = gate.semanticAccepted
+        semanticReason = gate.semanticReason
+        asksForUserRecord = gate.asksForUserRecord
+        topCosine = gate.topCosine
+        topLexicalCoverage = gate.topLexicalCoverage
+        semanticCoverageIncomplete = gate.semanticCoverageIncomplete
+        intent = gate.intent?.rawValue
+        intentLatencyMs = gate.intentLatencyMs
+        intentDecision = gate.intentDecision.rawValue
     }
 }
 
@@ -289,7 +381,8 @@ enum EvalScoring {
             semanticSearch: trace?.semanticSearch.map(EvalSemanticSearch.init),
             // Every vector match is fused into the ranked candidates, so a
             // match means vector search contributed a candidate.
-            semantic: trace?.semanticSearch.map { $0.matchCount > 0 }
+            semantic: trace?.semanticSearch.map { $0.matchCount > 0 },
+            gate: trace?.gate.map(EvalGateReason.init)
         )
     }
 

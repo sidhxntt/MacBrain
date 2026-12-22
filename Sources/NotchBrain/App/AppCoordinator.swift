@@ -40,7 +40,11 @@ final class AppCoordinator {
             queryPlanner: LocalQueryPlanner(),
             connectorQueryService: ConnectorQueryService(
                 repository: self.sourceLibrary.repository
-            )
+            ),
+            // The selected chat model labels each question personal or
+            // general in front of the rule gate.
+            intentClassifier: (configuredInferenceStore.provider as? OllamaProvider)
+                .map { OllamaQuestionIntentClassifier(client: $0.client) }
         )
         self.chatStore = ChatStore(
             responder: ResponseCachingResponder(

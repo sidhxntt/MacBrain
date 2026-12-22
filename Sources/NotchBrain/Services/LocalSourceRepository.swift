@@ -44,6 +44,9 @@ actor LocalSourceRepository {
     /// and health row commit together. Keep that verified snapshot in memory
     /// so questions never queue behind a new generation that is still writing.
     private var verifiedIndexHealthCache: [UUID: ConnectorIndexHealth] = [:]
+    /// Sources found to have a vector for every live chunk, per index
+    /// identifier and source revision (`hasSourcesMissingVectors`).
+    private var fullyEmbeddedSources: [String: Set<UUID>] = [:]
     /// Every `source_index_state` row, searchable or not, as the database
     /// holds it. With the records in `snapshot` it is everything
     /// `currentSourceRevision()` reads, so the question path never waits on
@@ -1224,16 +1227,38 @@ actor LocalSourceRepository {
         using provider: any InferenceProvider,
         embeddingModel: String,
         limit: Int = PromptBudgetPolicy.standard.maximumEvidenceItems,
-        sourceKinds: Set<SourceConnectorKind>? = nil
+        sourceKinds: Set<SourceConnectorKind>? = nil,
+        focusQuery: String? = nil,
+        reportsCoverage: Bool = false,
+        keywordMatches: KeywordMatches? = nil
     ) async -> EvidenceSearchResult {
         let sourceIDs = await eligibleSourceIDs(sourceKinds: sourceKinds)
         guard !sourceIDs.isEmpty else { return .empty }
         if let database {
-            return (try? await HybridEvidenceRetriever(
-                database: database,
-                provider: provider,
-                embeddingModel: embeddingModel
-            ).search(query, limit: limit, sourceIDs: sourceIDs)) ?? .empty
+            let identifier = EmbeddingIndex.currentIdentifier(embeddingModel: embeddingModel)
+            do {
+                return try await HybridEvidenceRetriever(
+                    database: database,
+                    provider: provider,
+                    embeddingModel: embeddingModel
+                ).search(
+                    query,
+                    limit: limit,
+                    sourceIDs: sourceIDs,
+                    focusQuery: focusQuery,
+                    reportsCoverage: reportsCoverage,
+                    keywordMatches: keywordMatches,
+                    missingVectors: { [self] scope in
+                        try await self.hasSourcesMissingVectors(scope ?? sourceIDs, indexIdentifier: identifier)
+                    }
+                )
+            } catch {
+                // A failed search says nothing about what is indexed.
+                var failed = EvidenceSearchResult.empty
+                failed.semanticSearch = .failed
+                failed.semanticCoverageIncomplete = true
+                return failed
+            }
         }
 
         let documents = await search(query, limit: max(limit, snapshot.documents.count))
@@ -1261,13 +1286,29 @@ actor LocalSourceRepository {
         return EvidenceSearchResult(evidence: evidence, isLowConfidence: evidence.isEmpty)
     }
 
+    /// Whether some source in `sourceIDs` has a live chunk without a vector
+    /// for `indexIdentifier`. A source found fully embedded is remembered
+    /// until the source revision changes (only new content can open a gap
+    /// again); a gap is always looked up afresh, since the backfill closes it.
+    func hasSourcesMissingVectors(_ sourceIDs: Set<UUID>, indexIdentifier: String) async throws -> Bool {
+        guard let database else { return false }
+        let key = indexIdentifier + "|" + (await currentSourceRevision())
+        let known = fullyEmbeddedSources[key] ?? []
+        let unknown = sourceIDs.subtracting(known)
+        guard !unknown.isEmpty else { return false }
+        let missing = try await database.sourceIDsMissingVectors(indexIdentifier: indexIdentifier, sourceIDs: unknown)
+        fullyEmbeddedSources = [key: known.union(unknown.subtracting(missing))]
+        return !missing.isEmpty
+    }
+
     /// Returns exact lexical candidates without waiting for Ollama or querying
     /// the vector/graph indexes. Ambiguous prompts use this as a cheap,
     /// deterministic activation gate before hybrid retrieval.
     func searchLexicalEvidence(
         _ query: String,
         limit: Int = PromptBudgetPolicy.standard.maximumEvidenceItems,
-        sourceKinds: Set<SourceConnectorKind>? = nil
+        sourceKinds: Set<SourceConnectorKind>? = nil,
+        focusQuery: String? = nil
     ) async -> EvidenceSearchResult {
         let sourceIDs = await eligibleSourceIDs(sourceKinds: sourceKinds)
         guard !sourceIDs.isEmpty else { return .empty }
@@ -1275,7 +1316,8 @@ actor LocalSourceRepository {
             return (try? await HybridEvidenceRetriever(database: database).searchLexical(
                 query,
                 limit: limit,
-                sourceIDs: sourceIDs
+                sourceIDs: sourceIDs,
+                focusQuery: focusQuery
             )) ?? .empty
         }
 
@@ -1302,6 +1344,51 @@ actor LocalSourceRepository {
             )
         }
         return EvidenceSearchResult(evidence: evidence, isLowConfidence: evidence.isEmpty)
+    }
+
+    /// The first chunk of each document dated inside `interval` (its
+    /// connector's own date: an event's start, a mail's sent date, a
+    /// conversation's day, a reminder's due date, a note's modification, a
+    /// page visit, a photo), newest first, under the same eligibility and
+    /// scope as search. Each kind is dated only by its own keys
+    /// (`RetrievalEvidence.ownDateKeys`),
+    /// and a kind dated only by edits (notes) only when
+    /// `includesEditDated`.
+    func datedEvidence(
+        in interval: DateInterval,
+        limit: Int = PromptBudgetPolicy.standard.maximumEvidenceItems,
+        sourceKinds: Set<SourceConnectorKind>? = nil,
+        includesEditDated: Bool = false
+    ) async -> EvidenceSearchResult {
+        guard let database else { return .empty }
+        var searched = Set<UUID>()
+        var chunkIDs = [UUID]()
+        for kind in SourceConnectorKind.allCases where sourceKinds == nil || sourceKinds?.contains(kind) == true {
+            let keys = RetrievalEvidence.ownDateKeys(of: kind)
+            guard !keys.isEmpty,
+                  includesEditDated || !RetrievalEvidence.editDatedKinds.contains(kind) else { continue }
+            let sourceIDs = await eligibleSourceIDs(sourceKinds: [kind])
+            guard !sourceIDs.isEmpty,
+                  let ids = try? await database.firstChunkIDsOfDocuments(
+                      sourceIDs: sourceIDs,
+                      datedIn: interval,
+                      metadataDateKeys: keys,
+                      limit: limit
+                  ) else { continue }
+            searched.formUnion(sourceIDs)
+            chunkIDs += ids
+        }
+        guard !chunkIDs.isEmpty,
+              let result = try? await HybridEvidenceRetriever(database: database).evidence(
+                  forChunkIDs: chunkIDs,
+                  sourceIDs: searched
+              ) else { return .empty }
+        // Newest first across kinds, then the budget.
+        let sorted = result.evidence.enumerated().sorted { lhs, rhs in
+            let left = lhs.element.documentDate ?? .distantPast, right = rhs.element.documentDate ?? .distantPast
+            return left != right ? left > right : lhs.offset < rhs.offset
+        }.map(\.element).prefix(limit)
+        return result.replacing(evidence: sorted.enumerated().map { index, item in item.withCitationID("S\(index + 1)") })
     }
 
     /// Evidence for chunks an earlier answer cited, so a follow-up can keep

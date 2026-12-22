@@ -51,6 +51,7 @@ struct ChatRequest: Sendable {
 final class AnswerGroundingRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var recorded = [UUID]()
+    private var provisional = false
 
     /// Chunks the answer cited, in citation order. Empty until the answer
     /// completes, and for answers that cite no indexed chunk.
@@ -60,6 +61,17 @@ final class AnswerGroundingRecorder: @unchecked Sendable {
 
     func record(_ chunkIDs: [UUID]) {
         lock.withLock { recorded = chunkIDs }
+    }
+
+    /// The answer was decided by a stand-in for a check that could not run
+    /// this time (the intent check gave no label, so the rule gate decided):
+    /// it is not stored for replay (`ResponseCachingResponder`).
+    var isProvisional: Bool {
+        lock.withLock { provisional }
+    }
+
+    func markProvisional() {
+        lock.withLock { provisional = true }
     }
 }
 

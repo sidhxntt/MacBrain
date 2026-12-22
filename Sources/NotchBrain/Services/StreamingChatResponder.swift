@@ -255,7 +255,7 @@ struct StreamingChatResponder: ChatResponder {
                     )
 
                     if evidenceScope != nil, retrieval.evidence.isEmpty {
-                        let response = "I couldn't find matching material in the selected connected sources."
+                        let response = Self.scopedNoEvidenceMessage
                         continuation.yield(response)
                         trace.emit(terminal: "local-no-evidence", answer: response)
                         continuation.finish()
@@ -512,7 +512,7 @@ struct StreamingChatResponder: ChatResponder {
             "- [\(evidence.citationID)] \(evidence.sourceTitle): \(cleanedExcerpt(evidence.excerpt))"
         }.joined(separator: "\n\n")
         let sources = CitationValidator.renderedSources(for: boundedEvidence)
-        return "Here is the matching local evidence:\n\n\(excerpts)\n\n\(sources)"
+        return "\(evidenceFallbackOpening)\n\n\(excerpts)\n\n\(sources)"
     }
 
     private static func requiresEveryLabeledFact(_ prompt: String) -> Bool {
@@ -743,7 +743,15 @@ struct StreamingChatResponder: ChatResponder {
         logger.info("terminal=\(category, privacy: .public) duration=\(elapsed, privacy: .public)")
     }
 
-    private static let providerUnavailableMessage =
+    /// The `local-no-evidence` reply: a scoped question with no evidence.
+    static let scopedNoEvidenceMessage =
+        "I couldn't find matching material in the selected connected sources."
+
+    /// How the raw-evidence fallback (`citation-fallback`,
+    /// `lexical-fallback`) opens.
+    static let evidenceFallbackOpening = "Here is the matching local evidence:"
+
+    static let providerUnavailableMessage =
         "I couldn't complete that local response because Ollama or the selected model is unavailable. Check Ollama in Settings, then try again."
 }
 

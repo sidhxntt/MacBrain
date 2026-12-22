@@ -390,7 +390,7 @@ struct StructuredResponderTests {
     @Test
     func aTypedAnswerIsTracedWithItsCitedDocuments() async throws {
         let fixture = try await OperationFixture.make(backing: .database)
-        let traces = TraceBox()
+        let traces = StructuredTraceBox()
         let responder = fixture.responder(trace: traces.sink)
         let answer = try await responder.respond(to: "What meetings do I have on Friday?")
         let trace = try #require(traces.traces.first)
@@ -406,7 +406,7 @@ struct StructuredResponderTests {
     @Test
     func anOperationThatFindsNothingFallsBackToEvidenceSearch() async throws {
         let fixture = try await OperationFixture.make(backing: .database)
-        let traces = TraceBox()
+        let traces = StructuredTraceBox()
         let responder = fixture.responder(trace: traces.sink)
         // No Calendar event is on Wednesday 23 December.
         _ = try await responder.respond(to: "What meetings do I have tomorrow?")
@@ -419,7 +419,7 @@ struct StructuredResponderTests {
 
 // MARK: - Fixture
 
-final class TraceBox: @unchecked Sendable {
+final class StructuredTraceBox: @unchecked Sendable {
     private let lock = NSLock()
     private var stored: [RetrievalTrace] = []
     var traces: [RetrievalTrace] { lock.withLock { stored } }

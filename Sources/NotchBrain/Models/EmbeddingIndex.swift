@@ -376,11 +376,17 @@ struct EmbeddingCoverage: Codable, Equatable, Sendable {
     /// Missing chunks the model could not embed on their own. They are set
     /// aside and retried later, so they are not waiting on the current pass.
     var skippedChunkCount: Int
+    /// Set when the source holds more chunks than its embedding budget
+    /// (`EmbeddingBudget`): how many of `liveChunkCount` are meant to get a
+    /// vector. The others stay searchable by keyword only. Then
+    /// `embeddedChunkCount` counts vectors within the budget.
+    var budgetedChunkCount: Int?
 
-    init(embeddedChunkCount: Int, liveChunkCount: Int, skippedChunkCount: Int = 0) {
+    init(embeddedChunkCount: Int, liveChunkCount: Int, skippedChunkCount: Int = 0, budgetedChunkCount: Int? = nil) {
         self.embeddedChunkCount = embeddedChunkCount
         self.liveChunkCount = liveChunkCount
         self.skippedChunkCount = skippedChunkCount
+        self.budgetedChunkCount = budgetedChunkCount
     }
 
     init(from decoder: Decoder) throws {
@@ -388,10 +394,21 @@ struct EmbeddingCoverage: Codable, Equatable, Sendable {
         embeddedChunkCount = try container.decode(Int.self, forKey: .embeddedChunkCount)
         liveChunkCount = try container.decode(Int.self, forKey: .liveChunkCount)
         skippedChunkCount = try container.decodeIfPresent(Int.self, forKey: .skippedChunkCount) ?? 0
+        budgetedChunkCount = try container.decodeIfPresent(Int.self, forKey: .budgetedChunkCount)
+    }
+
+    /// The chunks meant to have a vector: all live chunks, or the budget.
+    var targetChunkCount: Int {
+        budgetedChunkCount.map { min($0, liveChunkCount) } ?? liveChunkCount
+    }
+
+    /// True when the budget leaves some live chunks keyword-only.
+    var isLimitedByBudget: Bool {
+        targetChunkCount < liveChunkCount
     }
 
     var missingChunkCount: Int {
-        max(0, liveChunkCount - embeddedChunkCount)
+        max(0, targetChunkCount - embeddedChunkCount)
     }
 
     /// Missing chunks that an embedding pass will still pick up.
@@ -412,6 +429,9 @@ struct EmbeddingWorkItem: Equatable, Sendable {
     var title = ""
     var date: Date?
     var sourceKind = ""
+    /// The chunk's document's place in its source's embedding order, for a
+    /// ranked (budgeted) source; nil otherwise.
+    var priorityPosition: EmbeddingPriorityPosition?
 }
 
 /// One vector-search result: a live chunk and its raw cosine similarity

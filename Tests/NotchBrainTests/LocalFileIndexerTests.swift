@@ -82,8 +82,9 @@ final class LocalFileIndexerTests: XCTestCase {
             .write(to: root.appendingPathComponent("compiled-tool"))
         // No NUL byte, but not UTF-8 either.
         try Data([0xFF, 0xFE, 0xFD, 0xFC, 0xFB]).write(to: root.appendingPathComponent("latin-blob"))
-        // A NUL byte past the sniffed prefix does not disqualify a file.
-        try Data(Array(String(repeating: "a", count: 9_000).utf8) + [0x00])
+        // A NUL byte past the sniffed prefix does not disqualify a file. The
+        // text has ordinary lines, so the minified-text rule leaves it alone.
+        try Data(Array(String(repeating: String(repeating: "a", count: 89) + "\n", count: 100).utf8) + [0x00])
             .write(to: root.appendingPathComponent("late-nul"))
 
         let result = try LocalFileIndexer.scan(rootURL: root, connectorID: UUID(), sourceLabel: "Folder: Work")
@@ -218,7 +219,11 @@ final class LocalFileIndexerTests: XCTestCase {
     func testExtensionlessFilesWithAFourByteScalarAcrossTheSniffBoundaryAreIndexed() throws {
         let root = try makeIndexerDirectory()
         // The sniff reads 8,192 bytes, which ends after the emoji's second byte.
-        let text = String(repeating: "a", count: 8_190) + "😀 RUNBOOK-MARKER deploy steps"
+        // The padding is ordinary lines, so the minified-text rule leaves it alone.
+        let padding = String(repeating: String(repeating: "a", count: 99) + "\n", count: 81)
+            + String(repeating: "a", count: 90)
+        XCTAssertEqual(padding.utf8.count, 8_190)
+        let text = padding + "😀 RUNBOOK-MARKER deploy steps"
         try write(text, to: root.appendingPathComponent("RUNBOOK"))
 
         let result = try LocalFileIndexer.scan(rootURL: root, connectorID: UUID(), sourceLabel: "Folder: Work")

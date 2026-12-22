@@ -17,16 +17,83 @@ enum EmbeddingIndex {
     /// the same identifier the app uses.
     static let metadataKey = "embedding_index_identifier"
 
+    /// `app_metadata` key under which the indexing pass records the output
+    /// size it last received from a model whose output did not have the size
+    /// its configuration expects (`<model>|<dimension>`), so a relaunch writes
+    /// under the same identifier without first wasting a batch.
+    static let outputDimensionMetadataKey = "embedding_output_dimension"
+
+    /// The identifier for the output size the configuration expects.
     static func currentIdentifier(embeddingModel: String) -> String {
+        identifier(embeddingModel: embeddingModel, outputDimension: nil)
+    }
+
+    /// The identifier for vectors made from outputs of `outputDimension`
+    /// components (`nil`: the size the configuration expects). A model that
+    /// is configured to be truncated but returns another size is not the
+    /// model the configuration describes, so its vectors are stored whole
+    /// under `dim:native-<size>` and every vector stored under the expected
+    /// size counts as stale.
+    static func identifier(embeddingModel: String, outputDimension: Int?) -> String {
         let configuration = EmbeddingModelConfiguration.resolve(embeddingModel)
         return [
             configuration.model,
             "prefix:\(configuration.prefixes.scheme)",
-            "dim:\(configuration.dimensions.scheme)",
+            "dim:\(configuration.dimensionScheme(outputDimension: outputDimension))",
             "header:\(EmbeddingInput.headerScheme)",
             "format:\(EmbeddingVectorCodec.formatVersion)"
         ].joined(separator: "|")
     }
+}
+
+/// A question ready for vector search: the vector to compare and the index
+/// identifier to compare it under.
+///
+/// The one way to build a query (Task 8 included): it adds the model's query
+/// prefix, keeps the same part of the output that is stored for chunks, and
+/// names the identifier those chunks are stored under, so the three can never
+/// drift apart.
+struct EmbeddingQuery: Equatable, Sendable {
+    let vector: [Float]
+    let indexIdentifier: String
+
+    /// The text sent to the model for `question`: whitespace collapsed (the
+    /// question is otherwise embedded as typed), with the query prefix.
+    static func input(for question: String, embeddingModel: String) -> String {
+        EmbeddingModelConfiguration.resolve(embeddingModel)
+            .queryInput(question.split(whereSeparator: \.isWhitespace).joined(separator: " "))
+    }
+
+    /// Embeds `question` with `provider` and prepares the result.
+    static func prepare(
+        question: String,
+        embeddingModel: String,
+        using provider: any InferenceProvider
+    ) async throws -> EmbeddingQuery {
+        let output = try await provider.embeddings(
+            model: embeddingModel,
+            input: [input(for: question, embeddingModel: embeddingModel)]
+        )
+        return try prepared(fromQueryOutput: output.first?.values ?? [], embeddingModel: embeddingModel)
+    }
+
+    /// Prepares the model output for `input(for:embeddingModel:)`. Throws
+    /// `EmbeddingQueryError.unusableOutput` for an output with no direction
+    /// or a non-finite component: it would match nothing, or everything alike.
+    static func prepared(fromQueryOutput output: [Float], embeddingModel: String) throws -> EmbeddingQuery {
+        let configuration = EmbeddingModelConfiguration.resolve(embeddingModel)
+        guard let vector = configuration.usableStoredVector(from: output) else {
+            throw EmbeddingQueryError.unusableOutput
+        }
+        return EmbeddingQuery(
+            vector: vector,
+            indexIdentifier: EmbeddingIndex.identifier(embeddingModel: embeddingModel, outputDimension: output.count)
+        )
+    }
+}
+
+enum EmbeddingQueryError: Error, Equatable {
+    case unusableOutput
 }
 
 /// The task prefixes an embedding model expects in front of its input.
@@ -135,6 +202,32 @@ struct EmbeddingModelConfiguration: Equatable, Sendable {
     /// The text embedded for a question.
     func queryInput(_ query: String) -> String {
         prefixes.query + query
+    }
+
+    /// The `dim:` part of the index identifier for an output of
+    /// `outputDimension` components (`nil`: the size this configuration
+    /// expects).
+    func dimensionScheme(outputDimension: Int?) -> String {
+        guard let outputDimension, let nativeCount = dimensions.nativeCount, outputDimension != nativeCount else {
+            return dimensions.scheme
+        }
+        return "native-\(outputDimension)"
+    }
+
+    /// `storedVector(from:)`, or `nil` when the output cannot be stored or
+    /// searched: empty, with a non-finite component, or with no direction
+    /// once prepared (all zeros, or a constant output of a truncated model).
+    func usableStoredVector(from output: [Float]) -> [Float]? {
+        guard !output.isEmpty, output.allSatisfy(\.isFinite) else { return nil }
+        let stored = storedVector(from: output)
+        // Relative to the output, so the rounding left when the mean of a
+        // constant output is removed does not count as a direction.
+        var storedSquares: Float = 0
+        var outputSquares: Float = 0
+        vDSP_svesq(stored, 1, &storedSquares, vDSP_Length(stored.count))
+        vDSP_svesq(output, 1, &outputSquares, vDSP_Length(output.count))
+        guard storedSquares.isFinite, outputSquares.isFinite, storedSquares > outputSquares * 1e-10 else { return nil }
+        return stored
     }
 
     /// The part of a model output that is stored for a chunk and compared for
@@ -326,4 +419,51 @@ struct EmbeddingWorkItem: Equatable, Sendable {
 struct VectorChunkMatch: Equatable, Sendable {
     let chunk: StoredChunk
     let cosineSimilarity: Float
+}
+
+/// The outcome of one vector search. An empty `matches` means different
+/// things, and the other fields say which: nothing close was found among the
+/// `searchedSourceIDs`, sources were still being read (`pendingSourceIDs`)
+/// or left out by the memory cap (`skippedSourceIDs`), or the search could
+/// not run (`failed`). A source in scope with no vectors under the
+/// identifier is in none of the sets.
+struct VectorSearchResult: Equatable, Sendable {
+    /// Best first.
+    var matches: [VectorChunkMatch] = []
+    var searchedSourceIDs: Set<UUID> = []
+    var pendingSourceIDs: Set<UUID> = []
+    var skippedSourceIDs: Set<UUID> = []
+    var failed = false
+
+    /// Counts only, for the retrieval trace.
+    var summary: VectorSearchSummary {
+        VectorSearchSummary(
+            matchCount: matches.count,
+            searchedSourceCount: searchedSourceIDs.count,
+            pendingSourceCount: pendingSourceIDs.count,
+            skippedSourceCount: skippedSourceIDs.count,
+            failed: failed
+        )
+    }
+}
+
+/// What the semantic step of one retrieval covered, as counts only (no
+/// source IDs, no text), so the retrieval trace and the eval can tell "no
+/// close match" from "still loading", "over the memory cap" and "failed".
+struct VectorSearchSummary: Equatable, Sendable {
+    var matchCount = 0
+    var searchedSourceCount = 0
+    /// Sources still being read when the search stopped waiting.
+    var pendingSourceCount = 0
+    /// Sources left out by the vector index's memory cap.
+    var skippedSourceCount = 0
+    /// The question could not be embedded or searched; no vector result.
+    var failed = false
+
+    static let failed = VectorSearchSummary(failed: true)
+
+    /// Every source that has vectors was searched.
+    var isComplete: Bool {
+        !failed && pendingSourceCount == 0 && skippedSourceCount == 0
+    }
 }

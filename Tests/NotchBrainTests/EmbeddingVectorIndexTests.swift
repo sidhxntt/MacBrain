@@ -4,9 +4,30 @@ import Testing
 @testable import NotchBrain
 
 /// The in-memory vector index against a synthetic store: ranking, the memory
-/// bound, invalidation by revision, and the top-k micro-benchmark.
+/// bound, keeping sources current, what a search reports, and the top-k
+/// micro-benchmark. Reads that must be slow are held at a gate the test opens,
+/// so no assertion depends on timing.
 struct EmbeddingVectorIndexTests {
     private static let identifier = "synthetic|prefix:none|header:test|format:test"
+
+    /// The defaults, without the memory-pressure purge: another process can
+    /// cause one at any moment, and these tests count loads.
+    private static func configuration() -> EmbeddingVectorIndex.Configuration {
+        var configuration = EmbeddingVectorIndex.Configuration()
+        configuration.purgesOnMemoryPressure = false
+        return configuration
+    }
+
+    private static func search(
+        _ index: EmbeddingVectorIndex,
+        _ query: [Float],
+        sourceIDs: Set<UUID>? = nil,
+        limit: Int,
+        identifier: String = Self.identifier,
+        from store: SyntheticVectorStore
+    ) async throws -> EmbeddingVectorIndex.SearchResult {
+        try await index.nearest(to: query, indexIdentifier: identifier, sourceIDs: sourceIDs, limit: limit, from: store)
+    }
 
     @Test
     func rankingMatchesBruteForceCosineAcrossPagesAndSources() async throws {
@@ -15,15 +36,14 @@ struct EmbeddingVectorIndexTests {
         for (offset, sourceID) in sources.enumerated() {
             await store.setSource(sourceID, rowCount: 300, seed: offset + 1)
         }
-        var configuration = EmbeddingVectorIndex.Configuration()
+        var configuration = Self.configuration()
         configuration.pageSize = 128
         let index = EmbeddingVectorIndex(configuration: configuration)
         // Not unit length on purpose: the index normalises the query.
         let query = store.generator.vector(stream: 99, index: 7).map { $0 * 3.5 }
 
-        let hits = try await index.nearest(
-            to: query, indexIdentifier: Self.identifier, sourceIDs: nil, limit: 10, from: store
-        )
+        let result = try await Self.search(index, query, limit: 10, from: store)
+        let hits = result.hits
         let expected = await store.bruteForce(query: query, sourceIDs: Set(sources), limit: 10)
 
         #expect(hits.map(\.chunkID) == expected.map(\.chunkID))
@@ -34,6 +54,9 @@ struct EmbeddingVectorIndexTests {
         }
         #expect(hits.map(\.cosineSimilarity) == hits.map(\.cosineSimilarity).sorted(by: >))
         #expect(hits.allSatisfy { (-1.001...1.001).contains($0.cosineSimilarity) })
+        #expect(result.searchedSourceIDs == Set(sources))
+        #expect(result.pendingSourceIDs.isEmpty)
+        #expect(result.skippedSourceIDs.isEmpty)
     }
 
     @Test
@@ -43,52 +66,54 @@ struct EmbeddingVectorIndexTests {
         let forbidden = UUID()
         await store.setSource(allowed, rowCount: 40, seed: 1)
         await store.setSource(forbidden, rowCount: 40, seed: 2)
-        let index = EmbeddingVectorIndex()
+        let index = EmbeddingVectorIndex(configuration: Self.configuration())
         // The query is exactly a vector of the forbidden source.
         let query = store.generator.vector(stream: 2, index: 5)
 
-        let hits = try await index.nearest(
-            to: query, indexIdentifier: Self.identifier, sourceIDs: [allowed], limit: 5, from: store
-        )
+        let result = try await Self.search(index, query, sourceIDs: [allowed], limit: 5, from: store)
 
-        #expect(hits.count == 5)
-        #expect(hits.allSatisfy { $0.sourceID == allowed })
+        #expect(result.hits.count == 5)
+        #expect(result.hits.allSatisfy { $0.sourceID == allowed })
+        #expect(result.searchedSourceIDs == [allowed])
         #expect(await store.requestedSourceIDs == [allowed])
-        #expect(try await index.nearest(
-            to: query, indexIdentifier: Self.identifier, sourceIDs: [], limit: 5, from: store
-        ).isEmpty)
+        #expect(try await Self.search(index, query, sourceIDs: [], limit: 5, from: store) == .init())
     }
 
     @Test
-    func aWarmSearchReadsNoVectorsAndAChangedSourceReloadsAlone() async throws {
+    func aWarmSearchReadsNoVectorsAndAChangedSourceIsUpdatedAlone() async throws {
         let store = SyntheticVectorStore(dimension: 16, identifier: Self.identifier)
         let first = UUID()
         let second = UUID()
         await store.setSource(first, rowCount: 50, seed: 1)
         await store.setSource(second, rowCount: 50, seed: 2)
-        let index = EmbeddingVectorIndex()
+        let index = EmbeddingVectorIndex(configuration: Self.configuration())
         let query = store.generator.vector(stream: 7, index: 0)
 
-        _ = try await index.nearest(to: query, indexIdentifier: Self.identifier, sourceIDs: nil, limit: 4, from: store)
+        _ = try await Self.search(index, query, limit: 4, from: store)
         let coldPageRequests = await store.pageRequests
         #expect(await index.statistics().segmentLoads == 2)
         #expect(await index.statistics().cachedVectorCount == 100)
 
-        _ = try await index.nearest(to: query, indexIdentifier: Self.identifier, sourceIDs: nil, limit: 4, from: store)
+        _ = try await Self.search(index, query, limit: 4, from: store)
         #expect(await store.pageRequests == coldPageRequests)
         #expect(await index.statistics().segmentLoads == 2)
 
-        // New content for one source: its revision moves, the other's does not.
+        // New content for one source: its vectors are all deleted and new
+        // ones stored. Only that source is touched, and it is not read from
+        // scratch: the deleted rows are found by row ID, the new ones read
+        // from the cursor.
         await store.setSource(second, rowCount: 60, seed: 3)
         let newQuery = store.generator.vector(stream: 3, index: 59)
-        let hits = try await index.nearest(
-            to: newQuery, indexIdentifier: Self.identifier, sourceIDs: nil, limit: 1, from: store
-        )
+        let hits = try await Self.search(index, newQuery, limit: 1, from: store).hits
 
         #expect(hits.first?.chunkID == SyntheticVectorStore.chunkID(seed: 3, row: 59))
         #expect((hits.first?.cosineSimilarity ?? 0) > 0.999)
-        #expect(await index.statistics().segmentLoads == 3)
-        #expect(await index.statistics().cachedVectorCount == 110)
+        let statistics = await index.statistics()
+        #expect(statistics.segmentLoads == 2)
+        #expect(statistics.incrementalRefreshes == 1)
+        #expect(statistics.rowIDScans == 1)
+        #expect(statistics.cachedVectorCount == 110)
+        #expect(statistics.vectorsRead == 160)
         #expect(await store.requestedSourceIDs.last == second)
     }
 
@@ -97,14 +122,11 @@ struct EmbeddingVectorIndexTests {
         let store = SyntheticVectorStore(dimension: 16, identifier: Self.identifier)
         let sourceID = UUID()
         await store.setSource(sourceID, rowCount: 1_000, seed: 1)
-        var configuration = EmbeddingVectorIndex.Configuration()
+        var configuration = Self.configuration()
         configuration.pageSize = 256
         let index = EmbeddingVectorIndex(configuration: configuration)
         func search(row: Int) async throws -> VectorSearchHit? {
-            try await index.nearest(
-                to: store.generator.vector(stream: 1, index: row),
-                indexIdentifier: Self.identifier, sourceIDs: nil, limit: 1, from: store
-            ).first
+            try await Self.search(index, store.generator.vector(stream: 1, index: row), limit: 1, from: store).hits.first
         }
 
         #expect(try await search(row: 3)?.chunkID == SyntheticVectorStore.chunkID(seed: 1, row: 3))
@@ -121,51 +143,196 @@ struct EmbeddingVectorIndexTests {
         let statistics = await index.statistics()
         #expect(statistics.segmentLoads == 1)
         #expect(statistics.incrementalRefreshes == 40)
+        #expect(statistics.rowIDScans == 0)
         #expect(statistics.vectorsRead == 1_000 + 40 * 32)
         #expect(statistics.cachedVectorCount == 1_000 + 40 * 32)
         // Everything is still found, old and new.
         let expected = await store.bruteForce(
             query: store.generator.vector(stream: 9, index: 9), sourceIDs: [sourceID], limit: 20
         )
-        let hits = try await index.nearest(
-            to: store.generator.vector(stream: 9, index: 9),
-            indexIdentifier: Self.identifier, sourceIDs: nil, limit: 20, from: store
-        )
+        let hits = try await Self.search(index, store.generator.vector(stream: 9, index: 9), limit: 20, from: store).hits
         #expect(hits.map(\.chunkID) == expected.map(\.chunkID))
     }
 
+    /// A source of many vectors in which one file changed: a few vectors
+    /// deleted, a few added. While that is being read, searches keep getting
+    /// the source's previous vectors, and afterwards only the change was read.
+    @Test(.timeLimit(.minutes(1)))
+    func oneChangedFileInALargeSourceDoesNotBlankSemanticSearch() async throws {
+        let store = SyntheticVectorStore(dimension: 16, identifier: Self.identifier)
+        let large = UUID()
+        let small = UUID()
+        await store.setSource(large, rowCount: 5_000, seed: 1)
+        await store.setSource(small, rowCount: 20, seed: 2)
+        var configuration = Self.configuration()
+        configuration.pageSize = 512
+        configuration.rowIDPageSize = 1_000
+        configuration.loadPatience = .milliseconds(30)
+        let index = EmbeddingVectorIndex(configuration: configuration)
+        let kept = store.generator.vector(stream: 1, index: 4_000)
+        _ = try await Self.search(index, kept, limit: 3, from: store)
+        await index.waitUntilIdle()
+        #expect(await index.statistics().segmentLoads == 2)
+
+        // The file's old chunks are deleted and its new ones stored.
+        await store.deleteRows(at: [10, 11, 12], of: large)
+        await store.appendRows(3, to: large)
+        await store.closeGate(for: large)
+
+        let during = try await Self.search(index, kept, limit: 3, from: store)
+        #expect(during.hits.first?.chunkID == SyntheticVectorStore.chunkID(seed: 1, row: 4_000))
+        #expect(during.searchedSourceIDs == [large, small])
+        #expect(during.pendingSourceIDs.isEmpty)
+        #expect(await index.statistics().staleSegmentSearches == 1)
+        #expect(await index.statistics().cachedVectorCount == 5_020)
+
+        await store.openGate(for: large)
+        await index.waitUntilIdle()
+        let deleted = try await Self.search(index, store.generator.vector(stream: 1, index: 11), limit: 1, from: store)
+        #expect(deleted.hits.first?.chunkID != SyntheticVectorStore.chunkID(seed: 1, row: 11))
+        let added = try await Self.search(index, store.generator.vector(stream: 1, index: 5_001), limit: 1, from: store)
+        #expect(added.hits.first?.chunkID == SyntheticVectorStore.chunkID(seed: 1, row: 5_001))
+        let statistics = await index.statistics()
+        #expect(statistics.segmentLoads == 2)
+        #expect(statistics.incrementalRefreshes == 1)
+        #expect(statistics.rowIDScans == 1)
+        #expect(statistics.cachedVectorCount == 5_020)
+        #expect(await store.rowsServed == 5_020 + 3) // only the new vectors were read again
+        let expected = await store.bruteForce(query: kept, sourceIDs: [large, small], limit: 10)
+        #expect(try await Self.search(index, kept, limit: 10, from: store).hits.map(\.chunkID) == expected.map(\.chunkID))
+    }
+
+    /// At the deadline a search returns what the sources already in memory
+    /// give it, and names the source it is still reading.
+    @Test(.timeLimit(.minutes(1)))
+    func aSlowSourceDoesNotHoldBackTheOthers() async throws {
+        let store = SyntheticVectorStore(dimension: 16, identifier: Self.identifier)
+        let warm = UUID()
+        let cold = UUID()
+        await store.setSource(warm, rowCount: 100, seed: 1)
+        await store.setSource(cold, rowCount: 300, seed: 2)
+        var configuration = Self.configuration()
+        configuration.pageSize = 100
+        configuration.loadPatience = .milliseconds(30)
+        let index = EmbeddingVectorIndex(configuration: configuration)
+        let query = store.generator.vector(stream: 1, index: 42)
+        _ = try await Self.search(index, query, sourceIDs: [warm], limit: 3, from: store)
+        await index.waitUntilIdle()
+        await store.closeGate(for: cold)
+
+        let partial = try await Self.search(index, query, limit: 3, from: store)
+
+        #expect(partial.hits.first?.chunkID == SyntheticVectorStore.chunkID(seed: 1, row: 42))
+        #expect(partial.hits.allSatisfy { $0.sourceID == warm })
+        #expect(partial.searchedSourceIDs == [warm])
+        #expect(partial.pendingSourceIDs == [cold])
+        #expect(await index.statistics().searchesNotWaitedFor == 1)
+
+        await store.openGate(for: cold)
+        await index.waitUntilIdle()
+        let complete = try await Self.search(index, store.generator.vector(stream: 2, index: 250), limit: 3, from: store)
+        #expect(complete.hits.first?.chunkID == SyntheticVectorStore.chunkID(seed: 2, row: 250))
+        #expect(complete.searchedSourceIDs == [warm, cold])
+        #expect(complete.pendingSourceIDs.isEmpty)
+        #expect(await store.rowsServed == 400) // each source read once
+        #expect(await index.statistics().searchesNotWaitedFor == 1)
+    }
+
+    /// Questions that give up while a source is being read share that one
+    /// read; none of them starts another, and none keeps waiting.
+    @Test(.timeLimit(.minutes(1)))
+    func searchesWhoseCallerLeftShareOneReadAndStopWaiting() async throws {
+        let store = SyntheticVectorStore(dimension: 16, identifier: Self.identifier)
+        let sourceID = UUID()
+        await store.setSource(sourceID, rowCount: 300, seed: 1)
+        var configuration = Self.configuration()
+        configuration.pageSize = 100
+        configuration.loadPatience = .seconds(600) // only cancellation ends the wait
+        let index = EmbeddingVectorIndex(configuration: configuration)
+        let query = store.generator.vector(stream: 1, index: 250)
+        await store.closeGate(for: sourceID)
+
+        let searches = (0..<5).map { _ in
+            Task { try await Self.search(index, query, limit: 3, from: store) }
+        }
+        // All five are waiting for the one read, which is held at the gate.
+        while await index.statistics().waitingSearches < 5 {
+            await Task.yield()
+        }
+        for search in searches {
+            search.cancel()
+        }
+        for search in searches {
+            let result = try await search.value
+            #expect(result.hits.isEmpty)
+            #expect(result.pendingSourceIDs == [sourceID])
+        }
+        #expect(await store.readsAtGate == 1)
+        #expect(await store.pageRequests == 1)
+
+        await store.openGate(for: sourceID)
+        await index.waitUntilIdle()
+        let next = try await Self.search(index, query, limit: 3, from: store)
+        #expect(next.hits.first?.chunkID == SyntheticVectorStore.chunkID(seed: 1, row: 250))
+        #expect(await store.rowsServed == 300) // read once
+        #expect(await index.statistics().segmentLoads == 1)
+    }
+
     @Test
-    func anotherIdentifierOrDimensionNeverReusesCachedVectors() async throws {
+    func aRemovedSourceIsDroppedFromMemory() async throws {
+        let store = SyntheticVectorStore(dimension: 16, identifier: Self.identifier)
+        let kept = UUID()
+        let removed = UUID()
+        await store.setSource(kept, rowCount: 30, seed: 1)
+        await store.setSource(removed, rowCount: 40, seed: 2)
+        let index = EmbeddingVectorIndex(configuration: Self.configuration())
+        let query = store.generator.vector(stream: 2, index: 3)
+        _ = try await Self.search(index, query, limit: 3, from: store)
+        #expect(await index.statistics().cachedVectorCount == 70)
+
+        // Its counters are gone: the next search releases it.
+        await store.removeSource(removed)
+        let result = try await Self.search(index, query, limit: 3, from: store)
+        #expect(result.searchedSourceIDs == [kept])
+        #expect(await index.statistics().cachedVectorCount == 30)
+
+        // The database also tells the index directly.
+        await index.forget(sourceID: kept)
+        #expect(await index.statistics().cachedVectorCount == 0)
+    }
+
+    @Test
+    func anotherIdentifierOrDimensionNeverReusesOrReleasesCachedVectors() async throws {
         let store = SyntheticVectorStore(dimension: 16, identifier: Self.identifier)
         let sourceID = UUID()
         await store.setSource(sourceID, rowCount: 30, seed: 1)
-        let index = EmbeddingVectorIndex()
+        let index = EmbeddingVectorIndex(configuration: Self.configuration())
         let query = store.generator.vector(stream: 1, index: 3)
 
-        #expect(try await index.nearest(
-            to: query, indexIdentifier: Self.identifier, sourceIDs: nil, limit: 3, from: store
-        ).count == 3)
+        #expect(try await Self.search(index, query, limit: 3, from: store).hits.count == 3)
         // The store holds nothing under this identifier, and the cached
         // vectors of the other one must not answer for it.
-        #expect(try await index.nearest(
-            to: query, indexIdentifier: "another-model|prefix:none", sourceIDs: nil, limit: 3, from: store
-        ).isEmpty)
-        #expect(await index.statistics().cachedVectorCount == 0)
-        // Same identifier, different dimension: nothing comparable.
-        #expect(try await index.nearest(
-            to: Array(query.prefix(8)), indexIdentifier: Self.identifier, sourceIDs: nil, limit: 3, from: store
-        ).isEmpty)
-        #expect(try await index.nearest(
-            to: query, indexIdentifier: Self.identifier, sourceIDs: nil, limit: 3, from: store
-        ).first?.chunkID == SyntheticVectorStore.chunkID(seed: 1, row: 3))
+        #expect(try await Self.search(index, query, limit: 3, identifier: "another-model|prefix:none", from: store) == .init())
+        // Same identifier, another dimension: refused before the cache is
+        // touched.
+        await #expect(throws: EmbeddingVectorIndex.SearchError.dimensionMismatch) {
+            try await Self.search(index, Array(query.prefix(8)), limit: 3, from: store)
+        }
+        let statistics = await index.statistics()
+        #expect(statistics.rejectedQueries == 1)
+        #expect(statistics.cachedVectorCount == 30)
+        #expect(try await Self.search(index, query, limit: 3, from: store).hits.first?.chunkID
+            == SyntheticVectorStore.chunkID(seed: 1, row: 3))
+        #expect(await index.statistics().segmentLoads == 1)
+        #expect(await store.rowsServed == 30)
     }
 
     @Test
     func memoryCapKeepsTheSmallestSourcesAndLeavesTheRestOut() async throws {
         let dimension = 24
         let bytesPerVector = EmbeddingVectorIndex.bytesPerVector(dimension: dimension)
-        #expect(bytesPerVector == dimension * 2 + 16)
-        #expect(EmbeddingVectorIndex.bytesPerVector(dimension: 256) == 528)
+        #expect(bytesPerVector == dimension * 2 + 24)
+        #expect(EmbeddingVectorIndex.bytesPerVector(dimension: 256) == 536)
         let store = SyntheticVectorStore(dimension: dimension, identifier: Self.identifier)
         let small = UUID()
         let medium = UUID()
@@ -174,21 +341,22 @@ struct EmbeddingVectorIndexTests {
         await store.setSource(small, rowCount: 100, seed: 1)
         await store.setSource(medium, rowCount: 200, seed: 2)
         await store.setSource(large, rowCount: 300, seed: 3)
-        var configuration = EmbeddingVectorIndex.Configuration()
+        var configuration = Self.configuration()
         configuration.memoryBudgetBytes = 350 * bytesPerVector
         configuration.pageSize = 64
         let index = EmbeddingVectorIndex(configuration: configuration)
         let query = store.generator.vector(stream: 42, index: 1)
-        func search(_ sourceIDs: Set<UUID>?) async throws -> [UUID] {
-            try await index.nearest(
-                to: query, indexIdentifier: Self.identifier, sourceIDs: sourceIDs, limit: 12, from: store
-            ).map(\.chunkID)
+        func search(_ sourceIDs: Set<UUID>?) async throws -> EmbeddingVectorIndex.SearchResult {
+            try await Self.search(index, query, sourceIDs: sourceIDs, limit: 12, from: store)
         }
 
         // All three do not fit: the two smallest are searched, the largest is not.
         let withoutLarge = await store.bruteForce(query: query, sourceIDs: [small, medium], limit: 12).map(\.chunkID)
-        #expect(try await search(nil) == withoutLarge)
-        #expect(try await search([small, medium, large]) == withoutLarge)
+        let all = try await search(nil)
+        #expect(all.hits.map(\.chunkID) == withoutLarge)
+        #expect(all.searchedSourceIDs == [small, medium])
+        #expect(all.skippedSourceIDs == [large])
+        #expect(try await search([small, medium, large]).hits.map(\.chunkID) == withoutLarge)
         var statistics = await index.statistics()
         #expect(statistics.skippedSourceSearches == 2)
         #expect(statistics.cachedVectorCount == 300)
@@ -197,7 +365,7 @@ struct EmbeddingVectorIndexTests {
         #expect(await store.countRequests == 3)
 
         // Named on its own it fits, and the others give way.
-        #expect(try await search([large]) == store.bruteForce(query: query, sourceIDs: [large], limit: 12).map(\.chunkID))
+        #expect(try await search([large]).hits.map(\.chunkID) == store.bruteForce(query: query, sourceIDs: [large], limit: 12).map(\.chunkID))
         statistics = await index.statistics()
         #expect(statistics.skippedSourceSearches == 2)
         #expect(statistics.cachedVectorCount == 300)
@@ -205,47 +373,15 @@ struct EmbeddingVectorIndexTests {
 
         // A source larger than the whole cap is never loaded, and nothing breaks.
         await store.setSource(huge, rowCount: 400, seed: 4)
-        #expect(try await search([huge]).isEmpty)
-        #expect(try await search([huge, small]) == store.bruteForce(query: query, sourceIDs: [small], limit: 12).map(\.chunkID))
+        let hugeAlone = try await search([huge])
+        #expect(hugeAlone.hits.isEmpty)
+        #expect(hugeAlone.skippedSourceIDs == [huge])
+        #expect(hugeAlone.searchedSourceIDs.isEmpty)
+        #expect(try await search([huge, small]).hits.map(\.chunkID) == store.bruteForce(query: query, sourceIDs: [small], limit: 12).map(\.chunkID))
         statistics = await index.statistics()
         #expect(statistics.skippedSourceSearches == 4)
         #expect(statistics.cachedBytes <= configuration.memoryBudgetBytes)
         #expect(await store.rowsServed == 300 + 300 + 100)
-    }
-
-    /// A load that takes longer than a question can wait does not hold the
-    /// question up, is not thrown away, and is not started twice.
-    @Test(.timeLimit(.minutes(1)))
-    func aSlowLoadIsNotWaitedForButFinishesForTheNextSearch() async throws {
-        let store = SyntheticVectorStore(dimension: 16, identifier: Self.identifier)
-        let sourceID = UUID()
-        await store.setSource(sourceID, rowCount: 300, seed: 1)
-        await store.setPageDelay(.milliseconds(150)) // three pages: about half a second
-        var configuration = EmbeddingVectorIndex.Configuration()
-        configuration.pageSize = 100
-        configuration.loadPatience = .milliseconds(40)
-        let index = EmbeddingVectorIndex(configuration: configuration)
-        let query = store.generator.vector(stream: 1, index: 250)
-
-        let start = ContinuousClock.now
-        let first = try await index.nearest(
-            to: query, indexIdentifier: Self.identifier, sourceIDs: nil, limit: 3, from: store
-        )
-        let waited = (ContinuousClock.now - start).vectorTestMilliseconds
-
-        #expect(first.isEmpty)
-        #expect(waited < 400) // returned before the load could have finished
-        #expect(await index.statistics().searchesNotWaitedFor == 1)
-
-        await index.waitUntilIdle()
-        #expect(await index.statistics().cachedVectorCount == 300)
-        await store.setPageDelay(.zero)
-        let second = try await index.nearest(
-            to: query, indexIdentifier: Self.identifier, sourceIDs: nil, limit: 3, from: store
-        )
-        #expect(second.first?.chunkID == SyntheticVectorStore.chunkID(seed: 1, row: 250))
-        #expect(await store.rowsServed == 300) // read once
-        #expect(await index.statistics().searchesNotWaitedFor == 1)
     }
 
     @Test
@@ -267,14 +403,12 @@ struct EmbeddingVectorIndexTests {
         for (offset, sourceID) in sources.enumerated() {
             await store.setSource(sourceID, rowCount: 100, seed: offset + 1)
         }
-        var configuration = EmbeddingVectorIndex.Configuration()
+        var configuration = Self.configuration()
         configuration.memoryBudgetBytes = 2 * 100 * EmbeddingVectorIndex.bytesPerVector(dimension: dimension)
         let index = EmbeddingVectorIndex(configuration: configuration)
         let query = store.generator.vector(stream: 5, index: 5)
         func search(_ sourceID: UUID) async throws {
-            _ = try await index.nearest(
-                to: query, indexIdentifier: Self.identifier, sourceIDs: [sourceID], limit: 3, from: store
-            )
+            _ = try await Self.search(index, query, sourceIDs: [sourceID], limit: 3, from: store)
         }
 
         try await search(sources[0])
@@ -298,26 +432,22 @@ struct EmbeddingVectorIndexTests {
     func aQueryWithNoDirectionMatchesNothing() async throws {
         let store = SyntheticVectorStore(dimension: 4, identifier: Self.identifier)
         await store.setSource(UUID(), rowCount: 10, seed: 1)
-        let index = EmbeddingVectorIndex()
+        let index = EmbeddingVectorIndex(configuration: Self.configuration())
 
         for query: [Float] in [[], [0, 0, 0, 0], [.nan, 1, 0, 0], [.infinity, 0, 0, 0]] {
-            #expect(try await index.nearest(
-                to: query, indexIdentifier: Self.identifier, sourceIDs: nil, limit: 5, from: store
-            ).isEmpty)
+            #expect(try await Self.search(index, query, limit: 5, from: store).hits.isEmpty)
         }
-        #expect(try await index.nearest(
-            to: [1, 0, 0, 0], indexIdentifier: Self.identifier, sourceIDs: nil, limit: 0, from: store
-        ).isEmpty)
+        #expect(try await Self.search(index, [1, 0, 0, 0], limit: 0, from: store).hits.isEmpty)
     }
 
-    /// Top-k over 50,000 x 768 unit vectors, the scale the handoff names.
-    /// The bound is deliberately loose (a debug build on a busy machine); the
-    /// measured numbers are printed for the report. Building the matrix is
-    /// timed separately and not part of the bound.
-    /// `NOTCHBRAIN_VECTOR_BENCH_ROWS` and `NOTCHBRAIN_VECTOR_BENCH_DIMENSION`
-    /// run it at another size (for example 500000 x 256).
+    /// Top-k over 50,000 x 768 unit vectors, the scale the handoff names,
+    /// against the handoff's 150 ms bound. The measured numbers are printed
+    /// for the report. Building the matrix is timed separately and not part
+    /// of the bound. `NOTCHBRAIN_VECTOR_BENCH_ROWS` and
+    /// `NOTCHBRAIN_VECTOR_BENCH_DIMENSION` run it at another size (for
+    /// example 500000 x 256); the bound scales with the amount of data.
     @Test(.timeLimit(.minutes(10)))
-    func topKOverFiftyThousandVectorsStaysFarInsideTheRetrievalTimeout() async throws {
+    func topKOverFiftyThousandVectorsStaysUnderTheHandoffBound() async throws {
         let environment = ProcessInfo.processInfo.environment
         let rowCount = environment["NOTCHBRAIN_VECTOR_BENCH_ROWS"].flatMap(Int.init) ?? 50_000
         let dimension = environment["NOTCHBRAIN_VECTOR_BENCH_DIMENSION"].flatMap(Int.init) ?? 768
@@ -325,26 +455,23 @@ struct EmbeddingVectorIndexTests {
         let store = SyntheticVectorStore(dimension: dimension, identifier: Self.identifier, distinctRows: rowCount)
         let sourceID = UUID()
         await store.setSource(sourceID, rowCount: rowCount, seed: 1)
-        var configuration = EmbeddingVectorIndex.Configuration()
+        var configuration = Self.configuration()
         let bytes = rowCount * EmbeddingVectorIndex.bytesPerVector(dimension: dimension)
         configuration.memoryBudgetBytes = max(configuration.memoryBudgetBytes, bytes)
+        configuration.loadPatience = .seconds(600)
         let index = EmbeddingVectorIndex(configuration: configuration)
         let plantedRow = rowCount * 5 / 8
         let query = store.generator.vector(stream: 1, index: plantedRow)
 
         let buildStart = ContinuousClock.now
-        let coldHits = try await index.nearest(
-            to: query, indexIdentifier: Self.identifier, sourceIDs: [sourceID], limit: limit, from: store
-        )
+        let coldHits = try await Self.search(index, query, sourceIDs: [sourceID], limit: limit, from: store).hits
         let buildMilliseconds = (ContinuousClock.now - buildStart).vectorTestMilliseconds
 
         var samples: [Double] = []
         var warmHits: [VectorSearchHit] = []
         for _ in 0..<9 {
             let start = ContinuousClock.now
-            warmHits = try await index.nearest(
-                to: query, indexIdentifier: Self.identifier, sourceIDs: [sourceID], limit: limit, from: store
-            )
+            warmHits = try await Self.search(index, query, sourceIDs: [sourceID], limit: limit, from: store).hits
             samples.append((ContinuousClock.now - start).vectorTestMilliseconds)
         }
         samples.sort()
@@ -357,8 +484,8 @@ struct EmbeddingVectorIndexTests {
             buildMilliseconds, Double(statistics.cachedBytes) / 1_048_576
         ))
 
-        // 1,000 ms for 50,000 x 768, scaled with the amount of data.
-        #expect(median < max(1_000, 1_000 * Double(rowCount * dimension) / Double(50_000 * 768)))
+        // The handoff's 150 ms for 50,000 x 768, scaled with the amount of data.
+        #expect(median < max(150, 150 * Double(rowCount * dimension) / Double(50_000 * 768)))
         #expect(warmHits == coldHits)
         #expect(warmHits.count == limit)
         #expect(warmHits.first?.chunkID == SyntheticVectorStore.chunkID(seed: 1, row: plantedRow))
@@ -409,48 +536,97 @@ struct SyntheticEmbeddingVectors: Sendable {
 }
 
 /// An `EmbeddingVectorSource` that generates its vectors on demand and counts
-/// what the index asks for.
+/// what the index asks for. Rows carry never-reused row IDs, like the
+/// database, and a source can be gated so its reads wait until the test
+/// opens the gate.
 actor SyntheticVectorStore: EmbeddingVectorSource {
-    private struct Stream {
-        var rowCount: Int
-        var seed: Int
-        var revision: EmbeddingRevision
+    private struct Row {
+        let rowID: Int64
+        let seed: Int
+        let index: Int
     }
 
     nonisolated let generator: SyntheticEmbeddingVectors
     nonisolated let identifier: String
-    private var streams: [UUID: Stream] = [:]
+    private var rows: [UUID: [Row]] = [:]
+    private var revisions: [UUID: EmbeddingRevision] = [:]
+    private var nextRowID: Int64 = 1
     private(set) var pageRequests = 0
     private(set) var requestedSourceIDs: [UUID] = []
     private(set) var rowsServed = 0
+    private(set) var rowIDsServed = 0
     private(set) var countRequests = 0
-    private var pageDelay: Duration = .zero
+    private var gatedSourceIDs: Set<UUID> = []
+    private var gateWaiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
+    /// Reads waiting at a closed gate.
+    private(set) var readsAtGate = 0
 
     init(dimension: Int, identifier: String, distinctRows: Int = 0) {
         generator = SyntheticEmbeddingVectors(dimension: dimension, poolSize: max(1 << 18, 2 * distinctRows + dimension + 1))
         self.identifier = identifier
     }
 
-    /// Replaces a source's content. Like the database triggers on a delete or
-    /// an update, this moves both counters.
+    /// Replaces a source's content: every old vector deleted, `rowCount`
+    /// new ones stored. Moves the counters as the database triggers do.
     func setSource(_ sourceID: UUID, rowCount: Int, seed: Int) {
-        let previous = streams[sourceID]?.revision ?? EmbeddingRevision(revision: 0, removals: 0)
-        streams[sourceID] = Stream(
-            rowCount: rowCount,
-            seed: seed,
-            revision: EmbeddingRevision(revision: previous.revision + 1, removals: previous.removals + 1)
-        )
-    }
-
-    func setPageDelay(_ delay: Duration) {
-        pageDelay = delay
+        if rows[sourceID]?.isEmpty == false {
+            bump(sourceID, removals: 1)
+        }
+        rows[sourceID] = []
+        add(rowCount, seed: seed, startingAt: 0, to: sourceID)
     }
 
     /// Adds vectors after the existing ones, as the embedding backfill does:
     /// only `revision` moves.
     func appendRows(_ count: Int, to sourceID: UUID) {
-        streams[sourceID]?.rowCount += count
-        streams[sourceID]?.revision.revision += 1
+        guard let last = rows[sourceID]?.last else { return }
+        add(count, seed: last.seed, startingAt: last.index + 1, to: sourceID)
+    }
+
+    /// Deletes the vectors at these row positions (what a changed file does
+    /// to its old chunks).
+    func deleteRows(at indexes: Set<Int>, of sourceID: UUID) {
+        rows[sourceID]?.removeAll { indexes.contains($0.index) }
+        bump(sourceID, removals: 1)
+    }
+
+    /// The source and its counters are gone, as after `remove(sourceID:)`.
+    func removeSource(_ sourceID: UUID) {
+        rows[sourceID] = nil
+        revisions[sourceID] = nil
+    }
+
+    func closeGate(for sourceID: UUID) {
+        gatedSourceIDs.insert(sourceID)
+    }
+
+    func openGate(for sourceID: UUID) {
+        gatedSourceIDs.remove(sourceID)
+        for waiter in gateWaiters.removeValue(forKey: sourceID) ?? [] {
+            readsAtGate -= 1
+            waiter.resume()
+        }
+    }
+
+    private func passGate(_ sourceID: UUID) async {
+        guard gatedSourceIDs.contains(sourceID) else { return }
+        readsAtGate += 1
+        await withCheckedContinuation { gateWaiters[sourceID, default: []].append($0) }
+    }
+
+    private func add(_ count: Int, seed: Int, startingAt start: Int, to sourceID: UUID) {
+        for index in start..<(start + count) {
+            rows[sourceID, default: []].append(Row(rowID: nextRowID, seed: seed, index: index))
+            nextRowID += 1
+            bump(sourceID, removals: 0)
+        }
+    }
+
+    private func bump(_ sourceID: UUID, removals: Int) {
+        var revision = revisions[sourceID] ?? EmbeddingRevision(revision: 0, removals: 0)
+        revision.revision += 1
+        revision.removals += removals
+        revisions[sourceID] = revision
     }
 
     static func chunkID(seed: Int, row: Int) -> UUID {
@@ -462,17 +638,16 @@ actor SyntheticVectorStore: EmbeddingVectorSource {
         ))
     }
 
-    func embeddingRevisions() -> [UUID: EmbeddingRevision] {
-        streams.mapValues(\.revision)
+    func embeddingRevisions(indexIdentifier: String) -> [UUID: EmbeddingRevision] {
+        indexIdentifier == identifier ? revisions : [:]
     }
 
     func embeddingVectorCount(sourceID: UUID, indexIdentifier: String) -> Int {
         countRequests += 1
         guard indexIdentifier == identifier else { return 0 }
-        return streams[sourceID]?.rowCount ?? 0
+        return rows[sourceID]?.count ?? 0
     }
 
-    /// The cursor is the number of rows already read.
     func embeddingVectorPage(
         sourceID: UUID,
         indexIdentifier: String,
@@ -482,26 +657,43 @@ actor SyntheticVectorStore: EmbeddingVectorSource {
     ) async -> EmbeddingVectorPage {
         pageRequests += 1
         requestedSourceIDs.append(sourceID)
-        if pageDelay > .zero {
-            try? await Task.sleep(for: pageDelay)
-        }
+        await passGate(sourceID)
         guard indexIdentifier == identifier, dimension == generator.dimension,
-              let stream = streams[sourceID] else { return EmbeddingVectorPage(cursor: cursor) }
-        let start = cursor.map(Int.init) ?? 0
-        let end = min(start + limit, stream.rowCount)
-        guard start < end else { return EmbeddingVectorPage(cursor: cursor) }
-        rowsServed += end - start
+              let sourceRows = rows[sourceID] else { return EmbeddingVectorPage(cursor: cursor) }
+        let after = sourceRows.drop { $0.rowID <= (cursor ?? 0) }
+        let selected = Array(after.prefix(limit))
+        guard !selected.isEmpty else { return EmbeddingVectorPage(cursor: cursor) }
+        rowsServed += selected.count
         var page = EmbeddingVectorPage()
-        page.chunkIDs = (start..<end).map { Self.chunkID(seed: stream.seed, row: $0) }
-        page.vectors = [Float](unsafeUninitializedCapacity: (end - start) * dimension) { buffer, count in
-            for row in start..<end {
-                generator.write(stream: stream.seed, index: row, into: buffer.baseAddress! + (row - start) * dimension)
+        page.chunkIDs = selected.map { Self.chunkID(seed: $0.seed, row: $0.index) }
+        page.rowIDs = selected.map(\.rowID)
+        page.vectors = [Float](unsafeUninitializedCapacity: selected.count * dimension) { buffer, count in
+            for (offset, row) in selected.enumerated() {
+                generator.write(stream: row.seed, index: row.index, into: buffer.baseAddress! + offset * dimension)
             }
-            count = (end - start) * dimension
+            count = selected.count * dimension
         }
-        page.cursor = Int64(end)
-        page.hasMore = end < stream.rowCount
+        page.cursor = selected.last?.rowID
+        page.hasMore = after.count > selected.count
         return page
+    }
+
+    func embeddingRowIDs(
+        sourceID: UUID,
+        indexIdentifier: String,
+        after start: Int64?,
+        through end: Int64,
+        limit: Int
+    ) async -> [Int64] {
+        await passGate(sourceID)
+        guard indexIdentifier == identifier else { return [] }
+        let rowIDs = (rows[sourceID] ?? [])
+            .lazy
+            .map(\.rowID)
+            .filter { $0 > (start ?? Int64.min) && $0 <= end }
+            .prefix(limit)
+        rowIDsServed += rowIDs.count
+        return Array(rowIDs)
     }
 
     /// The reference ranking: every row scored one by one in plain Swift.
@@ -509,12 +701,11 @@ actor SyntheticVectorStore: EmbeddingVectorSource {
         let unitQuery = EmbeddingVectorCodec.normalized(query)
         var hits: [VectorSearchHit] = []
         for sourceID in sourceIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
-            guard let stream = streams[sourceID] else { continue }
-            for row in 0..<stream.rowCount {
-                let vector = generator.vector(stream: stream.seed, index: row)
+            for row in rows[sourceID] ?? [] {
+                let vector = generator.vector(stream: row.seed, index: row.index)
                 let cosine = zip(vector, unitQuery).reduce(Float(0)) { $0 + $1.0 * $1.1 }
                 hits.append(VectorSearchHit(
-                    chunkID: Self.chunkID(seed: stream.seed, row: row),
+                    chunkID: Self.chunkID(seed: row.seed, row: row.index),
                     sourceID: sourceID,
                     cosineSimilarity: cosine
                 ))

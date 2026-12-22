@@ -255,6 +255,7 @@ struct StreamingChatResponder: ChatResponder {
                         lexicalFallback: retrieval
                     )
                     trace.rankedCandidates = retrieval.rankedCandidates
+                    trace.semanticSearch = retrieval.semanticSearch
                 }
 
                 let systemProfile = systemProfileProvider.currentProfile()
@@ -478,7 +479,9 @@ struct StreamingChatResponder: ChatResponder {
                 embeddingModel: embeddingModel,
                 sourceKinds: sourceKinds
             )
-            await race.resolve(enriched.evidence.isEmpty ? lexicalFallback : enriched)
+            var fallback = lexicalFallback
+            fallback.semanticSearch = enriched.semanticSearch
+            await race.resolve(enriched.evidence.isEmpty ? fallback : enriched)
         }
         let watchdog = Task {
             do {
@@ -486,7 +489,10 @@ struct StreamingChatResponder: ChatResponder {
                 guard !Task.isCancelled else { return }
                 work.cancel()
                 logger.notice("stage=hybrid-retrieval outcome=timeout")
-                await race.resolve(lexicalFallback)
+                // The semantic step did not finish: no vector result.
+                var fallback = lexicalFallback
+                fallback.semanticSearch = .failed
+                await race.resolve(fallback)
             } catch {
                 return
             }

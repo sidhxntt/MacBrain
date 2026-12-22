@@ -89,11 +89,15 @@ struct EmbeddingInputTests {
         #expect(try fixture.sqlite("SELECT length(vector) FROM embeddings;") == "1024")
         let identifier = EmbeddingIndex.currentIdentifier(embeddingModel: "nomic-embed-text")
         let query = EmbeddingModelConfiguration.resolve("nomic-embed-text").storedVector(from: provider.vector)
-        let matches = try await fixture.database.nearestChunkMatches(to: query, indexIdentifier: identifier, limit: 5)
+        let matches = try await fixture.database.nearestChunkMatches(to: query, indexIdentifier: identifier, limit: 5).matches
         #expect(matches.map(\.chunk) == [chunk])
         #expect(abs((matches.first?.cosineSimilarity ?? 0) - 1) < 1e-3)
-        // The untruncated output has another dimension and cannot be compared.
-        #expect(try await fixture.database.nearestChunkMatches(to: provider.vector, indexIdentifier: identifier, limit: 5).isEmpty)
+        // The untruncated output has another dimension and cannot be compared:
+        // the query is refused, and the cached vectors stay.
+        let refused = try await fixture.database.nearestChunkMatches(to: provider.vector, indexIdentifier: identifier, limit: 5)
+        #expect(refused.failed)
+        #expect(refused.matches.isEmpty)
+        #expect(await fixture.database.vectorIndexStatistics().cachedVectorCount == 1)
         // The retriever truncates the question the same way.
         let result = try await HybridEvidenceRetriever(
             database: fixture.database, provider: provider, embeddingModel: "nomic-embed-text"
@@ -145,7 +149,7 @@ struct EmbeddingInputTests {
             sourceID: sourceID, kind: "appleMail", title: "Budget\n review", text: "The budget grew by a tenth.",
             modifiedAt: modifiedAt
         )
-        let provider = RecordingEmbeddingProvider(vector: [3, 4])
+        let provider = RecordingEmbeddingProvider(vector: SyntheticEmbeddingVectors(dimension: 768).vector(stream: 1, index: 1))
         let coordinator = IndexingJobCoordinator(database: fixture.database)
 
         await coordinator.processPending(using: provider, embeddingModel: "nomic-embed-text:latest")
@@ -186,6 +190,123 @@ struct EmbeddingInputTests {
 
         #expect(await provider.log.inputs == ["Lease | file\nSigned in May.", "when was the lease signed"])
     }
+
+    /// One helper turns a question into a search: query prefix, the same
+    /// part of the output that chunks store, and the matching identifier.
+    @Test
+    func aQuestionIsPreparedForSearchInOnePlace() throws {
+        #expect(EmbeddingQuery.input(for: "  How's\n spending? ", embeddingModel: "nomic-embed-text:latest")
+            == "search_query: How's spending?")
+        #expect(EmbeddingQuery.input(for: "How's spending?", embeddingModel: "test-embed") == "How's spending?")
+
+        let output = SyntheticEmbeddingVectors(dimension: 768).vector(stream: 4, index: 2)
+        let query = try EmbeddingQuery.prepared(fromQueryOutput: output, embeddingModel: "nomic-embed-text")
+        #expect(query.vector == EmbeddingModelConfiguration.resolve("nomic-embed-text").storedVector(from: output))
+        #expect(query.vector.count == 256)
+        #expect(query.indexIdentifier == EmbeddingIndex.currentIdentifier(embeddingModel: "nomic-embed-text"))
+
+        // Another output size is another model: stored and searched whole,
+        // under an identifier that says so.
+        let other = try EmbeddingQuery.prepared(fromQueryOutput: [Float](repeating: 0.1, count: 1_023) + [1], embeddingModel: "nomic-embed-text")
+        #expect(other.vector.count == 1_024)
+        #expect(other.indexIdentifier.contains("|dim:native-1024|"))
+        #expect(other.indexIdentifier != query.indexIdentifier)
+        #expect(EmbeddingIndex.identifier(embeddingModel: "nomic-embed-text", outputDimension: 768)
+            == EmbeddingIndex.currentIdentifier(embeddingModel: "nomic-embed-text"))
+        // A model that is not truncated keeps one identifier for any size.
+        #expect(EmbeddingIndex.identifier(embeddingModel: "test-embed", outputDimension: 3)
+            == EmbeddingIndex.currentIdentifier(embeddingModel: "test-embed"))
+
+        for unusable: [Float] in [[], [0, 0], [.nan, 1], [1, .infinity], [Float](repeating: 0.25, count: 768)] {
+            #expect(throws: EmbeddingQueryError.unusableOutput) {
+                try EmbeddingQuery.prepared(fromQueryOutput: unusable, embeddingModel: "nomic-embed-text")
+            }
+        }
+    }
+
+    /// An output with no direction or a non-finite value is never stored: the
+    /// batch is split until the input stands alone, and it is set aside.
+    @Test(.timeLimit(.minutes(1)))
+    func unusableOutputsAreSetAsideNotStored() async throws {
+        let fixture = try VectorFixture()
+        let sourceID = UUID()
+        for text in ["alpha", "zero output", "nan output", "delta"] {
+            try await fixture.addChunk(sourceID: sourceID, text: text)
+        }
+        let provider = ScriptedEmbeddingProvider { input in
+            if input.contains("zero output") { return [0, 0] }
+            if input.contains("nan output") { return [.nan, 1] }
+            return [3, 4]
+        }
+
+        await IndexingJobCoordinator(database: fixture.database)
+            .processPending(using: provider, embeddingModel: "test-embed")
+
+        #expect(try fixture.sqlite("SELECT COUNT(*) FROM embeddings;") == "2")
+        #expect(try fixture.sqlite("SELECT DISTINCT hex(vector) FROM embeddings;") == "9A99193FCDCC4C3F")
+        #expect(try fixture.sqlite("SELECT COUNT(*) || ' ' || category FROM embedding_failures;") == "2 unusable-output")
+        #expect(try await fixture.database.embeddingCoverage(indexIdentifier: EmbeddingIndex.currentIdentifier(embeddingModel: "test-embed"))[sourceID]
+            == EmbeddingCoverage(embeddedChunkCount: 2, liveChunkCount: 4, skippedChunkCount: 2))
+    }
+
+    /// A model that gives no direction for anything is the model's fault:
+    /// nothing is stored and no chunk is blamed.
+    @Test(.timeLimit(.minutes(1)))
+    func aModelWithNoUsableOutputStoresNothingAndBlamesNoChunk() async throws {
+        let fixture = try VectorFixture()
+        let sourceID = UUID()
+        for text in ["alpha", "beta", "gamma"] {
+            try await fixture.addChunk(sourceID: sourceID, text: text)
+        }
+
+        await IndexingJobCoordinator(database: fixture.database)
+            .processPending(using: ScriptedEmbeddingProvider { _ in [0, 0] }, embeddingModel: "test-embed")
+
+        #expect(try fixture.sqlite("SELECT COUNT(*) FROM embeddings;") == "0")
+        #expect(try fixture.sqlite("SELECT COUNT(*) FROM embedding_failures;") == "0")
+    }
+
+    /// The model under the configured name returns another size than the
+    /// configuration expects. Its vectors are not stored under an identifier
+    /// that claims the expected size: they go under one for the size they
+    /// have, which also makes the vectors of the old size stale.
+    @Test(.timeLimit(.minutes(1)))
+    func anUnexpectedOutputSizeIsStoredUnderAnIdentifierForThatSize() async throws {
+        let fixture = try VectorFixture()
+        let sourceID = UUID()
+        let chunk = try await fixture.addChunk(sourceID: sourceID, text: "Signed in May.")
+        let configured = EmbeddingIndex.currentIdentifier(embeddingModel: "nomic-embed-text")
+        let resized = EmbeddingIndex.identifier(embeddingModel: "nomic-embed-text", outputDimension: 1_024)
+        let wide = ScriptedEmbeddingProvider { _ in SyntheticEmbeddingVectors(dimension: 1_024).vector(stream: 1, index: 1) }
+
+        await IndexingJobCoordinator(database: fixture.database)
+            .processPending(using: wide, embeddingModel: "nomic-embed-text")
+
+        #expect(try fixture.sqlite("SELECT index_identifier || ' ' || length(vector) FROM embeddings;") == "\(resized) 4096")
+        #expect(try await fixture.database.embeddingCoverage(indexIdentifier: configured)[sourceID]?.embeddedChunkCount == 0)
+        #expect(try await fixture.database.metadata(EmbeddingIndex.metadataKey) == resized)
+        #expect(try await fixture.database.metadata(EmbeddingIndex.outputDimensionMetadataKey) == "nomic-embed-text|1024")
+        // The question goes through the same helper and lands on the same identifier.
+        let result = try await HybridEvidenceRetriever(database: fixture.database, provider: wide, embeddingModel: "nomic-embed-text")
+            .search("unrelated words entirely", sourceIDs: [sourceID])
+        #expect(result.evidence.map(\.chunkID) == [chunk.id])
+        #expect(result.semanticSearch?.matchCount == 1)
+
+        // After a relaunch the size is remembered: nothing is embedded again.
+        let afterRelaunch = ScriptedEmbeddingProvider { _ in SyntheticEmbeddingVectors(dimension: 1_024).vector(stream: 1, index: 1) }
+        await IndexingJobCoordinator(database: fixture.database)
+            .processPending(using: afterRelaunch, embeddingModel: "nomic-embed-text")
+        #expect(await afterRelaunch.log.inputs.isEmpty)
+
+        // The expected model comes back: everything is embedded again under
+        // the configured identifier.
+        let expected = ScriptedEmbeddingProvider { _ in SyntheticEmbeddingVectors(dimension: 768).vector(stream: 1, index: 1) }
+        await IndexingJobCoordinator(database: fixture.database)
+            .processPending(using: expected, embeddingModel: "nomic-embed-text")
+        #expect(try fixture.sqlite("SELECT index_identifier || ' ' || length(vector) FROM embeddings;") == "\(configured) 1024")
+        // Nothing unusual is remembered any more, so passes stop checking.
+        #expect(try await fixture.database.metadata(EmbeddingIndex.outputDimensionMetadataKey) == "")
+    }
 }
 
 /// How vectors are stored and searched in SQLite.
@@ -214,11 +335,14 @@ struct EmbeddingVectorStorageTests {
         let across = try await fixture.addChunk(sourceID: sourceID, text: "orthogonal", vector: [0, 2], identifier: Self.identifier)
         let opposite = try await fixture.addChunk(sourceID: sourceID, text: "opposite", vector: [-1, 0], identifier: Self.identifier)
 
-        let matches = try await fixture.database.nearestChunkMatches(
+        let result = try await fixture.database.nearestChunkMatches(
             to: [0.5, 0], indexIdentifier: Self.identifier, limit: 10
         )
+        let matches = result.matches
 
         #expect(matches.map(\.chunk) == [same, near, across, opposite])
+        #expect(result.searchedSourceIDs == [sourceID])
+        #expect(result.summary == VectorSearchSummary(matchCount: 4, searchedSourceCount: 1))
         let expected: [Float] = [1, 0.6, 0, -1]
         for (match, cosine) in zip(matches, expected) {
             // Scored from 16-bit components held in memory.
@@ -299,27 +423,101 @@ struct EmbeddingVectorStorageTests {
         #expect(await statistics().incrementalRefreshes == 1)
         #expect(await statistics().vectorsRead == 4)
 
-        // Re-embedding a chunk in place (upsert) reloads its source, alone.
+        // Re-embedding a chunk (upsert) replaces its row: the old row ID is
+        // found missing and the new vector read, without reading the source
+        // again.
         try await fixture.database.upsert(StoredEmbedding(chunkID: a2.id, vector: [1, 0.05], indexIdentifier: Self.identifier))
         #expect(try await search() == [a1.id, a2.id, a3.id, b1.id])
-        #expect(await statistics().segmentLoads == 3)
-        #expect(await statistics().vectorsRead == 7)
+        #expect(await statistics().segmentLoads == 2)
+        #expect(await statistics().incrementalRefreshes == 2)
+        #expect(await statistics().rowIDScans == 1)
+        #expect(await statistics().vectorsRead == 5)
 
         // Deleting a chunk removes its vector.
         try await fixture.database.remove(chunkID: a1.id)
         #expect(try await search() == [a2.id, a3.id, b1.id])
-        #expect(await statistics().segmentLoads == 4)
+        #expect(await statistics().segmentLoads == 2)
+        #expect(await statistics().rowIDScans == 2)
 
         // A re-sync that replaces a document cascades to its vectors.
         try await fixture.replaceDocument(of: b1, text: "b1 rewritten")
         #expect(try await search() == [a2.id, a3.id])
-        #expect(await statistics().segmentLoads == 5)
-        #expect(await statistics().vectorsRead == 9)
+        #expect(await statistics().segmentLoads == 2)
+        #expect(await statistics().vectorsRead == 5)
 
-        // Removing a source removes everything of it.
+        // Removing a source removes everything of it, its change counters
+        // included, and the index lets go of it.
         try await fixture.database.remove(sourceID: first)
         #expect(try await search().isEmpty)
+        #expect(try fixture.sqlite("SELECT COUNT(*) FROM embedding_revisions WHERE source_id = '\(first.uuidString)';") == "0")
         #expect(await fixture.database.vectorIndexStatistics().cachedVectorCount == 0)
+    }
+
+    /// Re-embedding a whole source under a new identifier (a model or scheme
+    /// change) replaces its vectors batch by batch. The vectors deleted are
+    /// those of the old identifier, so the cache of the new one only ever
+    /// grows: one load, then one small read per batch.
+    @Test(.timeLimit(.minutes(1)))
+    func aLongReembedBackfillDoesNotReloadPerBatch() async throws {
+        let fixture = try VectorFixture()
+        let sourceID = UUID()
+        let old = "old-model|prefix:none"
+        let generator = SyntheticEmbeddingVectors(dimension: 8)
+        let chunks = try await fixture.addDocument(
+            sourceID: sourceID,
+            chunkTexts: (0..<320).map { "passage \($0)" },
+            vectors: (0..<320).map { generator.vector(stream: 1, index: $0) },
+            identifier: old
+        )
+        try await fixture.database.saveEmbeddings(chunks.prefix(32).enumerated().map {
+            StoredEmbedding(chunkID: $1.id, vector: generator.vector(stream: 2, index: $0), indexIdentifier: Self.identifier)
+        })
+        #expect(try await fixture.database.nearestChunkMatches(
+            to: generator.vector(stream: 2, index: 5), indexIdentifier: Self.identifier, limit: 1
+        ).matches.first?.chunk == chunks[5])
+
+        for batch in 1..<10 {
+            let range = (batch * 32)..<((batch + 1) * 32)
+            try await fixture.database.saveEmbeddings(range.map {
+                StoredEmbedding(chunkID: chunks[$0].id, vector: generator.vector(stream: 2, index: $0), indexIdentifier: Self.identifier)
+            })
+            let newest = range.upperBound - 1
+            #expect(try await fixture.database.nearestChunkMatches(
+                to: generator.vector(stream: 2, index: newest), indexIdentifier: Self.identifier, limit: 1
+            ).matches.first?.chunk == chunks[newest])
+        }
+
+        let statistics = await fixture.database.vectorIndexStatistics()
+        #expect(statistics.segmentLoads == 1)
+        #expect(statistics.incrementalRefreshes == 9)
+        #expect(statistics.rowIDScans == 0)
+        #expect(statistics.vectorsRead == 320)
+        #expect(try fixture.sqlite("SELECT COUNT(*) FROM embeddings WHERE index_identifier = '\(old)';") == "0")
+    }
+
+    /// An update that moves a vector to another source or identifier changes
+    /// both: the one it left and the one it joined.
+    @Test
+    func anUpdateMovesTheCountersOfBothSides() async throws {
+        let fixture = try VectorFixture()
+        let first = UUID()
+        let second = UUID()
+        let chunk = try await fixture.addChunk(sourceID: first, text: "moved", vector: [1, 0], identifier: Self.identifier)
+        try await fixture.addChunk(sourceID: second, text: "other", vector: [0, 1], identifier: Self.identifier)
+        func counters() throws -> String {
+            try fixture.sqlite(
+                "SELECT source_id = '\(first.uuidString)', revision, removals, rewrites FROM embedding_revisions ORDER BY 1 DESC;"
+            )
+        }
+        #expect(try counters() == "1|1|0|0\n0|1|0|0")
+
+        _ = try fixture.sqlite("UPDATE embeddings SET source_id = '\(second.uuidString)' WHERE chunk_id = '\(chunk.id.uuidString)';", readOnly: false)
+        // The old side lost a row; the new side gained one with an old row ID,
+        // which only a full read finds.
+        #expect(try counters() == "1|2|1|0\n0|2|0|1")
+
+        _ = try fixture.sqlite("UPDATE embeddings SET updated_at = 1 WHERE chunk_id = '\(chunk.id.uuidString)';", readOnly: false)
+        #expect(try counters() == "1|2|1|0\n0|3|1|2")
     }
 
     @Test
@@ -375,22 +573,38 @@ struct EmbeddingVectorStorageTests {
         ] {
             #expect(schema.contains(name))
         }
+        #expect(try fixture.sqlite("SELECT group_concat(name, ',') FROM pragma_table_info('embedding_revisions');")
+            == "source_id,index_identifier,revision,removals,rewrites")
+        #expect(try fixture.sqlite("SELECT sql LIKE '%AUTOINCREMENT%' FROM sqlite_master WHERE name = 'embeddings';") == "1")
         let identifier = EmbeddingIndex.currentIdentifier(embeddingModel: "nomic-embed-text")
         #expect(try await fixture.database.embeddingCoverage(indexIdentifier: identifier)[sourceID]
             == EmbeddingCoverage(embeddedChunkCount: 0, liveChunkCount: 3))
 
-        let provider = RecordingEmbeddingProvider(vector: [3, 4])
+        // The new table takes vectors and answers searches straight away.
+        let output = SyntheticEmbeddingVectors(dimension: 768).vector(stream: 1, index: 1)
+        let stored = EmbeddingModelConfiguration.resolve("nomic-embed-text").storedVector(from: output)
+        #expect(try await fixture.database.saveEmbeddings([
+            StoredEmbedding(chunkID: chunkIDs[1], vector: stored, indexIdentifier: identifier)
+        ]) == 1)
+        let first = try await fixture.database.nearestChunkMatches(to: stored, indexIdentifier: identifier, limit: 10)
+        #expect(first.matches.map(\.chunk.id) == [chunkIDs[1]])
+        #expect(first.searchedSourceIDs == [sourceID])
+        #expect(try fixture.sqlite("SELECT revision || ' ' || removals || ' ' || rewrites FROM embedding_revisions WHERE index_identifier = '\(identifier)';") == "1 0 0")
+
+        let provider = RecordingEmbeddingProvider(vector: output)
         await IndexingJobCoordinator(database: fixture.database)
             .processPending(using: provider, embeddingModel: "nomic-embed-text:latest")
 
         #expect(try await fixture.database.embeddingCoverage(indexIdentifier: identifier)[sourceID]
             == EmbeddingCoverage(embeddedChunkCount: 3, liveChunkCount: 3))
+        // Everything not yet embedded under the new identifier was re-embedded.
+        #expect(await provider.log.inputs.count == 2)
         #expect(await provider.log.inputs.allSatisfy { $0.hasPrefix("search_document: Plan | file\npassage ") })
         // The marker written under the old identifier did not hold its chunk back.
         #expect(try fixture.sqlite("SELECT COUNT(*) FROM embedding_failures;") == "0")
-        #expect(try fixture.sqlite("SELECT DISTINCT hex(vector) || ' ' || index_identifier || ' ' || source_id FROM embeddings;")
-            == "9A99193FCDCC4C3F \(identifier) \(sourceID.uuidString)")
-        #expect(Set(try await fixture.database.nearest(to: [3, 4], indexIdentifier: identifier, limit: 10)) == Set(chunkIDs))
+        #expect(try fixture.sqlite("SELECT DISTINCT length(vector) || ' ' || index_identifier || ' ' || source_id FROM embeddings;")
+            == "1024 \(identifier) \(sourceID.uuidString)")
+        #expect(Set(try await fixture.database.nearest(to: stored, indexIdentifier: identifier, limit: 10)) == Set(chunkIDs))
     }
 
     /// The whole path a question takes after its embedding arrives: revision
@@ -437,7 +651,7 @@ struct EmbeddingVectorStorageTests {
         let firstAnswerMilliseconds = (ContinuousClock.now - coldStart).vectorTestMilliseconds
         await fixture.database.waitForVectorIndex()
         let coldMilliseconds = (ContinuousClock.now - coldStart).vectorTestMilliseconds
-        if cold.isEmpty {
+        if !cold.pendingSourceIDs.isEmpty {
             // At a raised scale the first search stops waiting for the load.
             cold = try await fixture.database.nearestChunkMatches(
                 to: query, indexIdentifier: Self.identifier, limit: 16, sourceIDs: Set(sourceIDs)
@@ -477,9 +691,10 @@ struct EmbeddingVectorStorageTests {
             Double(statistics.cachedBytes) / 1_048_576, Double(fileBytes) / 1_048_576, seedMilliseconds
         ))
 
-        #expect(cold.count == min(16, scale))
-        #expect(cold.first?.chunk == target)
-        #expect((cold.first?.cosineSimilarity ?? 0) > 0.999)
+        #expect(cold.matches.count == min(16, scale))
+        #expect(cold.matches.first?.chunk == target)
+        #expect((cold.matches.first?.cosineSimilarity ?? 0) > 0.999)
+        #expect(cold.pendingSourceIDs.isEmpty)
         #expect(statistics.cachedVectorCount == scale)
         #expect(statistics.segmentLoads == min(sourceCount, (scale + chunksPerDocument - 1) / chunksPerDocument))
         #expect(statistics.skippedSourceSearches == 0)
@@ -596,6 +811,34 @@ private actor EmbeddingInputLog {
 
     func record(_ batch: [String]) {
         inputs.append(contentsOf: batch)
+    }
+}
+
+/// Returns the vector `vector(for:)` gives each input and records the
+/// inputs. The inputs here are synthetic test strings.
+private struct ScriptedEmbeddingProvider: InferenceProvider {
+    let log = EmbeddingInputLog()
+    let vectorForInput: @Sendable (String) -> [Float]
+
+    init(_ vectorForInput: @escaping @Sendable (String) -> [Float]) {
+        self.vectorForInput = vectorForInput
+    }
+
+    func status() async -> InferenceProviderStatus { .ready(models: []) }
+
+    func streamChat(model: String, messages: [InferenceChatMessage]) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+
+    func embeddings(model: String, input: [String]) async throws -> [InferenceEmbedding] {
+        if !input.contains("NotchBrain embedding model check") {
+            await log.record(input)
+        }
+        return input.map { InferenceEmbedding(values: vectorForInput($0)) }
+    }
+
+    func pull(model: String) -> AsyncThrowingStream<OllamaPullProgress, Error> {
+        AsyncThrowingStream { $0.finish() }
     }
 }
 

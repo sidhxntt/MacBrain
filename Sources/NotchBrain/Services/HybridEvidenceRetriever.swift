@@ -28,26 +28,18 @@ actor HybridEvidenceRetriever {
             limit: candidateLimit,
             sourceIDs: sourceIDs
         ).map(\.chunk)
-        let semantic: [StoredChunk]
+        let semanticSearch: VectorSearchResult
         do {
             guard let provider else { throw LexicalOnlySearchError() }
             // The question is embedded as typed (the punctuation-free form is
             // for keyword search) with the model's query prefix, and compared
-            // only with vectors stored under the current index identifier.
-            let embeddingConfiguration = EmbeddingModelConfiguration.resolve(embeddingModel)
-            let embeddings = try await provider.embeddings(
-                model: embeddingModel,
-                input: [embeddingConfiguration.queryInput(query.collapsedWhitespace)]
-            )
-            semantic = try await database.nearestChunkMatches(
-                to: embeddingConfiguration.storedVector(from: embeddings.first?.values ?? []),
-                indexIdentifier: EmbeddingIndex.currentIdentifier(embeddingModel: embeddingModel),
-                limit: candidateLimit,
-                sourceIDs: sourceIDs
-            ).map(\.chunk)
+            // only with vectors stored under the matching index identifier.
+            let query = try await EmbeddingQuery.prepare(question: query, embeddingModel: embeddingModel, using: provider)
+            semanticSearch = try await database.nearestChunkMatches(to: query, limit: candidateLimit, sourceIDs: sourceIDs)
         } catch {
-            semantic = []
+            semanticSearch = VectorSearchResult(failed: true)
         }
+        let semantic = semanticSearch.matches.map(\.chunk)
 
         var candidates = [UUID: Candidate]()
         try await add(lexical, rankWeight: 0.60, to: &candidates)
@@ -58,7 +50,9 @@ actor HybridEvidenceRetriever {
             sourceIDs: sourceIDs
         )
         try await add(graph, rankWeight: 0.15, to: &candidates)
-        return makeResult(from: candidates, limit: limit)
+        var result = makeResult(from: candidates, limit: limit)
+        result.semanticSearch = semanticSearch.summary
+        return result
     }
 
     /// Exact token retrieval used as the activation gate for ambiguous local
@@ -157,9 +151,5 @@ private struct Candidate: Sendable {
 private extension String {
     var normalizedRetrievalQuery: String {
         split { !$0.isLetter && !$0.isNumber }.map(String.init).joined(separator: " ")
-    }
-
-    var collapsedWhitespace: String {
-        split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 }

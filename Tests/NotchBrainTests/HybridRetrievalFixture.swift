@@ -37,7 +37,8 @@ struct HybridRetrievalFixture {
     let provider: HybridProbeProvider
     let traces = EvalTraceBox()
     let records: [SourceConnectorKind: ConnectorRecord]
-    private let responder: StreamingChatResponder
+    /// The responder `ask` goes through, for suites that wrap it.
+    let responder: StreamingChatResponder
 
     /// - Parameters:
     ///   - queryVectors: Fixed question vectors by exact question text; any
@@ -219,14 +220,19 @@ final class HybridProbeProvider: InferenceProvider, @unchecked Sendable {
     private var answers: [String]
     private let queryVectors: [String: [Float]]
     private let fixedQueryVector: [Float]?
+    private let failsEmbeddings: Bool
     private var chatCalls = [[InferenceChatMessage]]()
     private var embedded = [String]()
 
-    /// - Parameter fixedQueryVector: Returned for every input when set.
-    init(answers: [String], queryVectors: [String: [Float]], fixedQueryVector: [Float]? = nil) {
+    /// - Parameters:
+    ///   - fixedQueryVector: Returned for every input when set.
+    ///   - failsEmbeddings: Every embedding request fails, so meaning-based
+    ///     search cannot run (an embedding model not yet available).
+    init(answers: [String], queryVectors: [String: [Float]], fixedQueryVector: [Float]? = nil, failsEmbeddings: Bool = false) {
         self.answers = answers
         self.queryVectors = queryVectors
         self.fixedQueryVector = fixedQueryVector
+        self.failsEmbeddings = failsEmbeddings
     }
 
     var lastMessages: [InferenceChatMessage] {
@@ -266,6 +272,7 @@ final class HybridProbeProvider: InferenceProvider, @unchecked Sendable {
 
     func embeddings(model: String, input: [String]) async throws -> [InferenceEmbedding] {
         lock.withLock { embedded.append(contentsOf: input) }
+        if failsEmbeddings { throw CocoaError(.featureUnsupported) }
         return input.map { text in
             InferenceEmbedding(values: fixedQueryVector ?? queryVectors[text] ?? TopicEmbedder.vector(for: text))
         }

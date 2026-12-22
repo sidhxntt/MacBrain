@@ -535,3 +535,107 @@ private actor MutableSourceRevisionProvider: SourceRevisionProviding {
         self.revision = revision
     }
 }
+
+// MARK: Answers given while meaning-based search could not see every item
+
+extension ResponseCachingResponderTests {
+    private typealias Note = HybridRetrievalFixture.Note
+
+    /// Asks `question` twice through a cache over the fixture's whole
+    /// `StreamingChatResponder`; returns the cache writes and how many chat
+    /// requests the second ask added.
+    private func askTwiceThroughCache(
+        _ fixture: HybridRetrievalFixture,
+        _ question: String
+    ) async throws -> (writes: Int, secondAskChatCalls: Int, answers: [String]) {
+        let cache = RecordingResponseCache()
+        let responder = ResponseCachingResponder(
+            upstream: fixture.responder,
+            cache: cache,
+            sourceRevisionProvider: fixture.repository,
+            selectedModel: { "qwen3:8b" },
+            selectedEmbeddingModel: { HybridRetrievalFixture.embeddingModel }
+        )
+        var answers = [String]()
+        var callsBefore = 0
+        for ask in 0..<2 {
+            if ask == 1 { callsBefore = fixture.provider.chatCallCount }
+            var answer = ""
+            for try await token in responder.stream(ChatRequest(question: question)) { answer.append(token) }
+            answers.append(answer)
+        }
+        return (await cache.writes, fixture.provider.chatCallCount - callsBefore, answers)
+    }
+
+    func testModelAnswerToldLocalSearchIsIncompleteIsNeverReplayed() async throws {
+        // "Write a birthday message for my aunt" under a personal label,
+        // with nothing found: the model answers, told local search is
+        // incomplete while the source's notes still have no vector.
+        let question = "Write a short birthday message for my aunt"
+        let notes = [
+            Note(.appleNotes, "Radiator visit", "The property manager will service the radiator on Monday morning.", vector: []),
+        ]
+        let incomplete = try await HybridRetrievalFixture(
+            notes: notes,
+            queryVectors: [question: TopicEmbedder.vector(for: "photosynthesis biology cells")],
+            intentClassifier: StubIntentClassifier { _ in .personal }
+        )
+        defer { incomplete.removeTemporaryFiles() }
+
+        let run = try await askTwiceThroughCache(incomplete, question)
+
+        XCTAssertEqual(run.answers, ["A general answer.", "A general answer."])
+        XCTAssertTrue(incomplete.lastPromptText.contains(StreamingChatResponder.incompleteLocalSearchNote))
+        XCTAssertEqual(run.writes, 0, "Answered while indexing: not kept for replay once indexing finishes.")
+        XCTAssertGreaterThan(run.secondAskChatCalls, 0, "The repeat is answered afresh.")
+
+        // Once every note has a vector the same answer is kept and replayed.
+        var embedded = notes
+        embedded[0].vector = nil
+        let complete = try await HybridRetrievalFixture(
+            notes: embedded,
+            queryVectors: [question: TopicEmbedder.vector(for: "photosynthesis biology cells")],
+            intentClassifier: StubIntentClassifier { _ in .personal }
+        )
+        defer { complete.removeTemporaryFiles() }
+
+        let settled = try await askTwiceThroughCache(complete, question)
+
+        XCTAssertFalse(complete.lastPromptText.contains(StreamingChatResponder.incompleteLocalSearchNote))
+        XCTAssertEqual(settled.writes, 1)
+        XCTAssertEqual(settled.secondAskChatCalls, 0, "Replayed from the cache.")
+    }
+
+    func testKeywordOnlyAnswerWhileMeaningSearchCannotRunIsNeverReplayed() async throws {
+        // A personal lookup the keywords answer while meaning-based search
+        // cannot run: the answer rests on keyword evidence alone, and may
+        // change once vectors can be searched.
+        let question = "When is my radiator visit?"
+        let notes = [
+            Note(.appleNotes, "Radiator visit", "The property manager will service the radiator on Monday morning. PRIV-RADIATOR"),
+            Note(.appleNotes, "Kubernetes notes", "Pods restart nightly on the staging cluster."),
+        ]
+        let failing = try await HybridRetrievalFixture(
+            notes: notes,
+            provider: HybridProbeProvider(answers: [], queryVectors: [:], failsEmbeddings: true)
+        )
+        defer { failing.removeTemporaryFiles() }
+
+        let run = try await askTwiceThroughCache(failing, question)
+
+        XCTAssertTrue(failing.lastPromptText.contains("PRIV-RADIATOR"), "Answered from keyword evidence.")
+        XCTAssertEqual(failing.traces.last?.gate?.semanticCoverageIncomplete, true)
+        XCTAssertEqual(run.writes, 0, "A keyword-only answer given while coverage is incomplete is not kept.")
+        XCTAssertGreaterThan(run.secondAskChatCalls, 0)
+
+        // With meaning-based search working, the same answer is kept.
+        let working = try await HybridRetrievalFixture(notes: notes)
+        defer { working.removeTemporaryFiles() }
+
+        let settled = try await askTwiceThroughCache(working, question)
+
+        XCTAssertTrue(working.lastPromptText.contains("PRIV-RADIATOR"))
+        XCTAssertEqual(settled.writes, 1)
+        XCTAssertEqual(settled.secondAskChatCalls, 0, "Replayed from the cache.")
+    }
+}

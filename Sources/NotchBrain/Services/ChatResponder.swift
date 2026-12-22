@@ -64,8 +64,9 @@ final class AnswerGroundingRecorder: @unchecked Sendable {
     }
 
     /// The answer was decided by a stand-in for a check that could not run
-    /// this time (the intent check gave no label, so the rule gate decided):
-    /// it is not stored for replay (`ResponseCachingResponder`).
+    /// this time (the intent check gave no label, so the rule gate decided),
+    /// or while meaning-based search could not yet see every item: it is
+    /// not stored for replay (`ResponseCachingResponder`).
     var isProvisional: Bool {
         lock.withLock { provisional }
     }

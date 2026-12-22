@@ -576,7 +576,7 @@ final class SourceLibraryStore: ObservableObject {
             guard embeddedSinceBaseline > 0 else { continue }
             var coverage = baseline
             coverage.embeddedChunkCount = min(
-                baseline.liveChunkCount,
+                baseline.targetChunkCount,
                 baseline.embeddedChunkCount + embeddedSinceBaseline
             )
             health[sourceID]?.embeddingCoverage = coverage

@@ -21,6 +21,8 @@ struct FileBackedSyncResult: Sendable {
     let changedDocuments: [ConnectorDocument]
     let presentExternalIDs: [String]
     let fingerprints: [String: FileFingerprint]
+    /// What a folder scan left out, or kept only in part. Counts only.
+    var exclusions: FolderScanExclusions? = nil
 }
 
 protocol FileBackedSourceConnector: SourceConnector {
@@ -32,10 +34,17 @@ protocol FileBackedSourceConnector: SourceConnector {
     /// document behind them on purpose (a budgeted scan listing items it has
     /// not rebuilt yet) or keeps one packed sync state returns false.
     var fingerprintsListEveryPresentDocument: Bool { get }
+
+    /// Names the rules the scan applies to an item's content. When it differs
+    /// from the version the source's index was read with, the coordinator
+    /// invalidates the source first, so every item is read again under the
+    /// current rules. Nil for a connector without such rules.
+    var indexingRulesVersion: String? { get }
 }
 
 extension FileBackedSourceConnector {
     var fingerprintsListEveryPresentDocument: Bool { false }
+    var indexingRulesVersion: String? { nil }
 }
 
 protocol AppleScriptExecuting: Sendable {
@@ -356,8 +365,11 @@ struct AppleMailConnector: BatchedSourceConnector {
 
 struct FolderConnector: FileBackedSourceConnector {
     let kind: SourceConnectorKind = .folder
+    /// What the scan leaves out and how much of a file it keeps.
+    var rules: FolderIndexingRules = .standard
     /// One fingerprint per file, naming the documents read from it.
     var fingerprintsListEveryPresentDocument: Bool { true }
+    var indexingRulesVersion: String? { rules.contentRulesVersion }
 
     func sync(record: ConnectorRecord) async throws -> [ConnectorDocument] {
         try await scan(record: record).changedDocuments
@@ -374,12 +386,14 @@ struct FolderConnector: FileBackedSourceConnector {
             connectorID: record.id,
             sourceLabel: "Folder: \(record.displayName)",
             knownFingerprints: record.configuration.fileFingerprints,
-            excludedRelativePaths: record.configuration.excludedRelativePaths
+            excludedRelativePaths: record.configuration.excludedRelativePaths,
+            rules: rules
         )
         return FileBackedSyncResult(
             changedDocuments: scan.changedDocuments,
             presentExternalIDs: scan.presentExternalIDs,
-            fingerprints: scan.fingerprints
+            fingerprints: scan.fingerprints,
+            exclusions: scan.exclusions
         )
     }
 }

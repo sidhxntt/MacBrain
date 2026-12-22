@@ -1023,14 +1023,14 @@ struct EmbeddingIndexMigrationTests {
         let database = try NotchBrainDatabase(url: databaseURL)
         try await database.migrate()
 
-        // Migrations 14, 15, 23, 24 and 25 all ran, in that order, and left
+        // Migrations 14, 15, 23, 24, 25 and 26 all ran, in that order, and left
         // their indexes, column, keyword index and tables behind.
         #expect(await database.schemaVersion == NotchBrainDatabase.currentSchemaVersion)
-        #expect(NotchBrainDatabase.currentSchemaVersion == 25)
+        #expect(NotchBrainDatabase.currentSchemaVersion == 26)
         let after = try runProcess("/usr/bin/sqlite3", ["-readonly", databaseURL.path, """
             SELECT group_concat(version, ',') FROM (SELECT version FROM schema_migrations WHERE version > 13 ORDER BY applied_at, version);
             """ + addedByLaterMigrations])
-        #expect(after.split(separator: "\n").map(String.init) == ["14,15,23,24,25", "6", "1", "3"])
+        #expect(after.split(separator: "\n").map(String.init) == ["14,15,23,24,25,26", "6", "1", "3"])
         // Migration 24's fingerprint table and migration 25's vector tables
         // live side by side.
         let tables = try runProcess("/usr/bin/sqlite3", ["-readonly", databaseURL.path, """

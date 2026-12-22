@@ -567,14 +567,29 @@ final class ScriptedEvalProvider: InferenceProvider, @unchecked Sendable {
     private let answers: [String: String]
     private let ready: Bool
     private let embeddingDelay: Duration?
+    private let embeddingModels: [String]
     private var calls = [[InferenceChatMessage]]()
+    private var embeddingInputCount = 0
 
     /// - Parameter embeddingDelay: How long every embedding call blocks,
     ///   whether or not its caller has been cancelled.
-    init(answers: [String: String], ready: Bool = true, embeddingDelay: Duration? = nil) {
+    /// - Parameter embeddingModels: Embedding models `status()` lists as
+    ///   installed, besides the chat model.
+    init(
+        answers: [String: String],
+        ready: Bool = true,
+        embeddingDelay: Duration? = nil,
+        embeddingModels: [String] = []
+    ) {
         self.answers = answers
         self.ready = ready
         self.embeddingDelay = embeddingDelay
+        self.embeddingModels = embeddingModels
+    }
+
+    /// Inputs sent to `embeddings` so far, questions and chunks alike.
+    var embeddedInputCount: Int {
+        lock.withLock { embeddingInputCount }
     }
 
     func messages(forPromptContaining text: String) -> [InferenceChatMessage]? {
@@ -583,7 +598,8 @@ final class ScriptedEvalProvider: InferenceProvider, @unchecked Sendable {
 
     func status() async -> InferenceProviderStatus {
         ready
-            ? .ready(models: [.init(name: "qwen3:8b", size: nil, parameterSize: "8B", quantization: "Q4_K_M")])
+            ? .ready(models: [.init(name: "qwen3:8b", size: nil, parameterSize: "8B", quantization: "Q4_K_M")]
+                + embeddingModels.map { .init(name: $0, size: nil, parameterSize: nil, quantization: nil) })
             : .runtimeMissing
     }
 
@@ -591,6 +607,7 @@ final class ScriptedEvalProvider: InferenceProvider, @unchecked Sendable {
         if let embeddingDelay {
             await Task.detached { try? await Task.sleep(for: embeddingDelay) }.value
         }
+        lock.withLock { embeddingInputCount += input.count }
         return input.map { _ in .init(values: [1, 0]) }
     }
 

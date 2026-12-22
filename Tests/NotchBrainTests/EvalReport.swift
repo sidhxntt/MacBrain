@@ -1,4 +1,5 @@
 import Foundation
+@testable import NotchBrain
 
 /// `hits` out of the questions the metric applies to.
 struct EvalRatio: Codable, Equatable, Sendable {
@@ -9,6 +10,11 @@ struct EvalRatio: Codable, Equatable, Sendable {
         let applicable = values.compactMap { $0 }
         hits = applicable.filter { $0 }.count
         total = applicable.count
+    }
+
+    init(hits: Int, total: Int) {
+        self.hits = hits
+        self.total = total
     }
 
     var rendered: String {
@@ -37,6 +43,9 @@ struct EvalSummaryRow: Codable, Equatable, Sendable {
     let answerCorrectModel: EvalRatio
     let fallbacks: Int
     let leakFailures: Int
+    /// Questions where vector search contributed at least one candidate, out
+    /// of those for which a semantic step ran.
+    let semantic: EvalRatio
 
     init(group: String, scores: [EvalQuestionScore]) {
         self.group = group
@@ -54,6 +63,7 @@ struct EvalSummaryRow: Codable, Equatable, Sendable {
         answerCorrectModel = EvalRatio(scores.map(\.answerCorrectModel))
         fallbacks = scores.filter(\.fallback).count
         leakFailures = scores.filter { $0.leaked == true }.count
+        semantic = EvalRatio(scores.map(\.semantic))
     }
 
     var renderedMeanReciprocalRank: String {
@@ -90,14 +100,20 @@ struct EvalRunReport: Codable, Equatable, Sendable {
     /// Per category.
     let categorySummary: [EvalSummaryRow]
     let questions: [EvalQuestionScore]
+    /// Which preparation ran on the copy, the prepared-cache key, and the
+    /// embedding coverage the questions were asked against.
+    let preparation: EvalPreparationReport
 
+    /// - Parameter preparation: `nil` records that no preparation ran, with
+    ///   no coverage counted.
     init(
         generatedAt: Date,
         revision: String,
         chatModel: String,
         embeddingModel: String,
         skipped: [String: EvalQuestionPlan.SkipReason],
-        questions: [EvalQuestionScore]
+        questions: [EvalQuestionScore],
+        preparation: EvalPreparationReport? = nil
     ) {
         self.generatedAt = generatedAt
         self.revision = revision
@@ -107,6 +123,9 @@ struct EvalRunReport: Codable, Equatable, Sendable {
         self.summary = EvalSummaryRow.rows(for: questions)
         self.categorySummary = EvalSummaryRow.categoryRows(for: questions)
         self.questions = questions
+        self.preparation = preparation ?? EvalPreparationReport(
+            indexIdentifier: EmbeddingIndex.currentIdentifier(embeddingModel: embeddingModel)
+        )
     }
 }
 
@@ -121,14 +140,14 @@ enum EvalReportRenderer {
 
     static func summaryTable(_ rows: [EvalSummaryRow]) -> String {
         let header = [
-            "| Group | n | hit@6 | hit@16 | MRR | Evidence hit | Answer correct | Answer correct (model) | Fallback | Leak failures |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| Group | n | hit@6 | hit@16 | MRR | Evidence hit | Answer correct | Answer correct (model) | Fallback | Leak failures | Semantic |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
         let body = rows.map { row in
             "| \(row.group) | \(row.n) | \(row.hitAt6.rendered) | \(row.hitAt16.rendered) | "
                 + "\(row.renderedMeanReciprocalRank) | \(row.evidenceHit.rendered) | "
                 + "\(row.answerCorrect.rendered) | \(row.answerCorrectModel.rendered) | "
-                + "\(row.fallbacks) | \(row.leakFailures) |"
+                + "\(row.fallbacks) | \(row.leakFailures) | \(row.semantic.rendered) |"
         }
         return (header + body).joined(separator: "\n")
     }
@@ -144,6 +163,64 @@ enum EvalReportRenderer {
 
         \(summaryTable(report.categorySummary))
         """
+    }
+
+    /// Which preparation ran and the embedding coverage per connector, counts
+    /// only. Printed to the test log after the summary tables.
+    static func preparationSection(_ report: EvalRunReport) -> String {
+        let preparation = report.preparation
+        var lines = ["## Index preparation", ""]
+        if preparation.steps.isEmpty {
+            lines.append("- Steps: none (the copy was only migrated)")
+        } else {
+            lines.append("- Steps: \(preparation.steps.map(\.rawValue).joined(separator: ", "))")
+        }
+        if let key = preparation.cacheKey {
+            lines.append("- Prepared cache: \(key) (\(preparation.cacheReused ? "reused" : "created"))")
+        }
+        if let reused = preparation.reusedCache, !reused.complete {
+            lines.append("- Reused prepared cache was incomplete: \(reused.incompleteLine)")
+        }
+        lines.append(
+            "- Index format: schema \(preparation.schemaVersion), chunker \(preparation.chunkerVersion), embedding `\(preparation.indexIdentifier)`"
+        )
+        if let rechunk = preparation.rechunk {
+            lines.append(
+                "- Rechunk: \(rechunk.sources) sources, \(rechunk.documents) documents, chunks \(rechunk.chunksBefore) -> \(rechunk.chunksAfter), sources left as is (not ready or failed) \(rechunk.skippedByStatusSources)"
+            )
+        }
+        if let embed = preparation.embed {
+            lines.append(
+                "- Embed: \(embed.embeddedChunks) chunks in \(embed.elapsedSeconds) s of a \(embed.budgetSeconds) s budget, stopped: \(embed.stopReason.rawValue)"
+            )
+        }
+        let total = EvalConnectorCoverage.total(preparation.coverage)
+        if preparation.steps.contains(.embed), !preparation.coverage.isEmpty, total.pendingChunks > 0 {
+            lines.append(
+                "- Coverage incomplete (\(total.coveragePercent)%) — stopReason \(preparation.embed?.stopReason.rawValue ?? "none")"
+            )
+        }
+        let rebuilt = preparation.coverage.filter(\.rebuiltByConnectorOnRelaunch).map(\.connector)
+        if !rebuilt.isEmpty {
+            lines.append(
+                "- Rebuilt by connector on relaunch: \(rebuilt.joined(separator: ", ")). The app re-syncs these into new document shapes; "
+                    + "the numbers here describe their old documents re-chunked, not the post-relaunch index."
+            )
+        }
+        lines += [
+            "",
+            "| Connector | Sources | Embedded | Live chunks | Set aside | Coverage | Rebuilt on relaunch | Legacy-shape documents |",
+            "|---|---:|---:|---:|---:|---:|---|---:|",
+        ]
+        let rows = preparation.coverage + (preparation.coverage.isEmpty ? [] : [total])
+        for row in rows {
+            lines.append(
+                "| \(row.connector) | \(row.sources) | \(row.embeddedChunks) | \(row.liveChunks) | \(row.setAsideChunks) | "
+                    + "\(EvalRatio(hits: row.embeddedChunks, total: row.liveChunks).rendered) | "
+                    + "\(row.rebuiltByConnectorOnRelaunch ? "yes" : "no") | \(row.legacyShapeDocuments.map(String.init) ?? "–") |"
+            )
+        }
+        return lines.joined(separator: "\n")
     }
 
     static func markdown(_ report: EvalRunReport) -> String {
@@ -162,9 +239,11 @@ enum EvalReportRenderer {
         - Questions run: \(report.questions.count)
         - Questions skipped: \(report.skipped.count)\(skippedDetail.isEmpty ? "" : " (\(skippedDetail))")
 
-        hit@6, hit@16 and MRR count only questions with an `expectedItemTitle` for which retrieval ran; evidence hit and the citation check count every question with an `expectedItemTitle`. "Answer correct (model)" counts a raw-evidence fallback as wrong. Per-question metrics are in the sibling `.json`.
+        hit@6, hit@16 and MRR count only questions with an `expectedItemTitle` for which retrieval ran; evidence hit and the citation check count every question with an `expectedItemTitle`. "Answer correct (model)" counts a raw-evidence fallback as wrong. "Semantic" counts questions where vector search contributed at least one candidate, out of those for which a semantic step ran. Per-question metrics are in the sibling `.json`.
 
         \(summaryTables(report))
+
+        \(preparationSection(report))
 
         """
     }

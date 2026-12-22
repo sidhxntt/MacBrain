@@ -136,6 +136,53 @@ struct LocalQueryPlannerTests {
         )
         #expect(plan == .evidenceSearch(scope: nil))
     }
+
+    @Test
+    func followUpWithoutASourceInheritsThePreviousQuestionsSource() {
+        let conversation = [
+            ChatMessage(role: .user, text: "What does my email say about the invoice?"),
+            ChatMessage(role: .assistant, text: "It bills 480 dollars. [S1]", groundingSourceIDs: ["S1"]),
+        ]
+        let planner = LocalQueryPlanner()
+
+        #expect(
+            planner.plan(prompt: "When is it due?", records: [], conversation: conversation)
+                == .evidenceSearch(scope: [.appleMail])
+        )
+        #expect(
+            planner.plan(prompt: "Is it in my notes too?", records: [], conversation: conversation)
+                == .evidenceSearch(scope: [.appleNotes]),
+            "A source named in the follow-up wins."
+        )
+        #expect(
+            planner.plan(prompt: "When is the dentist appointment?", records: [], conversation: conversation)
+                == .evidenceSearch(scope: nil),
+            "A self-contained question does not inherit a source."
+        )
+        for general in ["What is it?", "What is Kubernetes and how does it work?", "How does it work?"] {
+            #expect(
+                planner.plan(prompt: general, records: [], conversation: conversation)
+                    == .evidenceSearch(scope: nil),
+                "A general-knowledge form never gets a source back: \(general)"
+            )
+        }
+    }
+
+    @Test
+    func selfContainedQuestionAfterAGroundedAnswerIsNotAFollowUp() {
+        let conversation = [
+            ChatMessage(role: .user, text: "Who owns the launch decision?"),
+            ChatMessage(role: .assistant, text: "The owner is Riya. [S1]", groundingSourceIDs: ["S1"]),
+        ]
+        let planner = LocalQueryPlanner()
+
+        #expect(planner.followUp(prompt: "when is my dentist appointment", conversation: conversation) == nil)
+        #expect(
+            planner.followUp(prompt: "When was that decided?", conversation: conversation)?.retrievalQuery
+                == "Who owns the launch decision?\nWhen was that decided?"
+        )
+        #expect(planner.followUp(prompt: "When was that decided?", conversation: []) == nil)
+    }
 }
 
 struct PlannerScopeCase: Sendable, CustomTestStringConvertible {

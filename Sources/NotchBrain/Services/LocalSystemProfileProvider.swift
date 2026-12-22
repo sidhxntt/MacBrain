@@ -2,6 +2,13 @@ import Darwin
 import Foundation
 
 struct LocalSystemProfileProvider: SystemProfileProviding {
+    /// The clock the profile's date and time are read from.
+    let now: @Sendable () -> Date
+
+    init(now: @escaping @Sendable () -> Date = { Date() }) {
+        self.now = now
+    }
+
     func currentProfile() -> SystemProfile {
         let processInfo = ProcessInfo.processInfo
         let version = processInfo.operatingSystemVersion
@@ -17,13 +24,14 @@ struct LocalSystemProfileProvider: SystemProfileProviding {
             totalDiskBytes: (fileSystem[.systemSize] as? NSNumber)?.int64Value ?? 0,
             availableDiskBytes: (fileSystem[.systemFreeSize] as? NSNumber)?.int64Value ?? 0,
             localeIdentifier: Locale.current.identifier,
-            timeZoneIdentifier: TimeZone.current.identifier,
+            timeZoneIdentifier: TimeZone.autoupdatingCurrent.identifier,
             memoryUsage: LocalLiveMacContextProvider.currentMemoryUsage(),
             architecture: sysctlValue("hw.machine") ?? "Unknown",
             physicalCPUCount: sysctlInteger("hw.physicalcpu"),
             logicalCPUCount: sysctlInteger("hw.logicalcpu") ?? processInfo.processorCount,
             performanceCoreCount: sysctlInteger("hw.perflevel0.physicalcpu"),
-            efficiencyCoreCount: sysctlInteger("hw.perflevel1.physicalcpu")
+            efficiencyCoreCount: sysctlInteger("hw.perflevel1.physicalcpu"),
+            currentDate: now()
         )
     }
 

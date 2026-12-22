@@ -22,6 +22,16 @@ struct ChatConversationView: View {
             .id(store.activeSessionID)
     }
 
+    /// What the pending indicator says while no answer text is shown.
+    static func pendingText(for activity: ResponseActivity?) -> String {
+        switch activity {
+        case .searching: "Searching your sources…"
+        case .writing: "Writing the answer locally…"
+        case .checking: "Checking the sources…"
+        case nil: "Thinking locally…"
+        }
+    }
+
     private var conversation: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -38,7 +48,7 @@ struct ChatConversationView: View {
                         HStack {
                             ProgressView()
                                 .controlSize(.small)
-                            Text("Thinking locally…")
+                            Text(Self.pendingText(for: store.responseActivity))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Spacer()

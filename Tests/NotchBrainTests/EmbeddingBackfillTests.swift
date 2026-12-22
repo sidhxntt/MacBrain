@@ -943,6 +943,7 @@ struct EmbeddingIndexMigrationTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let databaseURL = directory.appendingPathComponent("macbrain.sqlite")
         let sourceID = UUID()
+        let conversationID = UUID()
         var chunkIDs: [UUID] = []
 
         // A populated index: six chunks, four of them embedded, and the jobs an
@@ -1007,6 +1008,9 @@ struct EmbeddingIndexMigrationTests {
             DROP INDEX documents_chunker_version_index;
             DROP INDEX chunks_source_chunk_index;
             ALTER TABLE documents DROP COLUMN chunker_version;
+            ALTER TABLE messages DROP COLUMN grounding_chunk_ids;
+            INSERT INTO conversations(id, title, greeting, created_at, updated_at) VALUES ('\(conversationID.uuidString)', 'Earlier', 'Hello', 0, 0);
+            INSERT INTO messages(id, conversation_id, role, text, created_at, grounding_source_ids) VALUES ('\(UUID().uuidString)', '\(conversationID.uuidString)', 'assistant', 'Grounded [S1]', 1, CAST('["S1"]' AS BLOB));
             DELETE FROM schema_migrations WHERE version > 13;
             PRAGMA user_version = 13;
             """])
@@ -1023,14 +1027,19 @@ struct EmbeddingIndexMigrationTests {
         let database = try NotchBrainDatabase(url: databaseURL)
         try await database.migrate()
 
-        // Migrations 14, 15, 23, 24 and 25 all ran, in that order, and left
-        // their indexes, column, keyword index and tables behind.
+        // Migrations 14, 15, 23, 24, 25 and 28 all ran, in that order, and
+        // left their indexes, columns, keyword index and tables behind.
         #expect(await database.schemaVersion == NotchBrainDatabase.currentSchemaVersion)
-        #expect(NotchBrainDatabase.currentSchemaVersion == 25)
+        #expect(NotchBrainDatabase.currentSchemaVersion == 28)
         let after = try runProcess("/usr/bin/sqlite3", ["-readonly", databaseURL.path, """
             SELECT group_concat(version, ',') FROM (SELECT version FROM schema_migrations WHERE version > 13 ORDER BY applied_at, version);
             """ + addedByLaterMigrations])
-        #expect(after.split(separator: "\n").map(String.init) == ["14,15,23,24,25", "6", "1", "3"])
+        #expect(after.split(separator: "\n").map(String.init) == ["14,15,23,24,25,28", "6", "1", "3"])
+        // Migration 28: a message stored before chunk IDs were recorded reads
+        // back with none and keeps its citation IDs.
+        let messages = try await database.messages(conversationID: conversationID)
+        #expect(messages.map(\.groundingSourceIDs) == [["S1"]])
+        #expect(messages.map(\.groundingChunkIDs) == [[]])
         // Migration 24's fingerprint table and migration 25's vector tables
         // live side by side.
         let tables = try runProcess("/usr/bin/sqlite3", ["-readonly", databaseURL.path, """

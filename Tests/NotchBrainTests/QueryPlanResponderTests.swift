@@ -145,18 +145,30 @@ final class QueryPlanResponderTests: XCTestCase {
         let followUpFixture = try await QueryPlanFixture.make(
             answer: "The recorded target was Friday. [S1]"
         )
-        let groundedMessage = ChatMessage(
-            role: .assistant,
-            text: "The target was Friday. [S1]\n\n### Sources\n- [S1](file:///tmp/target.md) Target plan",
-            groundingSourceIDs: ["S1"]
-        )
+        let conversation = [
+            ChatMessage(role: .user, text: "Who is the HANDOFF-91 owner?"),
+            ChatMessage(
+                role: .assistant,
+                text: "The owner is Nila Quill. [S1]\n\n### Sources\n- [S1] [appleNotes] HANDOFF-91 owner",
+                groundingSourceIDs: ["S1"]
+            ),
+        ]
         let followUp = try await collect(
-            followUpFixture.responder.stream(to: "When?", conversation: [groundedMessage])
+            followUpFixture.responder.stream(to: "When?", conversation: conversation)
         )
 
         XCTAssertEqual(followUp.count, 2)
         XCTAssertTrue(followUp.joined().contains("The recorded target was Friday. [S1]"))
-        XCTAssertEqual(followUpFixture.provider.calls.embedding, 0)
+        XCTAssertEqual(
+            ChatCitationCard.parse(from: followUp.joined()).map(\.title),
+            ["HANDOFF-91 owner"],
+            "The follow-up cites the note found by its fresh search."
+        )
+        XCTAssertEqual(
+            followUpFixture.provider.calls.embedding,
+            1,
+            "A follow-up runs one fresh retrieval for the previous question plus the new one."
+        )
         XCTAssertEqual(followUpFixture.provider.calls.chat, 1)
     }
 

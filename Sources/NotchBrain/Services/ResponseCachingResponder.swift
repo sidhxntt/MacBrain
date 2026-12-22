@@ -22,7 +22,9 @@ struct ResponseCacheKey: Sendable, Hashable {
         self.sourceRevision = sourceRevision
         let history = conversation.suffix(8).map { message in
             let grounding = message.groundingSourceIDs.sorted().joined(separator: ",")
-            return "\(message.role.rawValue):\(Self.normalize(message.text)):grounding=\(grounding)"
+            // A follow-up retrieves the chunks the previous answer cited.
+            let chunks = message.groundingChunkIDs.map(\.uuidString).joined(separator: ",")
+            return "\(message.role.rawValue):\(Self.normalize(message.text)):grounding=\(grounding):chunks=\(chunks)"
         }.joined(separator: "\n")
         let material = [model, sourceRevision, history, Self.normalize(prompt)].joined(separator: "\n---\n")
         value = Self.digest(material)
@@ -103,8 +105,15 @@ struct ResponseCachingResponder: ChatResponder {
     }
 
     func stream(to prompt: String, conversation: [ChatMessage]) -> AsyncThrowingStream<String, Error> {
+        stream(ChatRequest(question: prompt, conversation: conversation))
+    }
+
+    func stream(_ request: ChatRequest) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
+                // Policy, routing and cacheability look at the question only.
+                let prompt = request.question
+                let conversation = request.conversation
                 if let privacyResponse = PrivacyPromptPolicy.response(for: prompt) {
                     continuation.yield(privacyResponse)
                     continuation.finish()
@@ -116,8 +125,10 @@ struct ResponseCachingResponder: ChatResponder {
                     records: [],
                     conversation: conversation
                 )
-                guard Self.isCacheable(plan, prompt: prompt) else {
-                    await Self.forward(upstream.stream(to: prompt, conversation: conversation), to: continuation)
+                // An answer built from attached context (clipboard, selected
+                // text) is never read from or written to the cache.
+                guard request.attachedContext.isEmpty, Self.isCacheable(plan, prompt: prompt) else {
+                    await Self.forward(upstream.stream(request), to: continuation)
                     return
                 }
 
@@ -138,7 +149,7 @@ struct ResponseCachingResponder: ChatResponder {
 
                 var response = ""
                 do {
-                    for try await token in upstream.stream(to: prompt, conversation: conversation) {
+                    for try await token in upstream.stream(request) {
                         try Task.checkCancellation()
                         response.append(token)
                         continuation.yield(token)

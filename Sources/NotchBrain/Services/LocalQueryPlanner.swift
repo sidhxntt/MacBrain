@@ -1,6 +1,8 @@
 import Foundation
 
 struct LocalQueryPlanner: Sendable {
+    private let followUps = FollowUpResolver()
+
     func plan(
         prompt: String,
         records: [ConnectorRecord],
@@ -28,27 +30,39 @@ struct LocalQueryPlanner: Sendable {
         if let operation = connectorOperation(for: normalized, scope: scope) {
             return .connector(operation, scope: scope)
         }
-        if isPublicSourceConcept(normalized) {
+        let isPublicConcept = isPublicSourceConcept(normalized)
+        if isPublicConcept {
             scope = nil
         }
         if explicitlyDisablesLocalSources(normalized) {
             return .casual
         }
 
-        // Grounded follow-ups and ordinary content questions share the same
+        // A follow-up that names no source keeps the source of the question it
+        // continues: "when did she send it?" after a question about my mail
+        // still searches mail only. A question in a general-knowledge form had
+        // its scope cleared on purpose above and never gets one back.
+        if scope == nil, !isPublicConcept,
+           let followUp = followUp(prompt: prompt, conversation: conversation) {
+            let vocabulary = SourceVocabulary(records: records)
+            scope = followUp.earlierQuestions.reversed().lazy
+                .compactMap { vocabulary.scope(in: $0) }
+                .first
+        }
+
+        // Follow-ups and ordinary content questions share the same
         // lexical-first evidence path. Acceptance later decides whether local
         // evidence is strong enough to influence the answer.
         return .evidenceSearch(scope: scope)
     }
 
-    func shouldInheritGroundedEvidence(
+    /// The conversation context a follow-up is retrieved with, or `nil` when
+    /// `prompt` stands on its own. Retrieval runs afresh in both cases.
+    func followUp(
         prompt: String,
         conversation: [ChatMessage]
-    ) -> Bool {
-        isGroundedFollowUp(
-            SourceVocabulary.normalize(prompt),
-            conversation: conversation
-        )
+    ) -> FollowUpContext? {
+        followUps.resolve(question: prompt, conversation: conversation)
     }
 
     private func connectorOperation(
@@ -183,21 +197,6 @@ struct LocalQueryPlanner: Sendable {
         return !prompt.containsAnyPhrase([
             "my", "our", "connected", "local", "indexed", "this repo", "this file",
             "this folder", "search", "find", "according to"
-        ])
-    }
-
-    private func isGroundedFollowUp(
-        _ prompt: NormalizedSourcePrompt,
-        conversation: [ChatMessage]
-    ) -> Bool {
-        guard prompt.tokens.count <= 12,
-              let previousAssistant = conversation.last(where: { $0.role == .assistant }),
-              !previousAssistant.groundingSourceIDs.isEmpty else {
-            return false
-        }
-        return prompt.containsAnyPhrase([
-            "that", "those", "it", "them", "tell me more", "what about", "why",
-            "when", "who", "where", "how"
         ])
     }
 

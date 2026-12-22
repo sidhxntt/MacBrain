@@ -26,7 +26,7 @@ struct DatabaseSourceRevisionState: Sendable {
 }
 
 actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
-    static let currentSchemaVersion = 25
+    static let currentSchemaVersion = 28
 
     private let logger = Logger(subsystem: "com.macbrain.app", category: "connector-index")
     private let connection: SQLiteConnection
@@ -1372,7 +1372,7 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
     func messages(conversationID: UUID) throws -> [StoredMessage] {
         try ensureMigrated()
         return try connection.rows(
-            "SELECT id, conversation_id, role, text, created_at, grounding_source_ids FROM messages WHERE conversation_id = ? ORDER BY created_at",
+            "SELECT id, conversation_id, role, text, created_at, grounding_source_ids, grounding_chunk_ids FROM messages WHERE conversation_id = ? ORDER BY created_at",
             [.text(conversationID.uuidString)]
         ).map(StoredMessage.init(row:))
     }
@@ -2181,14 +2181,15 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
 
     private func insert(_ message: StoredMessage) throws {
         try connection.execute(
-            "INSERT INTO messages(id, conversation_id, role, text, created_at, grounding_source_ids) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO messages(id, conversation_id, role, text, created_at, grounding_source_ids, grounding_chunk_ids) VALUES (?, ?, ?, ?, ?, ?, ?)",
             [
                 .text(message.id.uuidString),
                 .text(message.conversationID.uuidString),
                 .text(message.role.rawValue),
                 .text(message.text),
                 .double(message.createdAt.timeIntervalSince1970),
-                .blob(try JSONEncoder().encode(message.groundingSourceIDs))
+                .blob(try JSONEncoder().encode(message.groundingSourceIDs)),
+                .blob(try JSONEncoder().encode(message.groundingChunkIDs.map(\.uuidString)))
             ]
         )
     }
@@ -2486,6 +2487,12 @@ private let migrations: [DatabaseMigration] = [
             ON CONFLICT(source_id, index_identifier) DO UPDATE SET revision = revision + 1, removals = removals + 1;
         END
         """
+    ]),
+    // The index chunks an assistant answer cited, as a JSON array of chunk
+    // IDs, so a follow-up can retrieve the same source text again (Task 2;
+    // 26 and 27 are reserved for lanes that merge later).
+    DatabaseMigration(version: 28, statements: [
+        "ALTER TABLE messages ADD COLUMN grounding_chunk_ids BLOB NOT NULL DEFAULT X'5B5D'"
     ])
 ]
 
@@ -2796,7 +2803,9 @@ private extension StoredMessage {
             role: role,
             text: try row.text("text"),
             createdAt: try row.date("created_at"),
-            groundingSourceIDs: (try? JSONDecoder().decode([String].self, from: row.data("grounding_source_ids"))) ?? []
+            groundingSourceIDs: (try? JSONDecoder().decode([String].self, from: row.data("grounding_source_ids"))) ?? [],
+            groundingChunkIDs: ((try? JSONDecoder().decode([String].self, from: row.data("grounding_chunk_ids"))) ?? [])
+                .compactMap(UUID.init(uuidString:))
         )
     }
 }

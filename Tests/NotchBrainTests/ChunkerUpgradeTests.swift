@@ -677,6 +677,8 @@ private struct ChunkerUpgradeFixture {
             try run("DROP INDEX chunks_live_source_index", on: connection)
             try run("DROP INDEX documents_deleted_index", on: connection)
             try run("DROP TABLE embedding_failures", on: connection)
+            // Nor the column migration 28 adds.
+            try run("ALTER TABLE messages DROP COLUMN grounding_chunk_ids", on: connection)
             try run("DELETE FROM schema_migrations WHERE version > 13", on: connection)
             try run("PRAGMA user_version = 13", on: connection)
         }

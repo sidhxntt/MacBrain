@@ -100,7 +100,104 @@ final class OllamaClientTests: XCTestCase {
 
         XCTAssertTrue(payload.contains("\"keep_alive\":\"30m\""))
         XCTAssertTrue(payload.contains("\"temperature\":0.2"))
-        XCTAssertTrue(payload.contains("\"num_predict\":256"))
+        XCTAssertTrue(payload.contains("\"num_predict\":1024"))
+        XCTAssertTrue(payload.contains("\"num_ctx\":8192"))
+    }
+
+    func testStreamingChatAsksForNoThinkingAndNeverSurfacesThinkingText() async throws {
+        let client = OllamaClient(baseURL: URL(string: "http://127.0.0.1:11434")!, session: mockSession())
+        let sentBody = SentBody()
+        MockOllamaURLProtocol.handler = { request in
+            sentBody.set(Self.body(of: request))
+            // A model that reasons anyway reports it in `thinking`, apart
+            // from the visible `content`.
+            return Self.response(body: """
+            {"message":{"role":"assistant","content":"","thinking":"The user wants a greeting."},"done":false}
+            {"message":{"role":"assistant","content":"Hello"},"done":true}
+            """)
+        }
+
+        var tokens: [String] = []
+        for try await token in client.streamChat(model: "qwen3:8b", messages: [.user("Hi")]) {
+            tokens.append(token)
+        }
+
+        XCTAssertEqual(tokens.joined(), "Hello")
+        let body = try XCTUnwrap(sentBody.value)
+        XCTAssertTrue(body.contains("\"think\":false"), "Thinking tokens would be spent from num_predict.")
+        XCTAssertTrue(body.contains("\"num_predict\":1024"))
+    }
+
+    /// With `truncate` or `shift` on, Ollama drops the start of a prompt that
+    /// does not fit (the grounded instructions and first sources) and answers
+    /// anyway. Off, it refuses with HTTP 400, which the responder handles.
+    func testChatRequestNeverLetsOllamaCutThePrompt() async throws {
+        let client = OllamaClient(baseURL: URL(string: "http://127.0.0.1:11434")!, session: mockSession())
+        let sentBody = SentBody()
+        MockOllamaURLProtocol.handler = { request in
+            sentBody.set(Self.body(of: request))
+            return Self.response(
+                status: 400,
+                body: #"{"error":"the prompt is longer than the context length currently available to the model; shorten the prompt"}"#
+            )
+        }
+
+        do {
+            for try await _ in client.streamChat(model: "qwen3:8b", messages: [.user("Hi")]) {}
+            XCTFail("Expected the refusal")
+        } catch let error as OllamaClientError {
+            XCTAssertTrue(error.isContextOverflow)
+            XCTAssertNil(error.reportedPromptTokens)
+        }
+
+        let body = try XCTUnwrap(sentBody.value)
+        XCTAssertTrue(body.contains("\"truncate\":false"))
+        XCTAssertTrue(body.contains("\"shift\":false"))
+    }
+
+    func testChatEventsReportHowTheAnswerEnded() async throws {
+        let client = OllamaClient(baseURL: URL(string: "http://127.0.0.1:11434")!, session: mockSession())
+        let timeout = SentBody()
+        MockOllamaURLProtocol.handler = { request in
+            timeout.set(String(request.timeoutInterval))
+            return Self.response(body: """
+            {"message":{"role":"assistant","content":"Cut "},"done":false}
+            {"message":{"role":"assistant","content":"off"},"done":false}
+            {"message":{"role":"assistant","content":""},"done":true,"done_reason":"length","prompt_eval_count":7691,"eval_count":501}
+            """)
+        }
+
+        var events = [ChatStreamEvent]()
+        for try await event in client.streamChatEvents(model: "qwen3:8b", messages: [.user("Hi")]) {
+            events.append(event)
+        }
+
+        XCTAssertEqual(events, [
+            .token("Cut "),
+            .token("off"),
+            .finished(ChatCompletion(doneReason: "length", promptTokens: 7_691, answerTokens: 501)),
+        ])
+        guard case let .finished(completion) = events.last else { return XCTFail() }
+        XCTAssertTrue(completion.wasCut)
+        XCTAssertTrue(completion.filledWindow(8_192))
+        XCTAssertFalse(ChatCompletion(doneReason: "length", promptTokens: 3_000, answerTokens: 1_024).filledWindow(8_192))
+        XCTAssertFalse(ChatCompletion(doneReason: "stop", promptTokens: 7_691, answerTokens: 501).wasCut)
+        // Loading the model and reading a long prompt happen before the first
+        // line: the connection must wait at least as long as the watchdog.
+        XCTAssertGreaterThanOrEqual(Double(try XCTUnwrap(timeout.value)) ?? 0, 75)
+    }
+
+    func testContextOverflowIsRecognisedWithTheSizeItReports() {
+        let sized = OllamaClientError.server(
+            status: 400,
+            message: "request (9480 tokens) exceeds the available context size (8192 tokens), try increasing it"
+        )
+
+        XCTAssertTrue(sized.isContextOverflow)
+        XCTAssertEqual(sized.reportedPromptTokens, 9_480)
+        XCTAssertFalse(OllamaClientError.server(status: 400, message: "invalid model name").isContextOverflow)
+        XCTAssertFalse(OllamaClientError.server(status: 500, message: "context canceled").isContextOverflow)
+        XCTAssertFalse(OllamaClientError.timedOut.isContextOverflow)
     }
 
     func testServerFailureExposesActionableError() async {
@@ -299,6 +396,30 @@ final class OllamaClientTests: XCTestCase {
     private static func response(status: Int = 200, body: String) -> MockOllamaURLProtocol.Response {
         .init(status: status, body: Data(body.utf8))
     }
+
+    /// The request body as text. `URLProtocol` hands it over as a stream.
+    private static func body(of request: URLRequest) -> String? {
+        if let data = request.httpBody { return String(data: data, encoding: .utf8) }
+        guard let stream = request.httpBodyStream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4_096)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            guard count > 0 else { break }
+            data.append(buffer, count: count)
+        }
+        return String(data: data, encoding: .utf8)
+    }
+}
+
+private final class SentBody: @unchecked Sendable {
+    private let lock = NSLock()
+    private var body: String?
+
+    var value: String? { lock.withLock { body } }
+    func set(_ body: String?) { lock.withLock { self.body = body } }
 }
 
 private final class MockOllamaURLProtocol: URLProtocol, @unchecked Sendable {

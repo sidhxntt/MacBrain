@@ -11,8 +11,16 @@ struct ChatCitationCard: Identifiable, Equatable, Sendable {
         SourceConnectorKind(rawValue: sourceType)?.displayName ?? sourceType
     }
 
+    /// Heading of the sources an answer cites.
+    static let sourcesHeading = "### Sources"
+    /// Heading of the sources listed under a "not found" reply: what was
+    /// looked at, not what an answer rests on.
+    static let closestMatchesHeading = "### Closest matches"
+
     static func parse(from response: String) -> [Self] {
-        guard let sourcesHeader = response.range(of: "### Sources", options: .backwards) else {
+        let headers = [sourcesHeading, closestMatchesHeading]
+            .compactMap { response.range(of: $0, options: .backwards) }
+        guard let sourcesHeader = headers.max(by: { $0.lowerBound < $1.lowerBound }) else {
             return []
         }
         let sourcesSection = String(response[sourcesHeader.lowerBound...])

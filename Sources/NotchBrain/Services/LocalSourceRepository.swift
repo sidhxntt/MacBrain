@@ -1010,7 +1010,7 @@ actor LocalSourceRepository {
         _ query: String,
         using provider: any InferenceProvider,
         embeddingModel: String,
-        limit: Int = 6,
+        limit: Int = PromptBudgetPolicy.standard.maximumEvidenceItems,
         sourceKinds: Set<SourceConnectorKind>? = nil
     ) async -> EvidenceSearchResult {
         let sourceIDs = await eligibleSourceIDs(sourceKinds: sourceKinds)
@@ -1041,7 +1041,8 @@ actor LocalSourceRepository {
                 excerpt: String(document.text.prefix(1_500)), startOffset: 0,
                 endOffset: min(document.text.utf16.count, 1_500), pageNumber: nil,
                 score: 1 / Double(index + 1),
-                sourceURL: location.url
+                sourceURL: location.url,
+                metadata: document.metadata
             )
         }
         return EvidenceSearchResult(evidence: evidence, isLowConfidence: evidence.isEmpty)
@@ -1052,7 +1053,7 @@ actor LocalSourceRepository {
     /// deterministic activation gate before hybrid retrieval.
     func searchLexicalEvidence(
         _ query: String,
-        limit: Int = 6,
+        limit: Int = PromptBudgetPolicy.standard.maximumEvidenceItems,
         sourceKinds: Set<SourceConnectorKind>? = nil
     ) async -> EvidenceSearchResult {
         let sourceIDs = await eligibleSourceIDs(sourceKinds: sourceKinds)
@@ -1083,10 +1084,27 @@ actor LocalSourceRepository {
                 excerpt: String(document.text.prefix(1_500)), startOffset: 0,
                 endOffset: min(document.text.utf16.count, 1_500), pageNumber: nil,
                 score: 1 / Double(index + 1),
-                sourceURL: location.url
+                sourceURL: location.url,
+                metadata: document.metadata
             )
         }
         return EvidenceSearchResult(evidence: evidence, isLowConfidence: evidence.isEmpty)
+    }
+
+    /// Evidence for chunks an earlier answer cited, so a follow-up can keep
+    /// them next to freshly retrieved evidence. Bound by the same source
+    /// eligibility and scope as search; chunks that are gone are left out.
+    func citedEvidence(
+        chunkIDs: [UUID],
+        sourceKinds: Set<SourceConnectorKind>? = nil
+    ) async -> EvidenceSearchResult {
+        guard !chunkIDs.isEmpty, let database else { return .empty }
+        let sourceIDs = await eligibleSourceIDs(sourceKinds: sourceKinds)
+        guard !sourceIDs.isEmpty else { return .empty }
+        return (try? await HybridEvidenceRetriever(database: database).evidence(
+            forChunkIDs: chunkIDs,
+            sourceIDs: sourceIDs
+        )) ?? .empty
     }
 
     func documentCount(for connectorID: UUID) async -> Int {

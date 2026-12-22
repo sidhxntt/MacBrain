@@ -14,11 +14,18 @@ final class ChatStore: ObservableObject {
     @Published private(set) var welcomeGreeting: String
     @Published var draft = ""
     @Published private(set) var isSending = false
+    /// What the pending response is doing while it shows no text; `nil`
+    /// when nothing is pending or the responder does not say.
+    @Published private(set) var responseActivity: ResponseActivity?
 
     private let responder: any ChatResponder
     private let greetingProvider: () -> String
     private let sessionRepository: (any ChatSessionPersisting)?
+    /// How long a response may go without any progress: text, or activity
+    /// the responder reports while it holds its answer back.
     private let responseTimeout: Duration
+    /// How long a response may take in all, however steadily it progresses.
+    private let maximumResponseDuration: Duration
     private let contextSafeguards: ContextSafeguards?
     private var sendingTask: Task<Void, Never>?
     private var sendingTaskID: UUID?
@@ -26,6 +33,7 @@ final class ChatStore: ObservableObject {
     private var activeAssistantMessageID: UUID?
     private var responseWatchdogTask: Task<Void, Never>?
     private var watchdogResponseID: UUID?
+    private var responseDeadlineTask: Task<Void, Never>?
     private var immediatePersistenceTask: Task<Void, Never>?
     private var deferredPersistenceTask: Task<Void, Never>?
     private var ephemeralContextResponseMessageIDs: Set<UUID> = []
@@ -36,7 +44,8 @@ final class ChatStore: ObservableObject {
         greetingProvider: @escaping () -> String = { NotchBrainGreeting.random() },
         sessionRepository: (any ChatSessionPersisting)? = nil,
         contextSafeguards: ContextSafeguards? = nil,
-        responseTimeout: Duration = .seconds(45)
+        responseTimeout: Duration = .seconds(45),
+        maximumResponseDuration: Duration = .seconds(180)
     ) {
         let initialGreeting = greetingProvider()
         let initialSession = ChatSession(messages: [], greeting: initialGreeting)
@@ -44,6 +53,7 @@ final class ChatStore: ObservableObject {
         self.greetingProvider = greetingProvider
         self.sessionRepository = sessionRepository
         self.responseTimeout = responseTimeout
+        self.maximumResponseDuration = maximumResponseDuration
         self.contextSafeguards = contextSafeguards
         self.openSessions = [initialSession]
         self.activeSessionID = initialSession.id
@@ -63,16 +73,33 @@ final class ChatStore: ObservableObject {
         let conversation = messages.filter { !ephemeralContextResponseMessageIDs.contains($0.id) }
         let context = contextSafeguards?.promptContext(for: prompt) ?? ""
         let usesEphemeralContext = contextSafeguards?.visibleChips.contains { $0.kind.expiresAfterRequest } ?? false
-        let requestPrompt = context.isEmpty ? prompt : "\(prompt)\n\n[User opted-in local context — use only when relevant]\n\(context)"
+        // The question and what the user attached to it travel separately:
+        // routing and search use the question, the model sees both.
+        let grounding = AnswerGroundingRecorder()
+        let responseID = UUID()
+        // A grounded answer arrives whole once it is written and checked;
+        // until then this activity is what keeps the response alive.
+        let activity = ResponseActivityReporter(
+            minimumInterval: min(.milliseconds(250), responseTimeout / 4)
+        ) { [weak self] activity in
+            Task { @MainActor in self?.noteActivity(activity, for: responseID) }
+        }
+        let request = ChatRequest(
+            question: prompt,
+            attachedContext: context,
+            conversation: conversation,
+            grounding: grounding,
+            activity: activity
+        )
         messages.append(ChatMessage(role: .user, text: prompt))
         synchronizeCurrentSession()
-        let responseID = UUID()
         activeResponseID = responseID
         activeAssistantMessageID = nil
         activeResponseUsesEphemeralContext = usesEphemeralContext
         isSending = true
         contextSafeguards?.consumeOneTurnAttachments()
         armResponseWatchdog(for: responseID)
+        armResponseDeadline(for: responseID)
         defer {
             finishResponseIfActive(responseID)
         }
@@ -81,7 +108,7 @@ final class ChatStore: ObservableObject {
         var streamedMessageID: UUID?
         var lastRenderedAt: ContinuousClock.Instant?
         do {
-            for try await token in responder.stream(to: requestPrompt, conversation: conversation) {
+            for try await token in responder.stream(request) {
                 guard activeResponseID == responseID else { return }
                 try Task.checkCancellation()
                 streamedText.append(token)
@@ -103,23 +130,28 @@ final class ChatStore: ObservableObject {
                     messageID: streamedMessageID
                 )
             }
-            attachGroundingMetadata(to: streamedMessageID)
+            attachGroundingMetadata(to: streamedMessageID, chunkIDs: grounding.chunkIDs)
         } catch is CancellationError {
             // Preserve already-streamed text; cancellation is an expected local action.
         } catch let error as OllamaClientError where error == .cancelled {
             // Preserve already-streamed text; cancellation is an expected local action.
         } catch {
             if activeResponseID == responseID, streamedText.isEmpty {
-                let message = ChatMessage(
-                    role: .assistant,
-                    text: "I couldn't complete that local response. Check Ollama in Settings, then try again."
-                )
+                let message = ChatMessage(role: .assistant, text: Self.failureMessage(for: error))
                 if activeResponseUsesEphemeralContext {
                     ephemeralContextResponseMessageIDs.insert(message.id)
                 }
                 messages.append(message)
             }
         }
+    }
+
+    /// What the user is told when a response fails before showing any text.
+    static func failureMessage(for error: Error) -> String {
+        if let error = error as? OllamaClientError, error.isContextOverflow {
+            return "That question and the sources it needs were too long for the local model, even after shortening them. Try a narrower question, or start a new chat."
+        }
+        return "I couldn't complete that local response. Check Ollama in Settings, then try again."
     }
 
     func startSendingDraft() {
@@ -145,6 +177,9 @@ final class ChatStore: ObservableObject {
         responseWatchdogTask?.cancel()
         responseWatchdogTask = nil
         watchdogResponseID = nil
+        responseDeadlineTask?.cancel()
+        responseDeadlineTask = nil
+        responseActivity = nil
         isSending = false
         synchronizeCurrentSession()
     }
@@ -355,6 +390,28 @@ final class ChatStore: ObservableObject {
         }
     }
 
+    /// Progress without text renews the no-progress timeout; the overall
+    /// deadline stands.
+    private func noteActivity(_ activity: ResponseActivity, for responseID: UUID) {
+        guard activeResponseID == responseID else { return }
+        responseActivity = activity
+        armResponseWatchdog(for: responseID)
+    }
+
+    private func armResponseDeadline(for responseID: UUID) {
+        responseDeadlineTask?.cancel()
+        let deadline = maximumResponseDuration
+        responseDeadlineTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: deadline)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            self?.timeoutResponse(responseID)
+        }
+    }
+
     private func timeoutResponse(_ responseID: UUID) {
         guard activeResponseID == responseID else { return }
 
@@ -367,7 +424,8 @@ final class ChatStore: ObservableObject {
                 role: .assistant,
                 text: message.text + "\n\n" + timeoutMessage,
                 createdAt: message.createdAt,
-                groundingSourceIDs: message.groundingSourceIDs
+                groundingSourceIDs: message.groundingSourceIDs,
+                groundingChunkIDs: message.groundingChunkIDs
             )
         } else {
             let message = ChatMessage(role: .assistant, text: timeoutMessage)
@@ -389,6 +447,9 @@ final class ChatStore: ObservableObject {
             responseWatchdogTask = nil
             watchdogResponseID = nil
         }
+        responseDeadlineTask?.cancel()
+        responseDeadlineTask = nil
+        responseActivity = nil
         synchronizeCurrentSession()
     }
 
@@ -403,26 +464,20 @@ final class ChatStore: ObservableObject {
             responseWatchdogTask = nil
             watchdogResponseID = nil
         }
+        responseDeadlineTask?.cancel()
+        responseDeadlineTask = nil
+        responseActivity = nil
         synchronizeCurrentSession()
     }
 
-    private func attachGroundingMetadata(to messageID: UUID?) {
+    /// Records what a completed answer cited: the citation IDs listed in its
+    /// Sources section and, when it lists any, the index chunks behind them.
+    private func attachGroundingMetadata(to messageID: UUID?, chunkIDs: [UUID]) {
         guard let messageID,
               let index = messages.firstIndex(where: { $0.id == messageID })
         else { return }
 
-        let message = messages[index]
-        var seen = Set<String>()
-        let sourceIDs = ChatCitationCard.parse(from: message.text)
-            .map(\.citationID)
-            .filter { seen.insert($0).inserted }
-        messages[index] = ChatMessage(
-            id: message.id,
-            role: message.role,
-            text: message.text,
-            createdAt: message.createdAt,
-            groundingSourceIDs: sourceIDs
-        )
+        messages[index] = messages[index].groundedAsAnswer(citedChunkIDs: chunkIDs)
     }
 
     @discardableResult
@@ -435,7 +490,8 @@ final class ChatStore: ObservableObject {
                 role: .assistant,
                 text: text,
                 createdAt: message.createdAt,
-                groundingSourceIDs: message.groundingSourceIDs
+                groundingSourceIDs: message.groundingSourceIDs,
+                groundingChunkIDs: message.groundingChunkIDs
             )
             synchronizeCurrentSession(persisting: false)
             return messageID

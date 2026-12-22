@@ -119,9 +119,11 @@ per category. Both are also printed to the test log.
 Which questions a column counts:
 
 - hit@6, hit@16 and MRR: questions with an `expectedItemTitle` for which a
-  retrieval stage ran. A follow-up answered from the previous answer's evidence,
-  a structured or file answer, and a question that ended without a trace have no
-  ranking and are left out (shown as `–`, `null` in the JSON).
+  retrieval stage ran. A structured or file answer and a question that ended
+  without a trace have no ranking and are left out (shown as `–`, `null` in the
+  JSON). A follow-up is ranked like any other question: it runs a fresh search
+  for the earlier question plus the new one. Chunks carried over from its
+  previous answer are not candidates; they count for Evidence hit only.
 - Evidence hit and the citation check: every question with an
   `expectedItemTitle`.
 - Answer correct, both columns: every question. An answer is never correct when
@@ -135,7 +137,7 @@ when a metric does not apply):
 |---|---|
 | `id`, `category`, `connector` | From the questions file. |
 | `route` | How the question was planned: `evidence-search`, `connector-query`, `connector-capability`, `system`, `casual`, `restricted`, or `none` without a trace. |
-| `terminal` | How it ended, e.g. `ready`, `citation-fallback`, `file-ready`, `connector-query`, `local-no-evidence`, `timeout`. |
+| `terminal` | How it ended, e.g. `ready`, `citation-fallback`, `local-not-found`, `file-ready`, `connector-query`, `local-no-evidence`, `timeout`. `local-not-found` means the model was given evidence and reported that it does not hold the answer; the answer is then a fixed sentence plus the closest matches, not model text. |
 | `candidateCount`, `evidenceCount` | Traced retrieval candidates (at most 16) and pieces of local content used. |
 | `latencyMs` | Time to the complete answer. |
 | `expectedRank` | 1-based rank of the expected item among the candidates; `null` when it is absent or ranking does not apply. |

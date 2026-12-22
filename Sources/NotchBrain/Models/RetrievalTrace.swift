@@ -8,8 +8,8 @@ typealias RetrievalTraceSink = @Sendable (RetrievalTrace) -> Void
 /// One retrieved chunk, identified without its text.
 struct RetrievalTraceItem: Equatable, Sendable {
     let chunkID: UUID
-    /// `nil` when the evidence did not come from the index (for example,
-    /// evidence inherited from an earlier answer in the conversation).
+    /// `nil` when the evidence did not come from the database index (a
+    /// repository without one).
     let documentID: UUID?
     let sourceID: UUID?
     /// `SourceConnectorKind.rawValue` of the owning source.
@@ -55,22 +55,26 @@ struct RetrievalTrace: Equatable, Sendable {
     /// Stable route name, matching the `plan=` log value.
     let route: String
     /// False when no retrieval stage ran for this question (a route that
-    /// skips retrieval, or evidence inherited from the conversation), so
-    /// `candidates` says nothing about ranking quality.
+    /// skips retrieval), so `candidates` says nothing about ranking quality.
     let retrievalRan: Bool
     /// What the semantic (vector) step of the last retrieval stage covered,
     /// counts only: searched, still loading, over the memory cap, failed.
     /// `nil` when no semantic step ran.
     let semanticSearch: VectorSearchSummary?
     /// Ranked candidates of the last retrieval stage that ran, before
-    /// per-source and budget truncation; at most `candidateLimit`.
+    /// per-document and budget truncation; at most `candidateLimit`. Only what
+    /// this question's own search ranked: chunks a follow-up carries over from
+    /// the previous answer appear in `evidence`, not here.
     let candidates: [RetrievalTraceItem]
     /// Local content used for the answer, in citation order: the evidence
-    /// passed to the model, or the documents a `file-ready` or
+    /// passed to the model (the blocks the prompt budget kept, in the request
+    /// that was answered when an over-long prompt was retried), or the documents a `file-ready` or
     /// `connector-query` answer was rendered from.
     let evidence: [RetrievalTraceEvidence]
     /// Terminal category, matching the `terminal=` log value except that a
     /// model answer replaced by the raw-evidence fallback is `citation-fallback`.
+    /// `local-not-found` is the model reporting that its evidence does not
+    /// hold the answer; `answer` is then the fixed reply, not model text.
     let terminal: String
     /// The full text returned to the caller.
     let answer: String
@@ -79,12 +83,15 @@ struct RetrievalTrace: Equatable, Sendable {
 
     /// - Parameters:
     ///   - rankedCandidates: `nil` when no retrieval stage ran.
+    ///   - carriedOver: Chunks the previous answer cited, used only to
+    ///     identify evidence the search did not rank.
     ///   - evidence: Evidence blocks passed to the model.
     ///   - documents: Whole documents the answer was rendered from directly.
     init(
         plan: LocalQueryPlan,
         route: String,
         rankedCandidates: [RetrievalTraceItem]?,
+        carriedOver: [RetrievalTraceItem] = [],
         evidence: [RetrievalEvidence],
         documents: [RetrievalTraceEvidence] = [],
         semanticSearch: VectorSearchSummary? = nil,
@@ -101,6 +108,7 @@ struct RetrievalTrace: Equatable, Sendable {
             RetrievalTraceEvidence(
                 citationID: evidence.citationID,
                 item: rankedCandidates.first { $0.chunkID == evidence.chunkID }
+                    ?? carriedOver.first { $0.chunkID == evidence.chunkID }
                     ?? RetrievalTraceItem(
                         chunkID: evidence.chunkID,
                         documentID: nil,
@@ -128,6 +136,8 @@ struct RetrievalTraceRecorder: Sendable {
     var rankedCandidates: [RetrievalTraceItem]?
     /// What the semantic step covered; `nil` until one has run.
     var semanticSearch: VectorSearchSummary?
+    /// Chunks the previous answer cited, loaded for a follow-up.
+    var carriedOver: [RetrievalTraceItem] = []
 
     func emit(
         terminal: String,
@@ -140,6 +150,7 @@ struct RetrievalTraceRecorder: Sendable {
             plan: plan,
             route: route,
             rankedCandidates: rankedCandidates,
+            carriedOver: carriedOver,
             evidence: evidence,
             documents: documents(),
             semanticSearch: semanticSearch,

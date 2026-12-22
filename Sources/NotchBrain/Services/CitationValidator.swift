@@ -23,9 +23,14 @@ enum CitationValidator {
         return renderedSources(for: evidence.filter { used.contains($0.citationID) })
     }
 
-    static func renderedSources(for evidence: [RetrievalEvidence]) -> String {
+    /// - Parameter heading: A section heading `ChatCitationCard.parse`
+    ///   recognises.
+    static func renderedSources(
+        for evidence: [RetrievalEvidence],
+        heading: String = ChatCitationCard.sourcesHeading
+    ) -> String {
         guard !evidence.isEmpty else { return "" }
-        return "### Sources\n" + evidence.map(render).joined(separator: "\n") + "\n\n"
+        return "\(heading)\n" + evidence.map(render).joined(separator: "\n") + "\n\n"
     }
 
     static func citationIDs(in text: String) -> Set<String> {

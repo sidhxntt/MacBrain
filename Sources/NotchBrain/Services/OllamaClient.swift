@@ -30,12 +30,16 @@ struct OllamaClient: Sendable {
     private let retryDelay: Duration
     private let firstTokenTimeout: Duration
 
+    /// - Parameter firstTokenTimeout: How long a chat may take to send its
+    ///   first line. It covers loading the model and evaluating the whole
+    ///   prompt: 6–7k tokens took 14 s warm on an M-series Mac, so a cold
+    ///   load or a slower Mac needs well over that.
     init(
         baseURL: URL = URL(string: "http://127.0.0.1:11434")!,
         session: URLSession = .shared,
         retryLimit: Int = 2,
         retryDelay: Duration = .milliseconds(250),
-        firstTokenTimeout: Duration = .seconds(15)
+        firstTokenTimeout: Duration = .seconds(60)
     ) {
         self.baseURL = baseURL
         self.session = session
@@ -94,6 +98,42 @@ struct OllamaClient: Sendable {
             firstTokenTimeout: firstTokenTimeout
         ) { data in
             try decode(OllamaChatEvent.self, from: data).message?.content ?? ""
+        }
+    }
+
+    /// `streamChat` with how the answer ended, from the last line's
+    /// `done_reason` and token counts.
+    func streamChatEvents(model: String, messages: [InferenceChatMessage]) -> AsyncThrowingStream<ChatStreamEvent, Error> {
+        let lines = stream(
+            path: "/api/chat",
+            body: OllamaChatRequest(model: model, messages: messages, stream: true, think: false),
+            firstTokenTimeout: firstTokenTimeout
+        ) { data in
+            try decode(OllamaChatEvent.self, from: data)
+        }
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    var completion = ChatCompletion.unknown
+                    for try await line in lines {
+                        if let content = line.message?.content, !content.isEmpty {
+                            continuation.yield(.token(content))
+                        }
+                        if line.done == true {
+                            completion = ChatCompletion(
+                                doneReason: line.doneReason,
+                                promptTokens: line.promptEvalCount,
+                                answerTokens: line.evalCount
+                            )
+                        }
+                    }
+                    continuation.yield(.finished(completion))
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
         }
     }
 
@@ -160,7 +200,13 @@ struct OllamaClient: Sendable {
         onFirstElement: @escaping @Sendable () async -> Void
     ) async throws {
         let encodedBody = try JSONEncoder().encode(body)
-        let request = makeRequest(path: path, method: "POST", body: encodedBody)
+        var request = makeRequest(path: path, method: "POST", body: encodedBody)
+        // URLSession's timeout is the longest wait between bytes; before the
+        // first line it must outlast the first-token watchdog.
+        request.timeoutInterval = max(
+            request.timeoutInterval,
+            Double(firstTokenTimeout.components.seconds) + 15
+        )
 
         for attempt in 0...retryLimit {
             do {
@@ -315,6 +361,24 @@ private actor FirstTokenWatchdog {
     func didTimeOut() -> Bool { timedOut }
 }
 
+extension OllamaClientError {
+    /// The model refused the prompt as longer than its context window. Only
+    /// happens with `truncate` off; see `OllamaChatRequest`.
+    var isContextOverflow: Bool {
+        guard case let .server(status, message) = self, status == 400 else { return false }
+        return message.localizedCaseInsensitiveContains("context")
+    }
+
+    /// The prompt's size in tokens, when the overflow error states it
+    /// ("request (9480 tokens) exceeds the available context size").
+    var reportedPromptTokens: Int? {
+        guard isContextOverflow, case let .server(_, message) = self,
+              let match = message.firstMatch(of: /\((\d+) tokens\)/)
+        else { return nil }
+        return Int(match.output.1)
+    }
+}
+
 private extension OllamaClientError {
     var isTransient: Bool {
         switch self {
@@ -374,11 +438,23 @@ private struct OllamaEmbeddingResponse: Decodable {
     let embeddings: [[Float]]
 }
 
+/// A chat request.
+///
+/// `truncate` and `shift` are always off. With either on, Ollama fits an
+/// over-long conversation to the context window by silently discarding the
+/// start of the prompt, which is the grounded instructions and the first
+/// source blocks. Off, a prompt longer than the window fails with HTTP 400
+/// (`OllamaClientError.isContextOverflow`) and an answer that reaches the end
+/// of the window stops there (`done_reason` "length"). Checked against Ollama
+/// 0.40.21 with qwen3:8b: a 9,400-token prompt returns 400 instead of 200
+/// with its first half gone.
 struct OllamaChatRequest: Encodable {
     let model: String
     let messages: [InferenceChatMessage]
     let stream: Bool
     let think: Bool
+    let truncate = false
+    let shift = false
     let keepAlive: String
     let options: OllamaChatOptions
 
@@ -399,7 +475,7 @@ struct OllamaChatRequest: Encodable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case model, messages, stream, think, options
+        case model, messages, stream, think, truncate, shift, options
         case keepAlive = "keep_alive"
     }
 }
@@ -409,7 +485,13 @@ struct OllamaChatOptions: Encodable {
     let numContext: Int
     let numPredict: Int
 
-    static let notchBrainDefaults = Self(temperature: 0.2, numContext: 8_192, numPredict: 256)
+    /// The window and answer length come from `PromptBudgetPolicy`, which
+    /// sizes the prompt to fit them.
+    static let notchBrainDefaults = Self(
+        temperature: 0.2,
+        numContext: PromptBudgetPolicy.standard.contextWindowTokens,
+        numPredict: PromptBudgetPolicy.standard.answerTokens
+    )
 
     enum CodingKeys: String, CodingKey {
         case temperature
@@ -418,8 +500,19 @@ struct OllamaChatOptions: Encodable {
     }
 }
 
-private struct OllamaChatEvent: Decodable {
+private struct OllamaChatEvent: Decodable, Sendable {
     let message: InferenceChatMessage?
+    let done: Bool?
+    let doneReason: String?
+    let promptEvalCount: Int?
+    let evalCount: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case message, done
+        case doneReason = "done_reason"
+        case promptEvalCount = "prompt_eval_count"
+        case evalCount = "eval_count"
+    }
 }
 
 private struct OllamaPullRequest: Encodable {

@@ -52,8 +52,33 @@ final class ChatStoreTests: XCTestCase {
         await store.sendDraft()
 
         XCTAssertEqual(store.messages.first?.text, "Summarize this")
-        XCTAssertTrue(responder.lastPrompt?.contains("private clipboard") == true)
+        XCTAssertEqual(responder.lastPrompt, "Summarize this", "The question travels without the context.")
+        XCTAssertTrue(responder.lastAttachedContext?.contains("private clipboard") == true)
         XCTAssertTrue(safeguards.visibleChips.isEmpty)
+    }
+
+    func testCompletedGroundedResponseRecordsCitedChunkIDsForNextTurn() async {
+        let cited = [UUID(), UUID()]
+        let grounded = "Decision is local-first [S1].\n\n### Sources\n- [S1](file:///tmp/decision.md) Decision record"
+        let responder = ConversationRecordingResponder(
+            replies: [grounded, "Follow-up", "No sources here"],
+            citedChunkIDs: [cited, [], [UUID()]]
+        )
+        let store = ChatStore(responder: responder)
+
+        for draft in ["What did the team decide?", "When?", "Thanks"] {
+            store.draft = draft
+            await store.sendDraft()
+        }
+
+        XCTAssertEqual(store.messages[1].groundingChunkIDs, cited)
+        XCTAssertEqual(responder.requests[1].conversation.last?.groundingChunkIDs, cited)
+        XCTAssertEqual(store.messages[3].groundingChunkIDs, [])
+        XCTAssertEqual(
+            store.messages[5].groundingChunkIDs,
+            [],
+            "Chunks are kept only for an answer that lists its sources."
+        )
     }
 
     func testClipboardDerivedReplyIsNotIncludedInTheNextRequestHistory() async {
@@ -70,7 +95,9 @@ final class ChatStoreTests: XCTestCase {
         store.draft = "What is the weather?"
         await store.sendDraft()
 
-        XCTAssertTrue(responder.requests[0].prompt.contains("AURORA-PRIVATE-SECRET"))
+        XCTAssertEqual(responder.requests[0].prompt, "Summarize the clipboard")
+        XCTAssertTrue(responder.requests[0].attachedContext.contains("AURORA-PRIVATE-SECRET"))
+        XCTAssertEqual(responder.requests[1].attachedContext, "", "One-turn context is not attached again.")
         XCTAssertFalse(responder.requests[1].conversation.contains { $0.text.contains("AURORA-PRIVATE-SECRET") })
     }
 
@@ -290,6 +317,67 @@ final class ChatStoreTests: XCTestCase {
         XCTAssertEqual(store.messages.last?.text, "First second third")
     }
 
+    /// A grounded answer is held back until the model has finished it, which
+    /// can take longer than the no-progress timeout. Activity without text
+    /// keeps it alive.
+    func testHeldBackAnswerSurvivesWhileTheResponderReportsActivity() async throws {
+        let store = ChatStore(
+            responder: ActivityThenAnswerResponder(activityDuration: .milliseconds(450), answer: "Answer [S1]"),
+            responseTimeout: .milliseconds(150)
+        )
+        store.draft = "When is the engineer coming?"
+
+        store.startSendingDraft()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(store.isSending)
+        XCTAssertEqual(store.responseActivity, .writing)
+        try await Task.sleep(for: .milliseconds(500))
+
+        XCTAssertFalse(store.isSending)
+        XCTAssertNil(store.responseActivity)
+        XCTAssertEqual(store.messages.last?.text, "Answer [S1]")
+    }
+
+    func testActivityDoesNotOutlastTheOverallDeadline() async throws {
+        let store = ChatStore(
+            responder: ActivityThenAnswerResponder(activityDuration: nil, answer: "Never"),
+            responseTimeout: .milliseconds(150),
+            maximumResponseDuration: .milliseconds(400)
+        )
+        store.draft = "When is the engineer coming?"
+
+        store.startSendingDraft()
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertTrue(store.isSending, "Activity renews the no-progress timeout.")
+        try await Task.sleep(for: .milliseconds(300))
+
+        XCTAssertFalse(store.isSending)
+        XCTAssertNil(store.responseActivity)
+        XCTAssertTrue(store.messages.last?.text.contains("didn't respond in time") == true)
+    }
+
+    func testPromptTooLongForTheModelIsExplainedAsSuch() async {
+        let store = ChatStore(responder: FailingResponder(error: .server(
+            status: 400,
+            message: "the prompt is longer than the context length currently available to the model"
+        )))
+        store.draft = "Summarise every message from this year"
+
+        await store.sendDraft()
+
+        let reply = store.messages.last?.text ?? ""
+        XCTAssertTrue(reply.contains("too long for the local model"), reply)
+        XCTAssertFalse(reply.contains("Check Ollama in Settings"))
+        XCTAssertTrue(
+            ChatStore.failureMessage(for: OllamaClientError.connection("refused")).contains("Check Ollama in Settings")
+        )
+    }
+
+    func testPendingIndicatorSaysWhatTheResponderIsDoing() {
+        XCTAssertEqual(ChatConversationView.pendingText(for: .writing), "Writing the answer locally…")
+        XCTAssertEqual(ChatConversationView.pendingText(for: nil), "Thinking locally…")
+    }
+
     func testDeletingActiveChatRemovesItFromPersistentSessions() async throws {
         let repository = RecordingChatSessionRepository()
         let store = ChatStore(responder: ImmediateResponder(reply: "Reply"), sessionRepository: repository)
@@ -361,33 +449,49 @@ private struct ImmediateResponder: ChatResponder {
 
 private final class RecordingResponder: ChatResponder, @unchecked Sendable {
     private(set) var lastPrompt: String?
+    private(set) var lastAttachedContext: String?
 
     func respond(to prompt: String) async throws -> String {
         lastPrompt = prompt
         return "Recorded"
+    }
+
+    func stream(_ request: ChatRequest) -> AsyncThrowingStream<String, Error> {
+        lastAttachedContext = request.attachedContext
+        return stream(to: request.question, conversation: request.conversation)
     }
 }
 
 private final class ConversationRecordingResponder: ChatResponder, @unchecked Sendable {
     struct Request {
         let prompt: String
+        let attachedContext: String
         let conversation: [ChatMessage]
     }
 
     private var replies: [String]
+    private var citedChunkIDs: [[UUID]]
     private(set) var requests: [Request] = []
 
-    init(replies: [String]) {
+    init(replies: [String], citedChunkIDs: [[UUID]] = []) {
         self.replies = replies
+        self.citedChunkIDs = citedChunkIDs
     }
 
     func respond(to prompt: String) async throws -> String {
         replies.removeFirst()
     }
 
-    func stream(to prompt: String, conversation: [ChatMessage]) -> AsyncThrowingStream<String, Error> {
-        requests.append(Request(prompt: prompt, conversation: conversation))
-        return stream(to: prompt)
+    func stream(_ request: ChatRequest) -> AsyncThrowingStream<String, Error> {
+        requests.append(Request(
+            prompt: request.question,
+            attachedContext: request.attachedContext,
+            conversation: request.conversation
+        ))
+        if !citedChunkIDs.isEmpty {
+            request.grounding?.record(citedChunkIDs.removeFirst())
+        }
+        return stream(to: request.question)
     }
 }
 
@@ -439,6 +543,41 @@ private struct SlowStreamingResponder: ChatResponder {
                 } catch {
                     continuation.finish(throwing: error)
                 }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}
+
+private struct FailingResponder: ChatResponder {
+    let error: OllamaClientError
+
+    func respond(to prompt: String) async throws -> String { throw error }
+}
+
+/// Reports `.writing` every 30 ms for `activityDuration` (forever when
+/// `nil`), then yields `answer` whole.
+private struct ActivityThenAnswerResponder: ChatResponder {
+    let activityDuration: Duration?
+    let answer: String
+
+    func respond(to prompt: String) async throws -> String { answer }
+
+    func stream(_ request: ChatRequest) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                let startedAt = ContinuousClock.now
+                while activityDuration.map({ startedAt.duration(to: .now) < $0 }) ?? true {
+                    request.activity?.report(.writing)
+                    do {
+                        try await Task.sleep(for: .milliseconds(30))
+                    } catch {
+                        continuation.finish(throwing: OllamaClientError.cancelled)
+                        return
+                    }
+                }
+                continuation.yield(answer)
+                continuation.finish()
             }
             continuation.onTermination = { _ in task.cancel() }
         }

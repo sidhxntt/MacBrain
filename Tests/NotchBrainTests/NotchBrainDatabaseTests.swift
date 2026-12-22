@@ -374,6 +374,71 @@ final class NotchBrainDatabaseTests: XCTestCase {
         XCTAssertEqual(restored.pinnedSessionIDs, [open.id])
     }
 
+    func testChatSessionRepositoryRestoresCitedChunkIDs() async throws {
+        let repository = try LocalChatSessionRepository(database: NotchBrainDatabase(url: try temporaryDatabaseURL()))
+        let cited = [UUID(), UUID()]
+        let session = ChatSession(
+            title: "Grounded",
+            messages: [
+                ChatMessage(role: .user, text: "Who owns it?"),
+                ChatMessage(
+                    role: .assistant,
+                    text: "Riya [S1]",
+                    groundingSourceIDs: ["S1"],
+                    groundingChunkIDs: cited
+                ),
+            ],
+            greeting: "Hello"
+        )
+
+        try await repository.replace(open: [session], archived: [], pinnedSessionIDs: [])
+        let restored = try await repository.load()
+
+        XCTAssertEqual(restored.open.first?.messages.map(\.groundingChunkIDs), [[], cited])
+    }
+
+    func testMessagesStoredBeforeChunkIDsWereRecordedMigrateWithNone() async throws {
+        let url = try temporaryDatabaseURL()
+        let conversation = StoredConversation(id: UUID(), title: "Earlier", greeting: "Hello")
+        let message = StoredMessage(
+            conversationID: conversation.id,
+            role: .assistant,
+            text: "Grounded [S1]",
+            groundingSourceIDs: ["S1"],
+            groundingChunkIDs: [UUID()]
+        )
+        do {
+            let database = try NotchBrainDatabase(url: url)
+            try await database.save(conversation: conversation, messages: [message])
+        }
+        // Take the file back to the schema before migration 28.
+        var connection: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(url.path, &connection, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        for statement in [
+            "ALTER TABLE messages DROP COLUMN grounding_chunk_ids",
+            "DELETE FROM schema_migrations WHERE version = 28",
+            "PRAGMA user_version = 25",
+        ] {
+            XCTAssertEqual(sqlite3_exec(connection, statement, nil, nil, nil), SQLITE_OK, statement)
+        }
+        sqlite3_close(connection)
+
+        let upgraded = try NotchBrainDatabase(url: url)
+        try await upgraded.migrate()
+        let restored = try await upgraded.messages(conversationID: conversation.id)
+
+        let version = await upgraded.schemaVersion
+        XCTAssertEqual(version, 28, "The runner applies a migration numbered past a gap (26 and 27).")
+        XCTAssertEqual(restored.map(\.groundingSourceIDs), [["S1"]])
+        XCTAssertEqual(restored.map(\.groundingChunkIDs), [[]])
+
+        var updated = message
+        updated.groundingChunkIDs = [UUID()]
+        try await upgraded.save(conversation: conversation, messages: [updated])
+        let saved = try await upgraded.messages(conversationID: conversation.id)
+        XCTAssertEqual(saved.map(\.groundingChunkIDs), [updated.groundingChunkIDs])
+    }
+
     private func temporaryDatabaseURL() throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("NotchBrainDatabaseTests-\(UUID().uuidString)", isDirectory: true)

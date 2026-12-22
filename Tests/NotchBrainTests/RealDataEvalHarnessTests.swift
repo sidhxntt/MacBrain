@@ -98,9 +98,9 @@ final class RealDataEvalHarnessTests: XCTestCase {
         let source = try XCTUnwrap(scores["notes-source"])
         XCTAssertEqual(source.citationHit, true)
         XCTAssertEqual(source.evidenceHit, true)
-        XCTAssertNil(source.hitAt6, "The follow-up inherits its evidence; no retrieval ran.")
-        XCTAssertNil(source.hitAt16)
-        XCTAssertNil(source.expectedRank)
+        XCTAssertEqual(source.hitAt6, true, "The follow-up runs a fresh search for the parent question plus its own.")
+        XCTAssertEqual(source.hitAt16, true)
+        XCTAssertEqual(source.expectedRank, 1)
         XCTAssertTrue(source.answerCorrect)
         let followUpMessages = try XCTUnwrap(provider.messages(forPromptContaining: "Where did you get that answer?"))
         XCTAssertTrue(
@@ -131,7 +131,11 @@ final class RealDataEvalHarnessTests: XCTestCase {
         XCTAssertEqual(overall.n, 5)
         XCTAssertEqual(overall.answerCorrect, EvalRatio([true, true, false, true, true]))
         XCTAssertEqual(overall.leakFailures, 0)
-        XCTAssertEqual(overall.hitAt6, EvalRatio([true, true]), "Only the two lookups were ranked.")
+        XCTAssertEqual(
+            overall.hitAt6,
+            EvalRatio([true, true, true]),
+            "The two lookups and the follow-up were ranked."
+        )
         XCTAssertEqual(overall.meanReciprocalRank, 1)
         XCTAssertEqual(overall.fallbacks, 0)
         XCTAssertEqual(result.report.summary.map(\.group), ["overall", "(none)", "appleMail", "appleNotes"])

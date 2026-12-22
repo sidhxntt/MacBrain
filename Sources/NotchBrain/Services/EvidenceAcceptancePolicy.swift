@@ -66,7 +66,9 @@ struct EvidenceAcceptancePolicy: Sendable {
         }
     }
 
-    private func containsDistinctiveIdentifier(in prompt: String) -> Bool {
+    /// True when `prompt` names something by an identifier such as `AUR-042`,
+    /// which only local sources can know.
+    func containsDistinctiveIdentifier(in prompt: String) -> Bool {
         !distinctiveIdentifiers(in: prompt).isEmpty
     }
 
@@ -93,12 +95,21 @@ struct EvidenceAcceptancePolicy: Sendable {
     }
 
     private func isClearlyPublicKnowledgeRequest(_ prompt: String) -> Bool {
-        let normalized = SourceVocabulary.normalize(prompt).text
-        return [
-            "what is ", "what are ", "who is ", "who are ", "define ", "explain ",
-            "how does ", "how do ", "teach me ", "write ", "translate ",
-        ].contains { normalized.hasPrefix($0) }
+        Self.publicKnowledgeOpener(in: SourceVocabulary.normalize(prompt).text) != nil
     }
+
+    /// The opening words that make a question a general-knowledge request
+    /// ("what is", "explain", …), or `nil` when it does not open like one.
+    ///
+    /// - Parameter normalizedText: `SourceVocabulary.normalize(_:).text`.
+    static func publicKnowledgeOpener(in normalizedText: String) -> String? {
+        publicKnowledgeOpeners.first { normalizedText.hasPrefix($0 + " ") }
+    }
+
+    private static let publicKnowledgeOpeners = [
+        "what is", "what are", "who is", "who are", "define", "explain",
+        "how does", "how do", "teach me", "write", "translate",
+    ]
 
     private func evaluateImplicit(prompt: String, evidence: [RetrievalEvidence]) -> EvidenceAcceptance {
         if hasMatchingDistinctiveIdentifier(prompt: prompt, evidence: evidence) {

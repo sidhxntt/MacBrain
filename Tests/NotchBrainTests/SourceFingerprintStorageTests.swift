@@ -59,6 +59,7 @@ struct SourceFingerprintStorageTests {
         )
         try RawSQLite.execute("""
             DROP TABLE source_file_fingerprints;
+            ALTER TABLE messages DROP COLUMN grounding_chunk_ids;
             DELETE FROM schema_migrations WHERE version >= 24;
             PRAGMA user_version = 23;
             """, at: fixture.databaseURL)

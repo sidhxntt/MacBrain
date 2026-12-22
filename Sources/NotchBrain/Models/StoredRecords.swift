@@ -139,6 +139,7 @@ struct StoredMessage: Codable, Equatable, Identifiable, Sendable {
     var text: String
     var createdAt: Date
     var groundingSourceIDs: [String]
+    var groundingChunkIDs: [UUID]
 
     init(
         id: UUID = UUID(),
@@ -146,7 +147,8 @@ struct StoredMessage: Codable, Equatable, Identifiable, Sendable {
         role: StoredMessageRole,
         text: String,
         createdAt: Date = .now,
-        groundingSourceIDs: [String] = []
+        groundingSourceIDs: [String] = [],
+        groundingChunkIDs: [UUID] = []
     ) {
         self.id = id
         self.conversationID = conversationID
@@ -154,6 +156,7 @@ struct StoredMessage: Codable, Equatable, Identifiable, Sendable {
         self.text = text
         self.createdAt = createdAt
         self.groundingSourceIDs = groundingSourceIDs
+        self.groundingChunkIDs = groundingChunkIDs
     }
 }
 

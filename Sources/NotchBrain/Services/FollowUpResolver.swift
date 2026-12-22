@@ -57,11 +57,21 @@ struct FollowUpResolver: Sendable {
     /// words, so they keep its personal wording and its source, and carry no
     /// chunks. A general question answered without sources ("Who was Ada
     /// Lovelace?") is not.
-    func resolve(question: String, conversation: [ChatMessage]) -> FollowUpContext? {
+    ///
+    /// - Parameter previousAsksAboutUser: The relevance gate's own reading of
+    ///   the previous question (it may be accepted by meaning, or by the
+    ///   strict tier, over what keyword search found for it), when the
+    ///   caller has one; otherwise its wording decides (`asksAboutUser(_:)`).
+    func resolve(
+        question: String,
+        conversation: [ChatMessage],
+        previousAsksAboutUser: Bool? = nil
+    ) -> FollowUpContext? {
         guard let previousAnswer = conversation.last(where: { $0.role == .assistant }) else { return nil }
         let asked = conversation.filter { $0.role == .user }.map(\.text)
         if previousAnswer.groundingSourceIDs.isEmpty {
-            guard let previous = asked.last, Self.asksAboutUser(previous) else { return nil }
+            guard let previous = asked.last,
+                  previousAsksAboutUser ?? Self.asksAboutUser(previous) else { return nil }
         }
         guard continuesConversation(question, after: asked.last) else { return nil }
 
@@ -99,6 +109,14 @@ struct FollowUpResolver: Sendable {
             shiftsTopic: !newTerms.isEmpty && opensWithTopicShift(question)
                 && SourceVocabulary().scope(in: question) == nil
         )
+    }
+
+    /// The previous question when the previous answer cited nothing: the
+    /// one `previousAsksAboutUser` is about.
+    static func uncitedPreviousQuestion(in conversation: [ChatMessage]) -> String? {
+        guard let previousAnswer = conversation.last(where: { $0.role == .assistant }),
+              previousAnswer.groundingSourceIDs.isEmpty else { return nil }
+        return conversation.last(where: { $0.role == .user })?.text
     }
 
     /// A question about the user's own material: personal wording, a

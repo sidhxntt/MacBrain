@@ -16,25 +16,42 @@ import Foundation
 /// Only words that are not also common English words or names are mapped
 /// ("the", "me", "do", "mile", "Diya", "Kia" stay as typed), and a question
 /// without any Hinglish word comes back unchanged.
+///
+/// A Hinglish word that is also an English word or a name ("maine" and
+/// Maine, "mere", "kal" and Kal Penn, "manga", "pe", `ambiguousWords`) is
+/// read as Hinglish only when the question holds another Hinglish word that
+/// is not ambiguous ("hai", "kya", "ne", "mujhe", …), and never when it was
+/// typed with a capital inside the sentence: "What is the capital of
+/// Maine?", "Is it a mere coincidence?" and "Who is Kal Penn?" stay English.
 enum HinglishWording {
     /// `tokens` (as `SourceVocabulary.normalize` gives them) with Hinglish
     /// words in English, reordered when the question word or the request
     /// comes after its subject, as Hindi puts it.
-    static func englishTokens(_ tokens: [String]) -> [String] {
-        guard tokens.contains(where: isHinglish) else { return tokens }
+    ///
+    /// - Parameter typedAsNames: Words typed with a capital inside the
+    ///   sentence (`QuestionForm.ProperNoun`, not sentence-initial): never
+    ///   read as Hinglish.
+    static func englishTokens(_ tokens: [String], typedAsNames: Set<String> = []) -> [String] {
+        // A Hinglish reading needs one word that can only be Hinglish.
+        let hasMarker = tokens.contains { isHinglish($0) && !ambiguousWords.contains($0) && !typedAsNames.contains($0) }
+        guard hasMarker else { return tokens }
+        func readsAsHinglish(_ token: String) -> Bool { !typedAsNames.contains(token) }
         var mapped = [String]()
         var objectPronoun: Int?
         var request: Range<Int>?
         var index = 0
         while index < tokens.count {
-            if let (length, words) = phrase(at: index, in: tokens) {
+            if let (length, words) = phrase(at: index, in: tokens),
+               tokens[index..<(index + length)].allSatisfy(readsAsHinglish) {
                 mapped += words
                 index += length
                 continue
             }
             let token = tokens[index]
             let next = index + 1 < tokens.count ? tokens[index + 1] : nil
-            if token == "kaha" || token == "kahaa" {
+            if !readsAsHinglish(token) {
+                mapped.append(token)
+            } else if token == "kaha" || token == "kahaa" {
                 // "kaha hai" asks where; "Riya ne kya kaha" is "said".
                 mapped.append(next.map(copulas.keys.contains) == true ? "where" : "said")
             } else if token == "kal" {
@@ -119,6 +136,13 @@ enum HinglishWording {
     }
 
     private static let questionWords: Set<String> = ["what", "when", "where", "who", "whom", "why", "how", "which"]
+
+    /// Hinglish words that are also English words or names: read as Hinglish
+    /// only next to a word that can only be Hinglish.
+    static let ambiguousWords: Set<String> = [
+        "maine", "mere", "kal", "manga", "bole", "gaya", "pe", "bata", "kiya", "mene", "kaha", "kahaa",
+        "kon", "ki", "ka", "se", "toh", "mein", "hua", "saal", "raat", "kise", "diye", "boli",
+    ]
 
     private static let auxiliaries: Set<String> = [
         "did", "does", "do", "is", "are", "was", "were", "has", "have", "will", "can", "tell", "explain",

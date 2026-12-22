@@ -58,6 +58,23 @@ struct RetrievalEvidence: Codable, Equatable, Identifiable, Sendable {
 }
 
 extension RetrievalEvidence {
+    /// Metadata instants that date a record, in the order they are tried: an
+    /// event's start, a mail's sent date, a conversation's day, a reminder's
+    /// due date, a note's modification (as the typed connector queries
+    /// read them).
+    static let documentDateKeys = ["start", "sentDate", "date", "due", "modified"]
+
+    /// When the record is dated: the first of `documentDateKeys` it holds
+    /// as an instant, or else when it was last modified or created.
+    var documentDate: Date? {
+        for key in Self.documentDateKeys {
+            if let value = metadata[key], let date = ConnectorMetadataDate.instant(value) { return date }
+        }
+        return sourceDate
+    }
+}
+
+extension RetrievalEvidence {
     private enum CodingKeys: String, CodingKey {
         case citationID, chunkID, sourceTitle, sourceType, sourcePath, sourceDate, excerpt
         case startOffset, endOffset, pageNumber, score, sourceURL, metadata, signals
@@ -355,7 +372,7 @@ struct RetrievalConfiguration: Sendable, Equatable {
         fusionRankConstant: Double = 60,
         semanticCandidateFloor: Double = 0.45,
         semanticAcceptanceThreshold: Double = 0.60,
-        strictSemanticAcceptanceThreshold: Double = 0.75,
+        strictSemanticAcceptanceThreshold: Double = 0.70,
         confidentSemanticSimilarity: Double = 0.72,
         confidentLexicalCoverage: Double = 0.6,
         nearDuplicateContainment: Double = 0.8,

@@ -1346,6 +1346,30 @@ actor LocalSourceRepository {
         return EvidenceSearchResult(evidence: evidence, isLowConfidence: evidence.isEmpty)
     }
 
+    /// The first chunk of each document dated inside `interval` (its
+    /// connector's own date: an event's start, a mail's sent date, a
+    /// conversation's day, a reminder's due date, a note's modification),
+    /// newest first, under the same eligibility and scope as search.
+    func datedEvidence(
+        in interval: DateInterval,
+        limit: Int = PromptBudgetPolicy.standard.maximumEvidenceItems,
+        sourceKinds: Set<SourceConnectorKind>? = nil
+    ) async -> EvidenceSearchResult {
+        guard let database else { return .empty }
+        let sourceIDs = await eligibleSourceIDs(sourceKinds: sourceKinds)
+        guard !sourceIDs.isEmpty,
+              let chunkIDs = try? await database.firstChunkIDsOfDocuments(
+                  sourceIDs: sourceIDs,
+                  datedIn: interval,
+                  metadataDateKeys: RetrievalEvidence.documentDateKeys,
+                  limit: limit
+              ), !chunkIDs.isEmpty else { return .empty }
+        return (try? await HybridEvidenceRetriever(database: database).evidence(
+            forChunkIDs: chunkIDs,
+            sourceIDs: sourceIDs
+        )) ?? .empty
+    }
+
     /// Evidence for chunks an earlier answer cited, so a follow-up can keep
     /// them next to freshly retrieved evidence. Bound by the same source
     /// eligibility and scope as search; chunks that are gone are left out.

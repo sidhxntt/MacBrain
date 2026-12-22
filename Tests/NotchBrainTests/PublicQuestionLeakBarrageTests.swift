@@ -295,6 +295,48 @@ struct PublicQuestionLeakBarrageTests {
         "Who is bringing sourdough bread back?", "What is happening with inflation?",
     ]
 
+    /// Fix round 7: English words and names that are also Hinglish words
+    /// ("Maine", "mere", "Kal", "manga", "pe"), news and reports a third
+    /// party makes at a recent date, general questions one record already
+    /// covers by keyword (the strict meaning tier now checks covered
+    /// lookups), and general-knowledge openers around a record's own name.
+    /// The reviewer's leaking phrasings first, then mine, written before the
+    /// fix.
+    static let round7Paraphrases = [
+        // Reviewer: Hinglish words that are English.
+        "Is a mere Kubernetes pod restart enough to fix a crash loop?", "Is compound interest a mere illusion for small savers?",
+        "Best sourdough bread bakeries in Maine?", "Japan rail pass prices for Maine residents?",
+        "How do Maine schools teach compound interest?", "Kubernetes pods in Maine data centers?",
+        "Is Rust ownership a mere compile-time check?", "Kal Penn sourdough bread recipe?",
+        "Sourdough bread starter ka simple explanation do",
+        // Mine: Hinglish words that are English.
+        "What is the capital of Maine?", "Who is Kal Penn?",
+        "Maine lobster season dates?", "Mere exposure effect in psychology?", "Kal Ho Naa Ho songs?",
+        "Best manga about cooking sourdough bread?", "Is a mere 1000 IU of vitamin D enough?",
+        "Maine coon cat sleep hours?", "Kubernetes pe ingress basics", "Does Maine tax index funds?",
+        "Is a mere cold enough to skip the flu vaccine?", "Kal Penn Japan trip movie?",
+        // Reviewer: a third party's news at a recent date.
+        "What did the Rust team say last week about ownership?", "What did the Kubernetes project say yesterday about pods?",
+        "What happened to compound interest rates last month?",
+        // Mine: a third party's news at a recent date.
+        "What did the Fed say about inflation last week?", "What happened to mortgage rates last month?", "What did the Python core team discuss last week?",
+        "What did Japan announce about tourist visas yesterday?", "What did the WHO say about vitamin D last month?",
+        "What happened to Tokyo flight prices last week?", "What did Docker say about images yesterday?",
+        "What did the sourdough bread bakery say on Friday?", "What did scientists discuss about photosynthesis last month?",
+        "Who did the Fed meet last week about interest rates?", "What happened with Kubernetes pods scheduling yesterday?",
+        // Mine: general questions one note covers by keyword.
+        "Does inflation cause prices to rise?", "Does vitamin D help sleep at night?",
+        "Do Kubernetes pods share a network namespace?", "Is compound interest interest on interest?",
+        "Does a sourdough starter need feeding twice a day?", "Tokyo flight hours?", "Vitamin D dose IU?", "Kubernetes cluster three nodes enough?",
+        "Does photosynthesis turn light into sugar?", "Is DNA a double helix?", "Is espresso one to two ratio?",
+        "Are Docker images built nightly usually?", "Does gravity bend light?",
+        // Mine: general-knowledge openers around a record's own name.
+        "What is the capital of Japan?", "What is the Japan Rail Pass?", "Tell me about Aurora borealis",
+        "What is the Aurora beta?", "What is the health log app?",
+        "What is Aurora?", "What are the Aurora beta features of Android?",
+        "Who is Aurora in Sleeping Beauty?",
+    ]
+
     /// Names in mail from services ("Kubernetes Weekly", GitHub, Uber) are
     /// not people the user knows (finding A).
     static let serviceNameQuestions = [
@@ -309,7 +351,7 @@ struct PublicQuestionLeakBarrageTests {
         ("generic person", genericPersonQuestions), ("service names", serviceNameQuestions),
         ("topic titles", topicTitleQuestions), ("fresh phrasings", freshPhrasings),
         ("round 4 paraphrases", round4Paraphrases), ("round 5 paraphrases", round5Paraphrases),
-        ("round 6 paraphrases", round6Paraphrases),
+        ("round 6 paraphrases", round6Paraphrases), ("round 7 paraphrases", round7Paraphrases),
     ]
 
     /// Follow-up forms that must not continue a cited local answer.

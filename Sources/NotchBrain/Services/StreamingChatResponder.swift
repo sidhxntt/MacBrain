@@ -296,6 +296,11 @@ struct StreamingChatResponder: ChatResponder {
                             // "What did Karan send?": only what names Karan.
                             fresh = policy.keepingChunksNaming(stage.lexicalAcceptance.names, in: fresh)
                         }
+                        if stage.lexicalAcceptance.basis == .dateRange, let range = stage.dateRange {
+                            // What meaning adds stays inside the question's dates.
+                            let dated = policy.keepingDated(fresh, in: range, prompt: stage.question)
+                            fresh = dated.evidence.isEmpty ? stage.lexical : dated
+                        }
                     } else {
                         // Keyword evidence was too weak; meaning alone may
                         // still activate it for a personal or scoped question,
@@ -335,8 +340,7 @@ struct StreamingChatResponder: ChatResponder {
                     trace.semanticSearch = hybrid.semanticSearch
                     trace.gate = gate
 
-                    let searchIncomplete = (stage.allowsSemantic || stage.allowsStrictSemantic)
-                        && !semanticAccepted && hybrid.semanticCoverageIncomplete
+                    let searchIncomplete = stage.aboutUser && !semanticAccepted && hybrid.semanticCoverageIncomplete
                     if retrieval.evidence.isEmpty,
                        evidenceScope != nil || (searchIncomplete && stage.isLookup) || stage.asksForUserRecord {
                         // Nothing in the named sources; a lookup about the
@@ -396,6 +400,26 @@ struct StreamingChatResponder: ChatResponder {
         // of the chunks its previous answer cited; the previous answer's text
         // is never evidence.
         stage.followUp = queryPlanner.followUp(prompt: prompt, conversation: conversation)
+        // The previous answer cited nothing and its question's wording says
+        // nothing about the user: the gate judges that question on what
+        // keyword search finds for it, as it did when it was asked ("Which
+        // gateway is on the todo?" then "And the deadline?").
+        let resolver = FollowUpResolver()
+        if stage.followUp == nil,
+           let previous = FollowUpResolver.uncitedPreviousQuestion(in: conversation),
+           !FollowUpResolver.asksAboutUser(previous),
+           resolver.continuesConversation(prompt, after: previous) {
+            let previousLexical = await Self.retrieveLexicalEvidence(
+                previous,
+                repository: repository,
+                timeout: retrievalTimeout,
+                sourceKinds: scope
+            )
+            if policy.asksAboutUser(prompt: previous, scope: scope, lexical: previousLexical) {
+                stage.followUp = resolver.resolve(question: prompt, conversation: conversation, previousAsksAboutUser: true)
+                stage.continuesLookup = stage.followUp != nil
+            }
+        }
         if let followUp = stage.followUp {
             stage.retrievalQuery = followUp.retrievalQuery
             stage.acceptancePrompt = followUp.retrievalQuery
@@ -469,6 +493,44 @@ struct StreamingChatResponder: ChatResponder {
         if stage.lexicalAcceptance.basis == .namedPerson {
             stage.lexical = policy.keepingChunksNaming(stage.lexicalAcceptance.names, in: stage.lexical)
         }
+        // "What did we discuss last Tuesday?", "Anything about the venue
+        // next week?": a question bounded by a date of the user's time reads
+        // the records dated inside it. Keyword candidates in the range come
+        // first; when none is, the records of that range that hold the
+        // question's topic (all of them when the date is the whole
+        // question). Accepted candidates outside the range give way to them.
+        if !stage.changedTopic, let range = policy.userTimeRange(of: stage.question) {
+            stage.dateRange = range
+            var dated = policy.keepingDated(stage.lexical, in: range, prompt: stage.question)
+            if dated.evidence.isEmpty {
+                let candidates = await Self.retrieveDatedEvidence(
+                    range.interval,
+                    repository: repository,
+                    timeout: retrievalTimeout,
+                    sourceKinds: stage.scope
+                )
+                // Accepted keyword candidates give way only to records of
+                // the range that hold the question's topic.
+                dated = policy.keepingDated(
+                    candidates,
+                    in: range,
+                    prompt: stage.question,
+                    requiresTopic: stage.lexicalAcceptance.accepted
+                )
+                // Found by date alone: meaning-based search cannot add to it.
+                stage.skipsEnrichment = !dated.evidence.isEmpty
+            }
+            if !dated.evidence.isEmpty {
+                stage.lexical = dated
+                if !stage.lexicalAcceptance.accepted || stage.lexicalAcceptance.basis != .scope {
+                    stage.lexicalAcceptance = EvidenceAcceptance(
+                        accepted: true,
+                        reason: "records dated in the question's date range",
+                        basis: .dateRange
+                    )
+                }
+            }
+        }
         stage.isPersonalOrScoped = stage.scope != nil || form.isLocalWording
         stage.isLocalWording = form.isLocalWording
         stage.isLookup = form.isLookup || (form.isQuestionShaped && !stage.lexical.evidence.isEmpty)
@@ -479,17 +541,27 @@ struct StreamingChatResponder: ChatResponder {
             lexical: stage.lexical,
             changedTopic: stage.changedTopic
         )
+        // A follow-up to a lookup the gate read by its evidence keeps that
+        // reading: its merged words dilute the keyword coverage the lookup
+        // had, so the strict tier checks it as it would have checked the
+        // lookup.
+        let continuesCheckedLookup = stage.continuesLookup && stage.followUp != nil && !stage.changedTopic
+            && stage.scope == nil && !QuestionForm(prompt).isPublic && !QuestionForm(prompt).asksForAdvice
         stage.allowsStrictSemantic = !stage.allowsSemantic && !stage.lexicalAcceptance.accepted
-            && policy.allowsStrictSemanticAcceptance(
+            && (continuesCheckedLookup || policy.allowsStrictSemanticAcceptance(
                 prompt: stage.acceptancePrompt,
                 scope: stage.scope,
-                lexical: stage.lexical
-            )
+                lexical: stage.lexical,
+                changedTopic: stage.changedTopic
+            ))
         // "When is the dentist appointment?", "What did Riya say about the
         // venue?": a lookup about the user, not "What should I cook for my
-        // kids?" or "Write a birthday message for my mom".
-        stage.asksForUserRecord = stage.scope == nil && !form.isPublic
-            && (stage.allowsSemantic || stage.allowsStrictSemantic)
+        // kids?" or "Write a birthday message for my mom". A question the
+        // strict tier may check only because a keyword candidate covers it
+        // ("Is the hashing ring balanced by default?") is not known to be
+        // about the user: when nothing is accepted it gets a general answer.
+        stage.aboutUser = stage.allowsSemantic || (stage.allowsStrictSemantic && form.refersToUserLife)
+        stage.asksForUserRecord = stage.scope == nil && !form.isPublic && stage.aboutUser
             && (form.isLookup || (form.isQuestionShaped && !form.asksForAdvice))
         // "What is COVID-19?": a general question accepted only by its
         // identifier reads only the chunks that hold it, with no enrichment.
@@ -909,6 +981,19 @@ struct StreamingChatResponder: ChatResponder {
         }
     }
 
+    /// The first chunk of each record dated inside `interval`, under the
+    /// same source eligibility and scope as a search.
+    private static func retrieveDatedEvidence(
+        _ interval: DateInterval,
+        repository: LocalSourceRepository,
+        timeout: Duration,
+        sourceKinds: Set<SourceConnectorKind>?
+    ) async -> EvidenceSearchResult {
+        await boundedRetrieval(stage: "dated-retrieval", timeout: timeout, onTimeout: .empty) {
+            await repository.datedEvidence(in: interval, sourceKinds: sourceKinds)
+        }
+    }
+
     /// Loads the chunks the previous answer cited, for a follow-up. Subject to
     /// the same source eligibility and scope as a search.
     private static func retrieveCitedEvidence(
@@ -1096,8 +1181,20 @@ private struct RetrievalStage {
     var allowsSemantic = false
     /// The stricter meaning tier may (`EvidenceAcceptancePolicy
     /// .allowsStrictSemanticAcceptance`): a definite reference to the
-    /// user's life, no personal wording.
+    /// user's life, or a lookup a keyword candidate already covers.
     var allowsStrictSemantic = false
+    /// A follow-up to a previous question that cited nothing, continued
+    /// because the gate read that question as a lookup over its evidence
+    /// (`EvidenceAcceptancePolicy.asksAboutUser(prompt:scope:lexical:)`).
+    var continuesLookup = false
+    /// The range a question bounded by a date of the user's time names
+    /// (`EvidenceAcceptancePolicy.userTimeRange(of:)`).
+    var dateRange: DatePhraseRange?
+    /// Meaning may accept evidence because the question is about the user:
+    /// `allowsSemantic`, or the strict tier for a definite reference to the
+    /// user's life. Not the strict tier for a question only a keyword
+    /// candidate covers, which may be general.
+    var aboutUser = false
     /// Names acting in the question ("What did Karan send?").
     var actorNames = [String]()
     /// People the question asks about: known people it names, and in a

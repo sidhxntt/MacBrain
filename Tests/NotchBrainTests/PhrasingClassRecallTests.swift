@@ -71,7 +71,10 @@ struct PhrasingClassRecallTests {
         ("Anything due next week for the Zephyr project?", "PRIV-ZEPHYR"),
         ("What did the plumber say on Saturday?", "PRIV-PLUMB"),
         ("Which villa was booked yesterday?", "PRIV-ARJUN"),
-        ("What happened with the firmware freeze last Tuesday?", "PRIV-FALCON"),
+        // Fix round 7: "What happened with the firmware freeze last
+        // Tuesday?" names a third party's event and no person or user, so it
+        // is read as news now (finding 8); the user's own version stays local.
+        ("What did we decide about the firmware freeze last Tuesday?", "PRIV-FALCON"),
         ("Who sent the version bump update yesterday?", "PRIV-BUMP"),
         ("When was the deposit due last month?", "PRIV-LEASE"),
         ("What came up at the book club last Thursday?", "PRIV-BOOK"),

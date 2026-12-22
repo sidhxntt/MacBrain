@@ -300,6 +300,13 @@ final class SourceLibraryStore: ObservableObject {
         }
     }
 
+    func setIncludesLinkedWorktrees(_ includes: Bool, for record: ConnectorRecord) {
+        perform(for: record.id) {
+            try await self.coordinator.setIncludesLinkedWorktrees(includes, id: record.id)
+            _ = try await self.coordinator.sync(id: record.id)
+        }
+    }
+
     func resume(_ record: ConnectorRecord) {
         perform(for: record.id) {
             try await self.coordinator.resume(id: record.id)

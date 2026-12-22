@@ -11,7 +11,7 @@ struct DeterministicGraphExtractor: Sendable {
         var entities: [String: GraphEntity] = [:]
         func add(_ type: GraphEntityType, _ name: String, chunk: StoredChunk, range: NSRange, confidence: Double) {
             let key = "\(chunk.sourceID.uuidString)|\(type.rawValue)|\(name.lowercased())"
-            let entity = entities[key] ?? GraphEntity(id: Self.stableID("entity|\(key)"), sourceID: chunk.sourceID, type: type, name: name, confidence: confidence)
+            let entity = entities[key] ?? GraphEntity(id: Self.entityID(sourceID: chunk.sourceID, type: type.rawValue, name: name), sourceID: chunk.sourceID, type: type, name: name, confidence: confidence)
             entities[key] = entity
             result.mentions.append(GraphMention(
                 id: Self.stableID("mention|\(entity.id.uuidString)|\(chunk.id.uuidString)|\(range.location)|\(range.length)"),
@@ -43,6 +43,11 @@ struct DeterministicGraphExtractor: Sendable {
         }
         return result
     }
+    /// The ID an entity of this source, type and name always gets.
+    static func entityID(sourceID: UUID, type: String, name: String) -> UUID {
+        stableID("entity|\(sourceID.uuidString)|\(type)|\(name.lowercased())")
+    }
+
     private static func stableID(_ material: String) -> UUID {
         var bytes = Array(SHA256.hash(data: Data(material.utf8)).prefix(16))
         bytes[6] = (bytes[6] & 0x0F) | 0x50

@@ -218,6 +218,9 @@ struct SourceConnectorConfiguration: Codable, Equatable, Sendable {
     /// last verified commit was read with. A different version makes the next
     /// sync read every file again, so the new rules apply to all of them.
     var indexingRulesVersion: String?
+    /// Index linked Git worktrees even when they duplicate a repository in the
+    /// same folder (folder sources; off by default).
+    var includesLinkedWorktrees: Bool
 
     init(
         accountName: String? = nil,
@@ -232,7 +235,8 @@ struct SourceConnectorConfiguration: Codable, Equatable, Sendable {
         initialSyncCompleted: Bool = false,
         excludedRelativePaths: [String] = [],
         fileFingerprints: [String: FileFingerprint] = [:],
-        indexingRulesVersion: String? = nil
+        indexingRulesVersion: String? = nil,
+        includesLinkedWorktrees: Bool = false
     ) {
         self.accountName = accountName
         self.containerName = containerName
@@ -247,6 +251,7 @@ struct SourceConnectorConfiguration: Codable, Equatable, Sendable {
         self.excludedRelativePaths = excludedRelativePaths
         self.fileFingerprints = fileFingerprints
         self.indexingRulesVersion = indexingRulesVersion
+        self.includesLinkedWorktrees = includesLinkedWorktrees
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -263,6 +268,7 @@ struct SourceConnectorConfiguration: Codable, Equatable, Sendable {
         case excludedRelativePaths
         case fileFingerprints
         case indexingRulesVersion
+        case includesLinkedWorktrees
     }
 
     init(from decoder: Decoder) throws {
@@ -280,6 +286,7 @@ struct SourceConnectorConfiguration: Codable, Equatable, Sendable {
         excludedRelativePaths = try container.decodeIfPresent([String].self, forKey: .excludedRelativePaths) ?? []
         fileFingerprints = try container.decodeIfPresent([String: FileFingerprint].self, forKey: .fileFingerprints) ?? [:]
         indexingRulesVersion = try container.decodeIfPresent(String.self, forKey: .indexingRulesVersion)
+        includesLinkedWorktrees = try container.decodeIfPresent(Bool.self, forKey: .includesLinkedWorktrees) ?? false
     }
 }
 

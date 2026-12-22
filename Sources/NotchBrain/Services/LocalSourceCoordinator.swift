@@ -645,6 +645,16 @@ actor LocalSourceCoordinator {
         try await repository.save(record)
     }
 
+    /// Whether a folder source indexes linked Git worktrees that duplicate a
+    /// repository in the same folder. The next sync applies it: those files
+    /// enter or leave the scan's fingerprints, and the commit adds or removes them.
+    func setIncludesLinkedWorktrees(_ includes: Bool, id: UUID) async throws {
+        guard var record = await repository.record(id: id),
+              record.configuration.includesLinkedWorktrees != includes else { return }
+        record.configuration.includesLinkedWorktrees = includes
+        try await repository.save(record)
+    }
+
     func resume(id: UUID) async throws {
         guard var record = await repository.record(id: id) else { return }
         record.status = .syncing

@@ -182,6 +182,7 @@ struct SourceManagerView: View {
                                 sync: { store.sync(record) },
                                 pause: { store.pause(record) },
                                 resume: { store.resume(record) },
+                                setIncludesLinkedWorktrees: { store.setIncludesLinkedWorktrees($0, for: record) },
                                 delete: { recordPendingDeletion = record }
                             )
                             .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -402,6 +403,7 @@ private struct SourceRecordRow: View {
     let sync: () -> Void
     let pause: () -> Void
     let resume: () -> Void
+    let setIncludesLinkedWorktrees: (Bool) -> Void
     let delete: () -> Void
 
     var body: some View {
@@ -424,6 +426,15 @@ private struct SourceRecordRow: View {
                     Text(exclusionsDescription)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                }
+                if showsWorktreeSetting {
+                    Toggle("Index duplicate Git worktrees", isOn: Binding(
+                        get: { record.configuration.includesLinkedWorktrees },
+                        set: { setIncludesLinkedWorktrees($0) }
+                    ))
+                    .toggleStyle(.checkbox)
+                    .font(.caption2)
+                    .disabled(isWorking)
                 }
                 if let lastError = record.lastError {
                     Text(lastError)
@@ -488,6 +499,13 @@ private struct SourceRecordRow: View {
                 ? "Sync failed · \(itemCount(documentCount)) remain searchable"
                 : "Sync failed · no verified searchable index"
         }
+    }
+
+    /// Shown next to the worktree count, and kept visible once switched on so
+    /// it can be switched off again.
+    private var showsWorktreeSetting: Bool {
+        record.kind == .folder
+            && (record.configuration.includesLinkedWorktrees || (record.scanExclusions?[.duplicateWorktree] ?? 0) > 0)
     }
 
     /// Counts only: how many of the source's indexed passages have a current

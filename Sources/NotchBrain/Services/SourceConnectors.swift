@@ -375,6 +375,13 @@ struct FolderConnector: FileBackedSourceConnector {
         try await scan(record: record).changedDocuments
     }
 
+    /// The rules with the source's own choice about duplicate worktrees.
+    func rules(for record: ConnectorRecord) -> FolderIndexingRules {
+        var rules = rules
+        if record.configuration.includesLinkedWorktrees { rules.excludesDuplicateGitWorktrees = false }
+        return rules
+    }
+
     func scan(record: ConnectorRecord) async throws -> FileBackedSyncResult {
         let access = try SecurityScopedLocalAccess(configuration: record.configuration)
         defer { access.stop() }
@@ -387,7 +394,7 @@ struct FolderConnector: FileBackedSourceConnector {
             sourceLabel: "Folder: \(record.displayName)",
             knownFingerprints: record.configuration.fileFingerprints,
             excludedRelativePaths: record.configuration.excludedRelativePaths,
-            rules: rules
+            rules: rules(for: record)
         )
         return FileBackedSyncResult(
             changedDocuments: scan.changedDocuments,
@@ -578,6 +585,10 @@ struct GitRepositoryConnector: FileBackedSourceConnector {
     /// One fingerprint per tracked file, naming its documents; every commit
     /// is read again by each scan.
     var fingerprintsListEveryPresentDocument: Bool { true }
+    /// The folder rules apply to tracked files too; a new version makes the
+    /// next sync read them all again, as for a folder.
+    var rules: FolderIndexingRules = .standard
+    var indexingRulesVersion: String? { rules.contentRulesVersion }
 
     /// The newest commits indexed per repository. Full history of a long-lived
     /// repository is unbounded in both runtime and memory.
@@ -620,7 +631,8 @@ struct GitRepositoryConnector: FileBackedSourceConnector {
             sourceLabel: "Git: \(record.displayName)",
             knownFingerprints: record.configuration.fileFingerprints,
             allowedRelativePaths: trackedPaths,
-            excludedRelativePaths: record.configuration.excludedRelativePaths
+            excludedRelativePaths: record.configuration.excludedRelativePaths,
+            rules: rules
         )
         let files = fileScan.changedDocuments.map { document in
             var metadata = document.metadata
@@ -644,14 +656,16 @@ struct GitRepositoryConnector: FileBackedSourceConnector {
                 FileFingerprint(
                     byteCount: value.byteCount,
                     modifiedAt: value.modifiedAt,
-                    documentExternalIDs: value.documentExternalIDs.map(gitExternalID)
+                    documentExternalIDs: value.documentExternalIDs.map(gitExternalID),
+                    scanNote: value.scanNote
                 )
             )
         })
         return FileBackedSyncResult(
             changedDocuments: files + commits,
             presentExternalIDs: fileScan.presentExternalIDs.map(gitExternalID) + commits.map(\.externalID),
-            fingerprints: fingerprints
+            fingerprints: fingerprints,
+            exclusions: fileScan.exclusions
         )
     }
 }

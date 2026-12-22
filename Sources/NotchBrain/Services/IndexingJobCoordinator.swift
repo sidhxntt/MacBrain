@@ -56,9 +56,10 @@ actor IndexingJobCoordinator {
         /// before the source's job stops for this pass. Bounds the requests a
         /// model that rejects most of a source can draw; other sources go on.
         var maximumSkippedChunksInARow = 8
-        /// Most chunks of one folder source that get a vector. A folder's
-        /// documents are embedded in priority order (`EmbeddingPriority`) and
-        /// the rest stay searchable by keyword only. See `EmbeddingBudget`.
+        /// Most chunks that get a vector across all folder sources together.
+        /// Folder documents are embedded in one priority order
+        /// (`EmbeddingPriority`) and the rest stay searchable by keyword only.
+        /// See `EmbeddingBudget`.
         var folderEmbeddingChunkLimit = EmbeddingBudget.defaultFolderChunkLimit
         /// Chunks one graph-extraction page loads, extracts and saves in one
         /// transaction. Bounds memory and how long the database is held.
@@ -225,10 +226,7 @@ actor IndexingJobCoordinator {
         // Folder sources are ranked before anything counts what they miss,
         // so the backfill sees each one's budget, not its whole size.
         if !request.embeddingModel.isEmpty {
-            _ = try? await database.refreshEmbeddingBudgets(
-                chunkLimit: configuration.folderEmbeddingChunkLimit,
-                now: passStartedAt
-            )
+            await refreshEmbeddingBudgets(now: passStartedAt)
         }
 
         if !embeddingIsHalted,
@@ -359,11 +357,18 @@ actor IndexingJobCoordinator {
         run.job.updatedAt = now()
         guard await checkpoint(run.job) else { return .finished }
         // A commit since the pass began may have changed a folder's ranking.
-        _ = try? await database.refreshEmbeddingBudgets(
-            chunkLimit: configuration.folderEmbeddingChunkLimit,
-            sourceID: run.job.sourceID,
-            now: now()
-        )
+        // A folder is embedded only in its ranked, budgeted order: without a
+        // ranking it waits rather than being embedded uncapped.
+        if await isBudgetedSource(run.job.sourceID) {
+            await refreshEmbeddingBudgets(now: now())
+            guard (try? await database.hasEmbeddingBudget(sourceID: run.job.sourceID)) == true else {
+                logger.error("Embedding job deferred: folder source has no embedding ranking")
+                return await fail(run, stop: EmbeddingStop(
+                    failure: EmbeddingAttemptFailure(kind: .storage, description: "The folder's embedding order could not be computed."),
+                    stopsEmbeddingPass: false
+                ))
+            }
+        }
 
         var cursor: EmbeddingWorkItem?
         var batchesSinceYieldCheck = 0
@@ -505,17 +510,41 @@ actor IndexingJobCoordinator {
         EmbeddingAttemptPolicy(attempts: 1, timeoutAttempts: 1)
     }
 
+    private func isBudgetedSource(_ sourceID: UUID) async -> Bool {
+        guard let kind = (try? await database.source(id: sourceID))?.kind,
+              let sourceKind = SourceConnectorKind(rawValue: kind) else { return false }
+        return EmbeddingBudget.budgetedKinds.contains(sourceKind)
+    }
+
+    /// Ranks the folder sources against the shared budget. A failure is
+    /// logged (counts only); the folder jobs then wait for a ranking.
+    private func refreshEmbeddingBudgets(now date: Date) async {
+        do {
+            _ = try await database.refreshEmbeddingBudgets(
+                chunkLimit: configuration.folderEmbeddingChunkLimit,
+                now: date
+            )
+        } catch {
+            logger.error("Embedding budget ranking failed; folder sources wait for the next pass")
+        }
+    }
+
     /// Whether index work other than this job could run now: any open graph
     /// job, an open embedding job of another source that is not waiting out a
     /// cooldown, or a source whose cooldown has ended (the next pass re-queues
     /// it). Another embedding job of the same source would only do this job's
     /// work, so it is no reason to step aside.
-    private func otherIndexWorkIsOpen(besides job: IndexingJob) async -> Bool {
+    ///
+    /// With `countingOwnSourceEmbedding` (a graph job), the embedding job of
+    /// the job's own source counts too, so a long extraction does not hold up
+    /// the semantic index of the source it is reading.
+    private func otherIndexWorkIsOpen(besides job: IndexingJob, countingOwnSourceEmbedding: Bool = false) async -> Bool {
         let checkedAt = now()
         if sourceRetryNotBefore.contains(where: { $0.key != job.sourceID && $0.value <= checkedAt }) {
             return true
         }
-        let sourcesToIgnore = Set(sourceRetryNotBefore.keys).union([job.sourceID])
+        var sourcesToIgnore = Set(sourceRetryNotBefore.keys)
+        if !countingOwnSourceEmbedding { sourcesToIgnore.insert(job.sourceID) }
         let openJobCount = try? await database.openIndexingJobCount(
             excluding: job.id,
             ignoringEmbeddingJobsOf: sourcesToIgnore
@@ -734,7 +763,7 @@ actor IndexingJobCoordinator {
                 if job.processedChunkCount < job.chunkIDs.count,
                    pagesSinceYieldCheck >= configuration.graphPagesBeforeYield {
                     pagesSinceYieldCheck = 0
-                    if await otherIndexWorkIsOpen(besides: job) {
+                    if await otherIndexWorkIsOpen(besides: job, countingOwnSourceEmbedding: true) {
                         job.state = .pending
                         job.attempts = max(0, job.attempts - 1)
                         job.detail = "Graph facts saved for \(job.processedChunkCount) of \(job.chunkIDs.count) chunks, then made way for other index work; continues in the next pass."

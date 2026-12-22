@@ -185,6 +185,7 @@ enum LocalFileIndexer {
             throw ConnectorError.sourceUnavailable("The selected folder could not be read.")
         }
 
+        let paths = PathRules(rootURL: rootURL, excludedRelativePaths: excludedRelativePaths, rules: rules)
         var files: [URL] = []
         var reachedEnd = false
         while !reachedEnd {
@@ -197,15 +198,15 @@ enum LocalFileIndexer {
                 }
                 let relativePath = relativePath(for: url, rootURL: rootURL)
                 let values = try? url.resourceValues(forKeys: keys)
-                if let exclusion = exclusion(relativePath: relativePath, excludedRelativePaths: excludedRelativePaths, rules: rules) {
-                    if values?.isDirectory == true {
+                let isDirectory = values?.isDirectory == true
+                if let exclusion = paths.exclusion(relativePath: relativePath, isDirectory: isDirectory) {
+                    if isDirectory {
                         enumerator.skipDescendants()
                         if exclusion == .rule { exclusions.add(.excludedFolder) }
                     }
                     return
                 }
-                if rules.excludesDuplicateGitWorktrees, values?.isDirectory == true,
-                   isDuplicateWorktree(url, insideRoot: rootURL) {
+                if rules.excludesDuplicateGitWorktrees, isDirectory, paths.isDuplicateWorktree(url) {
                     enumerator.skipDescendants()
                     exclusions.add(.duplicateWorktree)
                     return
@@ -221,7 +222,7 @@ enum LocalFileIndexer {
                 if let reason = rules.exclusion(
                     forFileNamed: url.lastPathComponent,
                     byteCount: values.fileSize ?? 0,
-                    isPDF: url.pathExtension.lowercased() == "pdf"
+                    extensionName: url.pathExtension
                 ) {
                     exclusions.add(reason)
                     return
@@ -235,68 +236,146 @@ enum LocalFileIndexer {
         return files.sorted { $0.path < $1.path }
     }
 
-    private enum PathExclusion { case rule, user }
+    enum PathExclusion { case rule, user }
 
-    /// Why a path is left out: a component names an excluded directory, or
-    /// the source's own exclusions name it. A user exclusion is a relative
-    /// path (the item and everything under it) or, when it holds `*`, `?` or
-    /// `[`, a pattern matched against the relative path and the item's name.
-    private static func exclusion(
-        relativePath: String,
-        excludedRelativePaths: [String],
-        rules: FolderIndexingRules
-    ) -> PathExclusion? {
-        if relativePath.split(separator: "/").contains(where: { rules.isExcludedDirectoryName(String($0)) }) {
-            return .rule
+    /// What a scan leaves out by path, for one root: excluded directory names,
+    /// build-output names next to a project marker, and the source's own
+    /// exclusions. Remembers which directories hold a project marker.
+    final class PathRules {
+        let rootURL: URL
+        let excludedRelativePaths: [String]
+        let rules: FolderIndexingRules
+        private let resolvedRoot: String
+        private var markerByDirectory: [String: Bool] = [:]
+
+        init(rootURL: URL, excludedRelativePaths: [String], rules: FolderIndexingRules) {
+            self.rootURL = rootURL
+            self.excludedRelativePaths = excludedRelativePaths
+            self.rules = rules
+            resolvedRoot = rootURL.standardizedFileURL.resolvingSymlinksInPath().path
         }
-        let normalizedPath = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let name = normalizedPath.split(separator: "/").last.map(String.init) ?? normalizedPath
-        let isUserExcluded = excludedRelativePaths.contains { exclusion in
-            let normalizedExclusion = exclusion.trimmingCharacters(in: CharacterSet(charactersIn: "/").union(.whitespaces))
-            guard !normalizedExclusion.isEmpty else { return false }
-            if normalizedExclusion.contains(where: { "*?[".contains($0) }) {
-                return matchesPattern(normalizedPath, normalizedExclusion) || matchesPattern(name, normalizedExclusion)
+
+        /// Why a path is left out: a component names an excluded directory, a
+        /// build-output directory sits in a project, or the source's own
+        /// exclusions name it. A user exclusion matches literally first (the
+        /// item and everything under it), so an entry such as `Archive [2019]`
+        /// keeps meaning that folder; an entry holding `*`, `?` or `[` then
+        /// also matches as a pattern against the relative path or the name.
+        func exclusion(relativePath: String, isDirectory: Bool) -> PathExclusion? {
+            let components = relativePath.split(separator: "/").map(String.init)
+            if components.contains(where: rules.isExcludedDirectoryName) {
+                return .rule
             }
-            return normalizedPath == normalizedExclusion || normalizedPath.hasPrefix(normalizedExclusion + "/")
+            if isDirectory, let name = components.last, rules.isBuildOutputDirectoryName(name) {
+                let parent = components.dropLast().joined(separator: "/")
+                if directoryHoldsBuildMarker(relativePath: parent) { return .rule }
+            }
+            let normalizedPath = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let name = components.last ?? normalizedPath
+            let isUserExcluded = excludedRelativePaths.contains { exclusion in
+                let normalizedExclusion = exclusion.trimmingCharacters(in: CharacterSet(charactersIn: "/").union(.whitespaces))
+                guard !normalizedExclusion.isEmpty else { return false }
+                if normalizedPath == normalizedExclusion || normalizedPath.hasPrefix(normalizedExclusion + "/") {
+                    return true
+                }
+                guard normalizedExclusion.contains(where: { "*?[".contains($0) }) else { return false }
+                return LocalFileIndexer.matchesPattern(normalizedPath, normalizedExclusion)
+                    || LocalFileIndexer.matchesPattern(name, normalizedExclusion)
+            }
+            return isUserExcluded ? .user : nil
         }
-        return isUserExcluded ? .user : nil
+
+        /// True when the directory at `relativePath`, or one above it, is
+        /// left out by these rules.
+        func isDirectoryOrAncestorExcluded(relativePath: String) -> Bool {
+            let components = relativePath.split(separator: "/").map(String.init)
+            for count in stride(from: 1, through: components.count, by: 1) {
+                let prefix = components.prefix(count).joined(separator: "/")
+                if exclusion(relativePath: prefix, isDirectory: true) != nil { return true }
+            }
+            return false
+        }
+
+        private func directoryHoldsBuildMarker(relativePath: String) -> Bool {
+            if let known = markerByDirectory[relativePath] { return known }
+            let url = relativePath.isEmpty ? rootURL : rootURL.appendingPathComponent(relativePath)
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: url.path)) ?? []
+            let holds = names.contains(where: rules.isBuildMarker(fileNamed:))
+            markerByDirectory[relativePath] = holds
+            return holds
+        }
+
+        /// True for a linked Git worktree that is verifiably another copy of
+        /// a repository this scan also reads. All of these must hold:
+        /// - its `.git` is a file reading `gitdir: <main>/.git/worktrees/<name>`
+        ///   (a submodule's points into `.git/modules` and is kept);
+        /// - `<main>/.git` is a directory and the admin directory
+        ///   `<main>/.git/worktrees/<name>` exists, and its `gitdir` file
+        ///   points back at this worktree's `.git` (a pruned or moved worktree,
+        ///   or one whose main checkout is gone, is the only copy and is kept);
+        /// - `<main>` is inside the scanned folder and is not itself left out
+        ///   by these rules, so the files are indexed once from there.
+        /// Only the two one-line pointer files are read.
+        func isDuplicateWorktree(_ directoryURL: URL) -> Bool {
+            let marker = directoryURL.appendingPathComponent(".git")
+            guard let gitdir = Self.pointer(in: marker, prefix: "gitdir:") else { return false }
+            let gitdirURL = gitdir.hasPrefix("/")
+                ? URL(fileURLWithPath: gitdir)
+                : directoryURL.appendingPathComponent(gitdir)
+            let adminPath = gitdirURL.standardizedFileURL.path
+            guard let range = adminPath.range(of: "/.git/worktrees/"),
+                  !adminPath[range.upperBound...].isEmpty,
+                  !adminPath[range.upperBound...].contains("/") else { return false }
+            let mainPath = String(adminPath[..<range.lowerBound])
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: mainPath + "/.git", isDirectory: &isDirectory),
+                  isDirectory.boolValue,
+                  FileManager.default.fileExists(atPath: adminPath, isDirectory: &isDirectory),
+                  isDirectory.boolValue else { return false }
+            // The admin directory's `gitdir` names the worktree's `.git` file.
+            let adminURL = URL(fileURLWithPath: adminPath, isDirectory: true)
+            guard let backPointer = Self.pointer(in: adminURL.appendingPathComponent("gitdir"), prefix: nil) else { return false }
+            let backURL = backPointer.hasPrefix("/")
+                ? URL(fileURLWithPath: backPointer)
+                : adminURL.appendingPathComponent(backPointer)
+            guard Self.resolved(backURL) == Self.resolved(marker) else { return false }
+
+            let main = Self.resolved(URL(fileURLWithPath: mainPath, isDirectory: true))
+            guard main != Self.resolved(directoryURL) else { return false }
+            if main == resolvedRoot { return true }
+            let rootPrefix = resolvedRoot.hasSuffix("/") ? resolvedRoot : resolvedRoot + "/"
+            guard main.hasPrefix(rootPrefix) else { return false }
+            return !isDirectoryOrAncestorExcluded(relativePath: String(main.dropFirst(rootPrefix.count)))
+        }
+
+        private static func resolved(_ url: URL) -> String {
+            url.standardizedFileURL.resolvingSymlinksInPath().path
+        }
+
+        /// The first line of a small pointer file, after `prefix` if given.
+        private static func pointer(in url: URL, prefix: String?) -> String? {
+            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true, (values.fileSize ?? 0) <= 4_096,
+                  let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+            defer { try? handle.close() }
+            guard let data = try? handle.read(upToCount: 4_096),
+                  let line = String(data: data, encoding: .utf8)?.split(whereSeparator: \.isNewline).first else { return nil }
+            var value = Substring(line)
+            if let prefix {
+                guard value.hasPrefix(prefix) else { return nil }
+                value = value.dropFirst(prefix.count)
+            }
+            let trimmed = value.trimmingCharacters(in: .whitespaces)
+            return trimmed.isEmpty ? nil : trimmed
+        }
     }
 
-    private static func matchesPattern(_ value: String, _ pattern: String) -> Bool {
+    static func matchesPattern(_ value: String, _ pattern: String) -> Bool {
         value.lowercased().withCString { valueBytes in
             pattern.lowercased().withCString { patternBytes in
                 fnmatch(patternBytes, valueBytes, 0) == 0
             }
         }
-    }
-
-    /// True for a linked Git worktree whose repository's main working tree is
-    /// also under `rootURL`. A linked worktree has a `.git` file reading
-    /// `gitdir: <main>/.git/worktrees/<name>`; a submodule's points into
-    /// `.git/modules` instead and is kept. Only that one-line file is read.
-    static func isDuplicateWorktree(_ directoryURL: URL, insideRoot rootURL: URL) -> Bool {
-        let marker = directoryURL.appendingPathComponent(".git")
-        guard let values = try? marker.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-              values.isRegularFile == true, (values.fileSize ?? 0) <= 4_096,
-              let handle = try? FileHandle(forReadingFrom: marker) else { return false }
-        defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: 4_096),
-              let line = String(data: data, encoding: .utf8)?
-                .split(whereSeparator: \.isNewline).first,
-              line.hasPrefix("gitdir:") else { return false }
-        let gitdir = line.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespaces)
-        let gitdirURL = gitdir.hasPrefix("/")
-            ? URL(fileURLWithPath: gitdir)
-            : directoryURL.appendingPathComponent(gitdir)
-        let path = gitdirURL.standardizedFileURL.path
-        guard let range = path.range(of: "/.git/worktrees/") else { return false }
-        // Resolved once it is known to name a directory that exists, so
-        // `/var` and `/private/var` compare equal.
-        let mainWorkingTree = URL(fileURLWithPath: String(path[..<range.lowerBound]))
-            .resolvingSymlinksInPath().path
-        let root = rootURL.standardizedFileURL.resolvingSymlinksInPath().path
-        let rootPrefix = root.hasSuffix("/") ? root : root + "/"
-        return mainWorkingTree == root || mainWorkingTree.hasPrefix(rootPrefix)
     }
 
     /// The enumerator skips a directory it may not read without reporting it.
@@ -371,7 +450,7 @@ enum LocalFileIndexer {
                 createdAt: resourceValues?.creationDate,
                 modifiedAt: resourceValues?.contentModificationDate
             )
-            let capped = capChunks(of: pages, limit: rules.maximumChunksPerPDF)
+            let capped = capChunks(of: pages, limit: rules.chunkLimit(extensionName: extensionName))
             return FileRead(documents: capped.documents, note: capped.truncated ? .truncatedFile : nil)
         }
         if extensionName.isEmpty, try !looksLikeText(url) { return FileRead() }
@@ -398,7 +477,7 @@ enum LocalFileIndexer {
             modifiedAt: resourceValues?.contentModificationDate,
             metadata: completeMetadata
         )
-        let capped = capChunks(of: [document], limit: rules.maximumChunksPerFile)
+        let capped = capChunks(of: [document], limit: rules.chunkLimit(extensionName: extensionName))
         return FileRead(documents: capped.documents, note: capped.truncated ? .truncatedFile : nil)
     }
 
@@ -418,7 +497,7 @@ enum LocalFileIndexer {
         var kept: [ConnectorDocument] = []
         var remaining = limit
         for document in documents {
-            guard remaining > 0 else { return (kept, true) }
+            guard remaining > 0 else { return (kept.map(markedIndexedInPart), true) }
             let chunks = chunker.chunks(for: StoredDocument(capping: document))
             if chunks.count <= remaining {
                 kept.append(document)
@@ -426,9 +505,30 @@ enum LocalFileIndexer {
                 continue
             }
             kept.append(truncated(document, toChunks: remaining, chunker: chunker, chunks: chunks))
-            return (kept, true)
+            return (kept.map(markedIndexedInPart), true)
         }
         return (kept, false)
+    }
+
+    /// Metadata `truncated` and a note on the title, which is what the
+    /// model sees with each passage and what the embedding header carries, so
+    /// an answer can say the file was only partly indexed.
+    static let indexedInPartTitleSuffix = " (indexed in part)"
+
+    private static func markedIndexedInPart(_ document: ConnectorDocument) -> ConnectorDocument {
+        var metadata = document.metadata
+        metadata["truncated"] = "true"
+        return ConnectorDocument(
+            id: document.id,
+            connectorID: document.connectorID,
+            externalID: document.externalID,
+            title: document.title + indexedInPartTitleSuffix,
+            text: document.text,
+            sourceLabel: document.sourceLabel,
+            createdAt: document.createdAt,
+            modifiedAt: document.modifiedAt,
+            metadata: metadata
+        )
     }
 
     /// `document` cut right after its `count`-th chunk. The chunker splits

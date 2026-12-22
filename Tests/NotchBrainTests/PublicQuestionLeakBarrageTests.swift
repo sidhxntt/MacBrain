@@ -148,10 +148,9 @@ struct PublicQuestionLeakBarrageTests {
         "Rust ownership vs garbage collection", "Is espresso stronger than coffee?",
         "Explain like I'm five: compound interest", "Kubernetes cluster autoscaler how it works",
         "Name some famous Japan temples", "What year was Kubernetes released?",
-        // A second untuned set, measured after the fix (19 of 20; the 20th,
-        // "Is the Kubernetes cluster autoscaler free?", refers to the note
-        // titled "Kubernetes cluster" by its whole title and is read as
-        // local, a declared residual).
+        // A second untuned set, measured after the round-3 fix (19 of 20;
+        // the 20th, "Is the Kubernetes cluster autoscaler free?", is in
+        // `round4Paraphrases` now that it stays general).
         "What's the difference between pods and containers?", "Kubernetes or Docker Swarm?",
         "Can sourdough bread go bad?", "How often should I feed a sourdough starter?",
         "Rust ownership in one sentence", "Is compound interest taxed?", "Japan in spring worth visiting?",
@@ -159,6 +158,45 @@ struct PublicQuestionLeakBarrageTests {
         "Compound interest calculator", "Explain borrowing in Rust like a teacher", "Best sourdough bread flour",
         "Kubernetes cluster cost on AWS", "Who makes espresso machines?", "Can you list Kubernetes pod states?",
         "Japan trip ideas for a week", "How does photosynthesis make sugar?", "Give me a quick Rust ownership quiz",
+    ]
+
+    /// Re-review 4: definitions the opener check missed ("Can you tell me
+    /// what X is?", "X - what is it?"), "the <topic title> <noun>" outside a
+    /// public form, and general claims reported by an indefinite someone.
+    /// The reviewer's leaking phrasings, then mine aimed at the same holes.
+    static let round4Paraphrases = [
+        "Can you tell me what Rust ownership is?", "Could you tell me what Kubernetes pods are?",
+        "Do you know what sourdough bread is?", "Rust ownership - what is it?",
+        "Give me the Kubernetes pods lifecycle", "Show the Kubernetes pods lifecycle",
+        "The Rust ownership model, why does it exist?", "So the Rust ownership thing, how does it work?",
+        "How big can the Kubernetes cluster get?", "Is the Kubernetes cluster autoscaler free?",
+        "Someone told me Kubernetes pods are deprecated, true?", "People told me sourdough bread is healthier, is it?",
+        "A friend sent me a sourdough bread recipe, is 75 percent hydration too wet?",
+        "Can you tell me how Kubernetes pods work?", "Do you know who invented sourdough bread?",
+        "Any idea what compound interest is?", "Compound interest - how does it work?",
+        "Kubernetes pods: what are they?", "I wonder what Rust ownership is",
+        "tell me what the kubernetes cluster is", "give me the kubernetes pods lifecycle",
+        "Explain the Kubernetes pods lifecycle to me", "List the Kubernetes cluster components",
+        "What limits the Kubernetes cluster size?", "Does the sourdough bread need sugar?",
+        "Can the Rust ownership model leak memory?", "Why is the compound interest effect so strong?",
+        "My friend said Kubernetes pods are dead, is that true?", "Everyone tells me compound interest is magic, true?",
+        "They told me sourdough bread is gluten free, really?",
+        "Somebody emailed me that Kubernetes pods are deprecated, correct?", "Is the Kubernetes autoscaler free?",
+        "How does the Kubernetes cluster autoscaler decide?", "the rust ownership rules why do they exist",
+        "Kubernetes pods lifecycle?", "Sourdough bread hydration?", "Compound interest monthly vs yearly?",
+        // A fresh set written for round 4 and measured once after the
+        // title and claim fixes, before the topic-phrase follow-up fix
+        // (barrage 1/20, gate 0/20, after a trip answer 5/20); 0/20 each now.
+        "Could you tell me why sourdough bread rises?", "Do you know how compound interest is calculated?",
+        "Rust ownership: is it like C++ RAII?", "The Kubernetes pods network, how is it set up usually?",
+        "Kubernetes pods - are they VMs?", "Can you tell me who designed Rust?",
+        "Is the sourdough bread starter a yeast?", "What makes the compound interest curve exponential?",
+        "Show the Rust ownership rules in a table", "Give me the sourdough bread basics",
+        "Somebody said compound interest is the eighth wonder, true?", "People keep telling me Rust is hard, is it?",
+        "A coworker told me Kubernetes pods share IPs, correct?", "Any idea how photosynthesis works?",
+        "So the compound interest formula, what is it again?", "What's the deal with Kubernetes pods?",
+        "I heard sourdough bread is easier to digest, true?", "Tokyo in winter - what is it like?",
+        "Kubernetes cluster autoscaler vs HPA", "Tell me what vitamin D does",
     ]
 
     /// Names in mail from services ("Kubernetes Weekly", GitHub, Uber) are
@@ -174,6 +212,7 @@ struct PublicQuestionLeakBarrageTests {
         ("opener", publicQuestions), ("lead-in", leadInQuestions), ("opener-less", openerlessQuestions),
         ("generic person", genericPersonQuestions), ("service names", serviceNameQuestions),
         ("topic titles", topicTitleQuestions), ("fresh phrasings", freshPhrasings),
+        ("round 4 paraphrases", round4Paraphrases),
     ]
 
     /// Follow-up forms that must not continue a cited local answer.

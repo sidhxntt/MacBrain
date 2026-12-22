@@ -298,6 +298,23 @@ struct FollowUpResolver: Sendable {
                 if tokens[end..<reference].contains(where: FollowUpResolver.clauseBreaks.contains) { return true }
             }
 
+            // "Rust ownership: is it like RAII?", "Kubernetes pods - are they
+            // VMs?", "Tokyo in winter - what is it like?": a phrase in new
+            // words opens the question and the pronoun's clause follows it.
+            if let clauseStart = (1..<max(1, reference)).first(where: { FollowUpResolver.topicClauseOpeners.contains(tokens[$0]) }),
+               reference - clauseStart <= 2,
+               tokens[..<clauseStart].contains(where: isNew),
+               tokens[..<clauseStart].allSatisfy({ isNew($0) || FollowUpResolver.topicLinkers.contains($0) }) {
+                return true
+            }
+            // "People keep telling me Rust is hard, is it?": a tag after a
+            // claim the question makes in new words.
+            if reference == tokens.count - 1, reference >= 2,
+               FollowUpResolver.topicClauseOpeners.contains(tokens[reference - 1]),
+               tokens[..<(reference - 1)].contains(where: ["is", "are", "s", "re"].contains),
+               tokens[..<(reference - 1)].contains(where: isNew) {
+                return true
+            }
             // "What's Kubernetes and how does it work?", "Did Sam reply and
             // what did he say?": a clause in new words only, then a conjunction
             // before the pronoun. Not a bare request ("summarize and explain
@@ -337,13 +354,23 @@ struct FollowUpResolver: Sendable {
         switch tokens[index] {
         case "it":
             return !isDummyIt(at: index, in: tokens)
-        case "its", "they", "them", "their", "theirs", "he", "him", "his",
+        case "they":
+            // "They told me sourdough is gluten free, really?", "They say
+            // Rust is hard": people in general reporting a claim.
+            return !isGenericThey(at: index, in: tokens)
+        case "its", "them", "their", "theirs", "he", "him", "his",
              "she", "her", "hers", "those":
             return true
         case "this", "these":
             // "this week" and "this Mac" point at the present, not at the conversation.
             return next.map { !presentNouns.contains($0) } ?? true
         case "that":
+            // "Somebody emailed me that Kubernetes pods are deprecated":
+            // `that` opens the clause reported to the user.
+            if let previous, ["me", "us"].contains(previous), let next, isContentWord(next),
+               tokens[(index + 1)...].prefix(4).contains(where: reportedClauseVerbs.contains) {
+                return false
+            }
             return !introducesClause(thatAt: index, in: tokens)
         case "there":
             // "Who else was there?" refers back; "is there a meeting" does not.
@@ -418,6 +445,22 @@ struct FollowUpResolver: Sendable {
         // "is it worth buying a house".
         return rest[predicate] == "worth" && after.contains(where: isContentWord)
     }
+
+    /// "They told me X is Y", "They say X causes Y": `they` opens the
+    /// question, a reporting verb follows, and the claim has a verb of its own.
+    private static func isGenericThey(at index: Int, in tokens: [String]) -> Bool {
+        guard index == 0, tokens.count > 3, genericReportingVerbs.contains(tokens[1]) else { return false }
+        let claim = tokens[2...].drop(while: { ["me", "us", "that"].contains($0) })
+        return claim.contains(where: isContentWord) && claim.contains(where: reportedClauseVerbs.contains)
+    }
+
+    private static let genericReportingVerbs: Set<String> = [
+        "say", "said", "says", "told", "tell", "claim", "claimed", "reckon", "think", "thought",
+    ]
+
+    private static let reportedClauseVerbs: Set<String> = [
+        "is", "are", "was", "were", "s", "re", "will", "can", "causes", "cause", "makes", "make",
+    ]
 
     /// "the email that Sam sent", "did Sam say that the launch moved": `that`
     /// joins a clause to the words before it instead of pointing back.
@@ -523,6 +566,16 @@ struct FollowUpResolver: Sendable {
     ]
 
     private static let conjunctions: Set<String> = ["and", "but", "or", "because"]
+
+    /// Open the clause after a topic phrase: "Rust ownership: is it …",
+    /// "Tokyo in winter - what is it like".
+    private static let topicClauseOpeners: Set<String> = [
+        "is", "are", "was", "were", "does", "do", "did", "can", "will", "isn", "aren",
+        "what", "how", "why", "where", "when", "who",
+    ]
+
+    /// Join the words of a topic phrase: "Tokyo in winter".
+    private static let topicLinkers: Set<String> = ["in", "of", "for", "on", "at", "with", "the", "a", "an"]
 
     /// After these, a noun is the attribute asked for: "what time", "how many
     /// people".

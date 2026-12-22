@@ -142,8 +142,10 @@ struct EvidenceAcceptancePolicy: Sendable {
     /// Question and source words the title itself holds stay subject words
     /// ("the packing list" → "Packing list", "the lasagna recipe").
     ///
-    /// A question in a general-knowledge form, or a follow-up that changed
-    /// the topic, names a record only when its wording points at a record
+    /// A question without personal wording or a private attribute (whatever
+    /// its form: "Can you tell me what Rust ownership is?" is not caught by
+    /// any opener list), or a follow-up that changed the topic, names a
+    /// record only when its wording points at a record
     /// and not at the topic a note is named after ("What is Rust ownership?"
     /// over a note titled "Rust ownership"): the record is a reminder,
     /// event, contact or conversation; or the question uses a record word
@@ -175,7 +177,11 @@ struct EvidenceAcceptancePolicy: Sendable {
         let shortTitled = Self.shortTitledKinds.contains(top.sourceType)
         guard Set(subject).count >= 2 || shortTitled else { return false }
 
-        let restricted = form.isPublic || (changedTopic && !form.isLocalWording)
+        // Only personal wording or a private attribute ties the question to
+        // the user whatever its form: any other question ("Can you tell me
+        // what Rust ownership is?", "Rust ownership - what is it?") names a
+        // record only under the rules below.
+        let restricted = !form.isLocalWording || changedTopic
         guard restricted else { return true }
         if shortTitled { return true }
         if form.tokens.contains(where: { Self.recordNouns.contains($0) && inTitle($0) }) { return true }
@@ -521,13 +527,22 @@ struct EvidenceAcceptancePolicy: Sendable {
     /// me?" and "Tell me about …" are generic and do not.
     static func isPersonal(_ rawTokens: [String]) -> Bool {
         let tokens = QuestionForm.strippingLeadIns(rawTokens)
-        if tokens.contains(where: possessives.contains) { return true }
+        // "My friend said Kubernetes pods are dead, is that true?": the
+        // possessive only introduces who made a general claim to check.
+        if tokens.indices.contains(where: { possessives.contains(tokens[$0]) && !introducesReportedClaim(possessiveAt: $0, in: tokens) }) {
+            return true
+        }
         for index in tokens.indices {
             let token = tokens[index]
             let previous = index > 0 ? tokens[index - 1] : nil
             let next = index + 1 < tokens.count ? tokens[index + 1] : nil
             switch token {
             case "i", "we":
+                // "I heard sourdough bread is easier to digest, true?": a
+                // general claim to check, not what the user did.
+                if index == 0, let next, hearsayVerbs.contains(next), statesAClaim(after: index + 1, in: tokens) {
+                    continue
+                }
                 if let previous, pastAuxiliaries.contains(previous) { return true }
                 if previous == "am" { return true }
                 // "Are we meeting Riya?", "Were we staying there?"
@@ -584,6 +599,18 @@ struct EvidenceAcceptancePolicy: Sendable {
         let verb = tokens[index - 1]
         // "Remind me what Riya said": recalling the user's own record.
         if verb == "remind" { return true }
+        // "Someone told me Kubernetes pods are deprecated, true?", "A friend
+        // sent me a recipe, is 75 percent hydration too wet?": an indefinite
+        // someone, then a general claim to check. The user is not the point.
+        if hasIndefiniteSubject(before: index - 1, in: tokens), statesAClaim(after: index, in: tokens) {
+            return false
+        }
+        // "When's Dr Mehta seeing me?", "Who's picking me up?": someone is
+        // doing it to the user.
+        if progressiveRecordVerbs.contains(verb), index >= 2,
+           !nonRecordSubjects.contains(tokens[index - 2]), !hasIndefiniteSubject(before: index - 1, in: tokens) {
+            return true
+        }
         // "Did Riya <verb> me", "Has Karan sent me", "Does Karan owe us",
         // "Will Sam call me": someone other than the assistant does it to
         // the user. After "does/will" only a record verb counts ("Will it
@@ -598,6 +625,61 @@ struct EvidenceAcceptancePolicy: Sendable {
         // third-person record verb, never an imperative.
         return pastRecordVerbs.contains(verb)
     }
+
+    /// "My friend said …", "My mom told me …" followed by a general claim
+    /// to check.
+    private static func introducesReportedClaim(possessiveAt index: Int, in tokens: [String]) -> Bool {
+        guard tokens[index] == "my", index + 2 < tokens.count, reportingVerbs.contains(tokens[index + 2]) else {
+            return false
+        }
+        let afterVerb = tokens[index + 2] == "told" || tokens[index + 2] == "tells" ? index + 3 : index + 2
+        guard afterVerb < tokens.count else { return false }
+        return statesAClaim(after: afterVerb, in: tokens)
+    }
+
+    /// "I heard …", "I read …" before a claim.
+    private static let hearsayVerbs: Set<String> = ["heard", "read", "saw", "hear", "think", "thought"]
+
+    private static let reportingVerbs: Set<String> = [
+        "said", "says", "told", "tells", "thinks", "claims", "claimed", "insists", "swears", "reckons",
+    ]
+
+    /// "someone told", "people sent", "a friend sent", "they told".
+    private static func hasIndefiniteSubject(before verbIndex: Int, in tokens: [String]) -> Bool {
+        guard verbIndex >= 1 else { return false }
+        if indefiniteSubjects.contains(tokens[verbIndex - 1]) { return true }
+        return verbIndex >= 2 && ["a", "an", "some"].contains(tokens[verbIndex - 2])
+    }
+
+    /// The words after "me" assert something general to check ("Kubernetes
+    /// pods are deprecated, true?", "sourdough is healthier, is it?") rather
+    /// than ask what was sent or said ("… who was it?").
+    private static func statesAClaim(after index: Int, in tokens: [String]) -> Bool {
+        let rest = tokens[(index + 1)...]
+        guard rest.contains(where: claimVerbs.contains) || rest.last.map(claimTags.contains) == true else { return false }
+        return !rest.contains(where: claimQuestionWords.contains)
+    }
+
+    private static let indefiniteSubjects: Set<String> = [
+        "someone", "somebody", "people", "everyone", "everybody", "anyone", "anybody", "they", "folks",
+    ]
+
+    private static let claimVerbs: Set<String> = [
+        "is", "are", "was", "were", "s", "re", "causes", "cause", "can", "will", "makes", "make",
+        "helps", "works", "has", "have",
+    ]
+
+    private static let claimTags: Set<String> = ["true", "right", "really", "correct", "myth", "fact"]
+
+    private static let claimQuestionWords: Set<String> = [
+        "who", "whom", "whose", "which", "when", "where", "what", "my", "our",
+    ]
+
+    /// "Dr Mehta is seeing me", "Riya is picking us up".
+    private static let progressiveRecordVerbs: Set<String> = [
+        "seeing", "meeting", "calling", "picking", "visiting", "paying", "sending", "emailing",
+        "texting", "messaging", "inviting", "joining", "driving", "collecting", "interviewing",
+    ]
 
     static func mentionsLocalMaterial(_ normalizedText: String) -> Bool {
         let padded = " \(normalizedText) "
@@ -921,7 +1003,7 @@ struct QuestionForm: Sendable {
     }
 
     init(tokens rawTokens: [String], properNouns: [ProperNoun] = []) {
-        let tokens = Self.strippingLeadIns(rawTokens)
+        let tokens = Self.directQuestionOrder(Self.strippingLeadIns(rawTokens))
         self.tokens = tokens
         self.properNouns = properNouns
         isPersonal = EvidenceAcceptancePolicy.isPersonal(tokens)
@@ -971,6 +1053,61 @@ struct QuestionForm: Sendable {
         }
         return Array(rest)
     }
+
+    /// An embedded or trailing definition put back in the order a public
+    /// opener reads: "(Can you tell me / Do you know) what Rust ownership
+    /// is" → "what is Rust ownership", "how Docker images work" → "how does
+    /// Docker images work", "Rust ownership - what is it?" → "what is Rust
+    /// ownership". Any other question is returned unchanged.
+    static func directQuestionOrder(_ tokens: [String]) -> [String] {
+        var tokens = tokens
+        // "Tell me what X is": the request frames an embedded question.
+        if tokens.count > 3, tokens[0] == "tell", tokens[1] == "me", ["what", "who", "how"].contains(tokens[2]) {
+            let embedded = Array(tokens.dropFirst(2))
+            let reordered = directQuestionOrder(embedded)
+            if reordered != embedded { return reordered }
+        }
+        func hasContent(_ words: ArraySlice<String>) -> Bool {
+            words.contains { $0.count > 1 && !FollowUpResolver.functionWords.contains($0) && !FollowUpResolver.speakerWords.contains($0) }
+        }
+        // "what X is", "who X are": the verb closes the embedded question.
+        if tokens.count >= 3, ["what", "who"].contains(tokens[0]), let last = tokens.last, ["is", "are"].contains(last) {
+            let body = tokens[1..<(tokens.count - 1)]
+            if hasContent(body), !body.contains(where: embeddedVerbs.contains) {
+                return [tokens[0], last] + body
+            }
+        }
+        // "how X works".
+        if tokens.count >= 3, tokens[0] == "how", let last = tokens.last, ["work", "works"].contains(last) {
+            let body = tokens[1..<(tokens.count - 1)]
+            if hasContent(body), !body.contains(where: embeddedVerbs.contains) {
+                return ["how", "does"] + body + ["work"]
+            }
+        }
+        // "X - what is it?", "X: how does it work?".
+        for (tail, opener) in trailingDefinitions where tokens.count > tail.count {
+            let split = tokens.count - tail.count
+            guard Array(tokens[split...]) == tail else { continue }
+            let body = tokens[..<split]
+            guard hasContent(body), !body.contains(where: embeddedVerbs.contains) else { continue }
+            tokens = opener + body + (opener.first == "how" ? ["work"] : [])
+            return tokens
+        }
+        return tokens
+    }
+
+    /// Verbs that would make the words before a closing "is" a clause of
+    /// their own ("what time does it start is …").
+    private static let embeddedVerbs: Set<String> = [
+        "is", "are", "was", "were", "s", "re", "do", "does", "did", "has", "have", "had",
+    ]
+
+    private static let trailingDefinitions: [(tail: [String], opener: [String])] = [
+        (["what", "is", "it"], ["what", "is"]), (["what", "s", "it"], ["what", "is"]),
+        (["what", "is", "that"], ["what", "is"]), (["what", "s", "that"], ["what", "is"]),
+        (["what", "are", "they"], ["what", "are"]), (["what", "are", "those"], ["what", "are"]),
+        (["how", "does", "it", "work"], ["how", "does"]), (["how", "do", "they", "work"], ["how", "does"]),
+    ]
 
     private static let leadInWords: Set<String> = [
         "so", "ok", "okay", "hey", "hi", "hello", "please", "um", "uh", "umm", "well", "now",
@@ -1102,6 +1239,19 @@ struct LocalAnchor: Sendable {
             contactAnswer = nil
         }
 
+        // A note named after a topic ("Kubernetes pods", "Rust ownership")
+        // is referred to as a record only when the question asks for
+        // something a record holds: "Is the Aurora launch delayed?", "the
+        // Kubernetes cluster notes", not "Give me the Kubernetes pods
+        // lifecycle" or "How big can the Kubernetes cluster get?".
+        let asksAboutAnEvent = Self.asksAboutAnEvent(form.tokens)
+        func refersToRecord(_ item: RetrievalEvidence, title: Set<String>) -> Bool {
+            if Self.recordTitleKinds.contains(item.sourceType) || asksAboutAnEvent { return true }
+            if !title.isDisjoint(with: Self.titleRecordWords) { return true }
+            return questionWords.subtracting(title).allSatisfy(Self.isRecordFrameWord)
+                || !questionWords.isDisjoint(with: Self.questionRecordWords)
+        }
+
         // "the Aurora launch": the name is in a title, and that chunk matched
         // every term or its title is more than the name ("Aurora launch",
         // not "Kubernetes notes").
@@ -1109,6 +1259,7 @@ struct LocalAnchor: Sendable {
             noun.isDefiniteOrPossessive && zip(evidence, titles).contains { item, title in
                 title.contains(noun.word) && (item.signals.matchedAllTerms
                     || title.subtracting(Self.genericTitleWords).filter { $0.count > 1 }.count >= 2)
+                    && (noun.isActor || refersToRecord(item, title: title))
             }
         }
 
@@ -1135,15 +1286,85 @@ struct LocalAnchor: Sendable {
             // ("the Kubernetes cluster") never names a topic note such as
             // "Kubernetes notes".
             let definiteMatch = definite.intersection(titleWords)
+            // "the plumber" → "Plumber" keeps the one-word rule; a title cut
+            // down to one word ("Kubernetes notes", a note about a topic)
+            // also needs a reference to a record, typed in any case.
+            let oneWordRule = definiteMatch.isDisjoint(with: namedInText)
+                && (title.filter { $0.count > 1 }.count == titleWords.count || refersToRecord(item, title: title))
             let namesByDefinite = !definiteMatch.isEmpty
-                && (titleWords.count >= 2 || definiteMatch.isDisjoint(with: namedInText))
-            return namesByDefinite
-                || (namesByTitle && refersToARecord && titleWords.count >= 2 && !namedInText.isDisjoint(with: titleWords))
-                || wholeTitle
+                && (titleWords.count >= 2 ? refersToRecord(item, title: title) : oneWordRule)
+            let namesByName = namesByTitle && refersToARecord && titleWords.count >= 2
+                && !namedInText.isDisjoint(with: titleWords) && refersToRecord(item, title: title)
+            return namesByDefinite || namesByName || wholeTitle
         }
     }
 
     private static let definiteDeterminers: Set<String> = ["the", "this", "that", "these", "those"]
+
+    /// Something happened or will happen to the thing named: "What did the
+    /// plumber quote?", "When is the plumber coming?", "Has the venue been
+    /// booked?", "Will the offsite move?". The user's own events are local;
+    /// "How big can the Kubernetes cluster get?" asks about no event.
+    static func asksAboutAnEvent(_ tokens: [String]) -> Bool {
+        if tokens.contains(where: eventAuxiliaries.contains) { return true }
+        if tokens.count >= 2, tokens[0] == "when", ["is", "s", "was", "are", "re"].contains(tokens[1]) { return true }
+        // "is the plumber coming", "are we moving".
+        guard let copula = tokens.firstIndex(where: ["is", "s", "are", "re", "am", "was", "were"].contains) else { return false }
+        return tokens[(copula + 1)...].contains { word in
+            word.count > 5 && word.hasSuffix("ing") && !nonEventIngWords.contains(word)
+        }
+    }
+
+    private static let eventAuxiliaries: Set<String> = ["did", "was", "were", "had", "has", "have", "will", "ll"]
+
+    private static let nonEventIngWords: Set<String> = [
+        "nothing", "something", "anything", "everything", "morning", "evening", "string", "strings",
+        "spring", "building", "setting", "settings", "thing", "things", "during", "according",
+        "scheduling", "pricing", "learning", "computing", "programming", "baking", "cooking",
+    ]
+
+    /// Records whose titles name the record, not a topic.
+    private static let recordTitleKinds: Set<String> = [
+        SourceConnectorKind.reminders.rawValue, SourceConnectorKind.calendar.rawValue,
+        SourceConnectorKind.contacts.rawValue, SourceConnectorKind.messages.rawValue,
+    ]
+
+    /// Nouns of a record, asked for in a question: "the Kubernetes cluster
+    /// notes", "the Aurora launch budget". Request verbs ("List the …")
+    /// are left out.
+    private static let questionRecordWords: Set<String> = recordAttributeWords
+        .union(FollowUpResolver.sourceWords)
+        .union([
+            "checklist", "recipe", "reminder", "event", "meeting", "document", "doc", "memo",
+            "appointment", "booking", "invoice", "receipt",
+        ])
+        .subtracting(FollowUpResolver.requestVerbs)
+        .subtracting(recordEventVerbs)
+
+    /// Verbs among the record attribute words: they may frame a title
+    /// ("Aurora launch why it slipped") but are no record noun ("My friend
+    /// said Kubernetes pods are dead").
+    private static let recordEventVerbs: Set<String> = [
+        "delayed", "moved", "cancelled", "canceled", "booked", "paid", "sent", "said", "left",
+        "slipped", "slip", "postponed", "rescheduled", "approved", "signed", "decided", "agreed",
+        "confirmed", "owns", "owned",
+    ]
+
+    /// Words that make a title a record's ("Zephyr budget", "Dentist
+    /// appointment", "Tokyo trip", "Spare key"), not a topic's ("Kubernetes
+    /// pods"). "notes" is not one: "Kubernetes notes" is about a topic.
+    private static let titleRecordWords: Set<String> = questionRecordWords
+        .union([
+            "list", "lists", "plan", "log", "todo",
+            // Events of the user's life.
+            "trip", "flight", "launch", "visit", "party", "wedding", "interview", "dinner", "holiday",
+            "vacation", "offsite", "project", "renewal", "reservation", "birthday", "planning", "visa",
+            "move", "review", "sync", "standup", "call", "order", "delivery", "lease", "contract",
+            // Things the user keeps.
+            "key", "keys", "passport", "wallet", "card", "car", "insurance", "bill", "account",
+            "subscription",
+        ])
+        .subtracting(["notes", "note", "reading", "ideas", "misc", "memo", "draft"])
 
     /// Words around a record's title that ask for something it holds:
     /// "Aurora launch status", "Zephyr budget when", "Q3 plan notes".
@@ -1158,6 +1379,9 @@ struct LocalAnchor: Sendable {
         "owner", "time", "location", "schedule", "agenda", "total", "amount", "balance", "address",
         "number", "details", "summary", "decision", "result", "results", "timeline", "notes",
         "delayed", "moved", "cancelled", "canceled", "booked", "paid", "sent", "said", "left",
+        // Something that happened to the record: "Aurora launch why it slipped".
+        "slipped", "slip", "postponed", "rescheduled", "approved", "signed", "decided", "agreed",
+        "confirmed", "owns", "owned",
     ]
 
     private static let personKinds: Set<String> = [

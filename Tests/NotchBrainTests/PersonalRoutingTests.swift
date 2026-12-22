@@ -411,6 +411,7 @@ struct PersonalRoutingTests {
             + PublicQuestionLeakBarrageTests.topicTitleQuestions
             + PublicQuestionLeakBarrageTests.freshPhrasings
             + PublicQuestionLeakBarrageTests.serviceNameQuestions
+            + PublicQuestionLeakBarrageTests.round4Paraphrases
 
         var leaks = [String]()
         for question in questions {
@@ -419,5 +420,65 @@ struct PersonalRoutingTests {
             if !trace.evidence.isEmpty || fixture.lastPromptText.contains("PRIV-") { leaks.append(question) }
         }
         #expect(leaks.isEmpty, "\(leaks.count) of \(questions.count) leaked: \(leaks)")
+    }
+
+    // MARK: Fix round 4
+
+    @Test("A definition embedded in a request or put after its subject reads as a public opener", arguments: [
+        ("Can you tell me what Rust ownership is?", "what is rust ownership"),
+        ("Could you tell me what Kubernetes pods are?", "what are kubernetes pods"),
+        ("Do you know what sourdough bread is?", "what is sourdough bread"),
+        ("Rust ownership - what is it?", "what is rust ownership"),
+        ("Compound interest: how does it work?", "how does compound interest work"),
+        ("Do you know how Docker images work?", "how does docker images work"),
+    ])
+    func embeddedDefinitionIsPublic(question: String, direct: String) {
+        let form = QuestionForm(question)
+        #expect(form.tokens.joined(separator: " ") == direct)
+        #expect(form.isPublic, "\(question)")
+    }
+
+    @Test("A general claim reported by an indefinite someone is not the user's record", arguments: [
+        "Someone told me Kubernetes pods are deprecated, true?", "People told me sourdough bread is healthier, is it?",
+        "A friend sent me a sourdough bread recipe, is 75 percent hydration too wet?",
+        "My friend said Kubernetes pods are dead, is that true?", "I heard sourdough bread is easier to digest, true?",
+        "They told me sourdough bread is gluten free, really?",
+    ])
+    func reportedClaimIsNotPersonal(question: String) {
+        #expect(!EvidenceAcceptancePolicy.isPersonal(EvidenceAcceptancePolicy.canonicalTokens(question)))
+    }
+
+    @Test("What someone sent or said, or is doing to the user, stays personal", arguments: [
+        "Someone sent me the invoice, who was it?", "Someone emailed me about the lease",
+        "When's Dr Mehta seeing me?", "Who's picking me up?", "Riya told me the venue is booked",
+    ])
+    func recordAboutTheUserStaysPersonal(question: String) {
+        #expect(EvidenceAcceptancePolicy.isPersonal(EvidenceAcceptancePolicy.canonicalTokens(question)))
+    }
+
+    @Test("Records named in these shapes still read their note", arguments: [
+        // The reviewer's two recall regressions.
+        ("When's Dr Mehta seeing me?", "PRIV-DENTIST"), ("Aurora launch why it slipped", "PRIV-AURORA"),
+        ("Where is the spare key?", "PRIV-KEY"), ("When does the flight to Tokyo leave?", "PRIV-TOKYO"),
+        ("When is the Tokyo flight?", "PRIV-TOKYO"), ("Is the spare key under the planter?", "PRIV-KEY"),
+        ("Who's seeing me Thursday?", "PRIV-DENTIST"), ("Is Dr Mehta seeing me on Thursday?", "PRIV-DENTIST"),
+        ("Someone sent me the invoice, who was it?", "PRIV-INVOICE"), ("Who owns the Aurora launch?", "PRIV-AURORA"),
+        ("Do you know what the wifi password is?", "PRIV-WIFI"), ("Can you tell me what the Zephyr budget is?", "PRIV-ZEPHYR"),
+        ("When did the Aurora launch slip?", "PRIV-AURORA"), ("Is the offsite moving to Goa?", "PRIV-OFFSITE"),
+        ("What did the plumber charge?", "PRIV-PLUMBER"), ("Has the venue been booked?", "PRIV-VENUE"),
+        ("Is the Aurora launch on track?", "PRIV-AURORA"), ("Tell me what the lease says about pets", "PRIV-LEASE"),
+        // Fresh personal phrasings without "my" (8 of the 10 written).
+        ("When was the Zephyr budget set?", "PRIV-ZEPHYR"), ("Where did we put the spare key?", "PRIV-KEY"),
+        ("Is the dentist on Thursday?", "PRIV-DENTIST"), ("What time does the Tokyo flight depart?", "PRIV-TOKYO"),
+        ("Has Riya booked the venue?", "PRIV-VENUE"), ("Why was the offsite moved?", "PRIV-OFFSITE"),
+        ("Did the plumber charge 480?", "PRIV-PLUMBER"), ("When's the Japan visa due?", "PRIV-VISA"),
+    ])
+    func recordShapesStillReadTheirNote(question: String, marker: String) async throws {
+        let fixture = try await HybridRetrievalFixture(notes: Self.corpus)
+        defer { fixture.removeTemporaryFiles() }
+
+        try await fixture.ask(question)
+
+        #expect(fixture.lastPromptText.contains(marker), "\(question): \(fixture.traces.last?.gate?.lexicalReason ?? "")")
     }
 }

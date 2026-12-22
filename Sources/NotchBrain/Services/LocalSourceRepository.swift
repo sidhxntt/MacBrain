@@ -1011,7 +1011,9 @@ actor LocalSourceRepository {
         using provider: any InferenceProvider,
         embeddingModel: String,
         limit: Int = PromptBudgetPolicy.standard.maximumEvidenceItems,
-        sourceKinds: Set<SourceConnectorKind>? = nil
+        sourceKinds: Set<SourceConnectorKind>? = nil,
+        focusQuery: String? = nil,
+        reportsCoverage: Bool = false
     ) async -> EvidenceSearchResult {
         let sourceIDs = await eligibleSourceIDs(sourceKinds: sourceKinds)
         guard !sourceIDs.isEmpty else { return .empty }
@@ -1020,7 +1022,13 @@ actor LocalSourceRepository {
                 database: database,
                 provider: provider,
                 embeddingModel: embeddingModel
-            ).search(query, limit: limit, sourceIDs: sourceIDs)) ?? .empty
+            ).search(
+                query,
+                limit: limit,
+                sourceIDs: sourceIDs,
+                focusQuery: focusQuery,
+                reportsCoverage: reportsCoverage
+            )) ?? .empty
         }
 
         let documents = await search(query, limit: max(limit, snapshot.documents.count))
@@ -1054,7 +1062,8 @@ actor LocalSourceRepository {
     func searchLexicalEvidence(
         _ query: String,
         limit: Int = PromptBudgetPolicy.standard.maximumEvidenceItems,
-        sourceKinds: Set<SourceConnectorKind>? = nil
+        sourceKinds: Set<SourceConnectorKind>? = nil,
+        focusQuery: String? = nil
     ) async -> EvidenceSearchResult {
         let sourceIDs = await eligibleSourceIDs(sourceKinds: sourceKinds)
         guard !sourceIDs.isEmpty else { return .empty }
@@ -1062,7 +1071,8 @@ actor LocalSourceRepository {
             return (try? await HybridEvidenceRetriever(database: database).searchLexical(
                 query,
                 limit: limit,
-                sourceIDs: sourceIDs
+                sourceIDs: sourceIDs,
+                focusQuery: focusQuery
             )) ?? .empty
         }
 

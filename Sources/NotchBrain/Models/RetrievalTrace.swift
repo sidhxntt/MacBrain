@@ -80,6 +80,9 @@ struct RetrievalTrace: Equatable, Sendable {
     let answer: String
     /// Evidence whose citation ID appears in `answer`, in evidence order.
     let citations: [RetrievalTraceEvidence]
+    /// Why the relevance gate let local evidence in or kept it out, with the
+    /// raw scores it judged (no text). `nil` when no retrieval stage ran.
+    let gate: RetrievalGateTrace?
 
     /// - Parameters:
     ///   - rankedCandidates: `nil` when no retrieval stage ran.
@@ -95,9 +98,11 @@ struct RetrievalTrace: Equatable, Sendable {
         evidence: [RetrievalEvidence],
         documents: [RetrievalTraceEvidence] = [],
         semanticSearch: VectorSearchSummary? = nil,
+        gate: RetrievalGateTrace? = nil,
         terminal: String,
         answer: String
     ) {
+        self.gate = gate
         self.plan = plan
         self.route = route
         self.retrievalRan = rankedCandidates != nil
@@ -138,6 +143,8 @@ struct RetrievalTraceRecorder: Sendable {
     var semanticSearch: VectorSearchSummary?
     /// Chunks the previous answer cited, loaded for a follow-up.
     var carriedOver: [RetrievalTraceItem] = []
+    /// The relevance gate's decision; `nil` until a retrieval stage has run.
+    var gate: RetrievalGateTrace?
 
     func emit(
         terminal: String,
@@ -154,8 +161,35 @@ struct RetrievalTraceRecorder: Sendable {
             evidence: evidence,
             documents: documents(),
             semanticSearch: semanticSearch,
+            gate: gate,
             terminal: terminal,
             answer: answer
         ))
     }
+}
+
+/// The relevance gate's inputs and outcome for one question, scores and fixed
+/// reason strings only, so the eval can re-tune the thresholds
+/// (`RetrievalConfiguration`) from real questions.
+struct RetrievalGateTrace: Equatable, Sendable {
+    var lexicalAccepted = false
+    var lexicalReason = ""
+    /// The question may be accepted by meaning (personal or source-scoped).
+    var allowsSemantic = false
+    /// `nil` when the semantic step did not have to decide (keyword evidence
+    /// was accepted) or did not run.
+    var semanticAccepted: Bool?
+    var semanticReason: String?
+    /// Raw keyword score of the top keyword candidate, on `lexicalScorer`'s
+    /// scale.
+    var topLexicalScore: Double?
+    var lexicalScorer: LexicalScorer?
+    /// Best share of the question's terms one keyword candidate matched.
+    var topLexicalCoverage: Double?
+    /// Best raw cosine of the semantic step; `nil` when it did not run.
+    var topCosine: Double?
+    var semanticCoverageIncomplete = false
+    /// A "what about …" follow-up whose new words no evidence tied to the
+    /// conversation, so it was treated as a new question.
+    var topicTieFailed = false
 }

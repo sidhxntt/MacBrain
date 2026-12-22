@@ -13,7 +13,7 @@ struct LocalQueryPlanner: Sendable {
         }
 
         let normalized = SourceVocabulary.normalize(prompt)
-        if Self.casualPrompts.contains(normalized.text) {
+        if Self.casualPrompts.contains(normalized.text) || Self.isAcknowledgement(prompt, normalized) {
             return .casual
         }
         if let systemPlan = systemPlan(for: normalized) {
@@ -31,6 +31,9 @@ struct LocalQueryPlanner: Sendable {
             return .connector(operation, scope: scope)
         }
         let isPublicConcept = isPublicSourceConcept(normalized)
+        // A general-knowledge form that named a source ("What is Apple Mail?")
+        // had its scope cleared on purpose; it never gets one back.
+        let clearedNamedSource = isPublicConcept && scope != nil
         if isPublicConcept {
             scope = nil
         }
@@ -40,9 +43,10 @@ struct LocalQueryPlanner: Sendable {
 
         // A follow-up that names no source keeps the source of the question it
         // continues: "when did she send it?" after a question about my mail
-        // still searches mail only. A question in a general-knowledge form had
-        // its scope cleared on purpose above and never gets one back.
-        if scope == nil, !isPublicConcept,
+        // still searches mail only, and so do "What is it?" and "How does it
+        // work?", which only point back. A general-knowledge question is not
+        // a follow-up at all (`FollowUpResolver`), so it inherits nothing.
+        if scope == nil, !clearedNamedSource,
            let followUp = followUp(prompt: prompt, conversation: conversation) {
             let vocabulary = SourceVocabulary(records: records)
             scope = followUp.earlierQuestions.reversed().lazy
@@ -191,7 +195,8 @@ struct LocalQueryPlanner: Sendable {
     private func isPublicSourceConcept(_ prompt: NormalizedSourcePrompt) -> Bool {
         let publicPrefix = [
             "what is ", "what are ", "who is ", "who are ", "how does", "how do",
-            "explain", "define", "teach me", "write code"
+            "explain", "define", "teach me", "write code",
+            "what s ", "whats ", "what re ", "who s ", "why is ", "why are ", "why does ", "why do ",
         ].contains { prompt.text.hasPrefix($0) }
         guard publicPrefix else { return false }
         return !prompt.containsAnyPhrase([
@@ -199,6 +204,28 @@ struct LocalQueryPlanner: Sendable {
             "this folder", "search", "find", "according to"
         ])
     }
+
+    /// "That's great, thanks", "Perfect, thank you so much": thanks and
+    /// praise with nothing to look up. A question mark keeps it a question.
+    private static func isAcknowledgement(_ prompt: String, _ normalized: NormalizedSourcePrompt) -> Bool {
+        guard !prompt.contains("?"), !normalized.tokens.isEmpty,
+              normalized.tokens.count <= 8,
+              normalized.tokens.contains(where: acknowledgementWords.contains) else { return false }
+        return normalized.tokens.allSatisfy { acknowledgementWords.contains($0) || acknowledgementFillers.contains($0) }
+    }
+
+    private static let acknowledgementWords: Set<String> = [
+        "thanks", "thank", "thx", "ty", "great", "perfect", "awesome", "cool", "nice",
+        "excellent", "brilliant", "wonderful", "lovely", "fantastic", "amazing", "helpful",
+        "appreciate", "appreciated", "cheers", "ok", "okay", "alright", "sounds", "makes",
+        "sense", "understood", "noted", "superb", "neat",
+    ]
+
+    private static let acknowledgementFillers: Set<String> = [
+        "that", "this", "it", "s", "is", "was", "you", "so", "very", "much", "really",
+        "a", "lot", "good", "got", "for", "the", "help", "all", "just", "oh", "wow", "and",
+        "super", "too", "again", "i", "me", "great", "helps", "helped",
+    ]
 
     private static let casualPrompts: Set<String> = [
         "hello", "hi", "hey", "what s up", "how are you", "how s it going",

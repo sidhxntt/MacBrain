@@ -10,6 +10,15 @@ struct FollowUpContext: Equatable, Sendable {
     let retrievalQuery: String
     /// Index chunks the previous answer cited, in citation order.
     let citedChunkIDs: [UUID]
+    /// Content words of the new question that none of the earlier questions
+    /// used (not request verbs, time words or source names): what this
+    /// question adds. "What about the bathroom?" adds `bathroom`.
+    var newContentTerms: [String] = []
+    /// "What about <something new>?": the question may change the topic, so
+    /// its new words must be tied to the conversation by evidence before the
+    /// earlier questions and cited chunks are used
+    /// (`EvidenceAcceptancePolicy.tiesNewTopic`).
+    var shiftsTopic = false
 }
 
 /// Decides whether a question continues the previous source-grounded answer
@@ -73,11 +82,37 @@ struct FollowUpResolver: Sendable {
         earlier.reverse()
 
         let query = earlier.map { String($0.prefix(Self.maximumEarlierQuestionCharacters)) } + [question]
+        let newTerms = newContentTerms(of: question, after: chain)
         return FollowUpContext(
             earlierQuestions: earlier,
             retrievalQuery: query.joined(separator: "\n"),
-            citedChunkIDs: previousAnswer.groundingChunkIDs
+            citedChunkIDs: previousAnswer.groundingChunkIDs,
+            newContentTerms: newTerms,
+            shiftsTopic: !newTerms.isEmpty && opensWithTopicShift(question)
+                && SourceVocabulary().scope(in: question) == nil
         )
+    }
+
+    /// Content words of `question` that the earlier questions did not use.
+    func newContentTerms(of question: String, after earlierQuestions: [String]) -> [String] {
+        let earlier = Set(earlierQuestions.flatMap { SourceVocabulary.normalize($0).tokens })
+        var seen = Set<String>()
+        return SourceVocabulary.normalize(question).tokens.filter { token in
+            Self.isContentWord(token)
+                && !earlier.contains(token)
+                && !Self.requestVerbs.contains(token)
+                && !Self.leadIns.contains(token)
+                && !Self.timeWords.contains(token)
+                && !Self.sourceWords.contains(token)
+                && seen.insert(token).inserted
+        }
+    }
+
+    /// "What about …", "How about …".
+    private func opensWithTopicShift(_ question: String) -> Bool {
+        let tokens = SourceVocabulary.normalize(question).tokens.drop(while: Self.leadIns.contains)
+        let text = tokens.joined(separator: " ")
+        return Self.topicShiftOpeners.contains { text.hasPrefix($0 + " ") }
     }
 
     /// Whether `question` reads as a continuation, judged by its wording alone.
@@ -171,6 +206,22 @@ struct FollowUpResolver: Sendable {
             let free = (bodyStart..<tokens.count).filter(isFreeContentWord)
             if free.isEmpty { return false }
 
+            // "Explain that in simpler terms": a request about the thing just
+            // shown, whatever else it says.
+            if FollowUpResolver.requestOpeners.contains(opener),
+               references.contains(bodyStart),
+               FollowUpResolver.demonstratives.contains(tokens[bodyStart]) {
+                return false
+            }
+            // "How do I contact him?", "Who is she meeting on Friday?", "What
+            // are they charging?": a person the question does not introduce.
+            // A plural with more to say is generic: "How do they make cheese?".
+            if let person = references.first(where: { FollowUpResolver.personalPronouns.contains(tokens[$0]) }),
+               !namesItsOwnAntecedent(before: person) {
+                let isPlural = FollowUpResolver.pluralPronouns.contains(tokens[person])
+                if !isPlural || free.count <= 1 { return false }
+            }
+
             // "How does it work?", "What is it called?": one closing word
             // about a single thing the question points back to.
             let subject = tokens[bodyStart]
@@ -239,6 +290,21 @@ struct FollowUpResolver: Sendable {
         }
     }
 
+    /// "Is it safe to eat raw eggs?", "Does it rain a lot in Seattle?", "How
+    /// much does it cost to rent a car?": the question opens on an `it` that
+    /// stands for nothing or for the clause that follows, a general-knowledge
+    /// frame (`EvidenceAcceptancePolicy.isPublicKnowledgeForm`).
+    static func opensWithDummyIt(_ tokens: [String]) -> Bool {
+        guard let index = tokens.prefix(4).firstIndex(of: "it"), index > 0,
+              tokens[..<index].allSatisfy(dummyItOpeners.contains) else { return false }
+        return isDummyIt(at: index, in: tokens)
+    }
+
+    private static let dummyItOpeners: Set<String> = [
+        "is", "does", "will", "would", "can", "could", "should", "was",
+        "how", "long", "much", "why", "what", "when", "where",
+    ]
+
     /// True when the word at `index` refers to something outside the question.
     private static func pointsBack(at index: Int, in tokens: [String]) -> Bool {
         let previous = index > 0 ? tokens[index - 1] : nil
@@ -279,11 +345,22 @@ struct FollowUpResolver: Sendable {
            rest[..<weather].allSatisfy(weatherLinkers.contains) {
             return true
         }
+        // "is it cold in Oslo", "why does it get dark early in winter".
         if let temperature = rest.prefix(3).firstIndex(where: temperatureWords.contains),
            rest[..<temperature].allSatisfy(weatherLinkers.contains),
-           temperature + 1 < rest.count,
-           weatherSettings.contains(rest[temperature + 1]) {
+           rest[(temperature + 1)...].prefix(3).contains(where: weatherSettings.contains) {
             return true
+        }
+        // "why is it called Kubernetes": `it` is the name that follows.
+        if let naming = rest.prefix(2).firstIndex(where: namingWords.contains),
+           rest[..<naming].allSatisfy(predicateLinkers.contains),
+           rest[(naming + 1)...].contains(where: isContentWord) {
+            return true
+        }
+        // "is it worth it to learn Rust": the second `it` is the clause too.
+        if index > 0, tokens[index - 1] == "worth",
+           let infinitive = rest.prefix(2).firstIndex(of: "to"), infinitive + 2 < rest.count {
+            return rest[(infinitive + 2)...].contains(where: isContentWord)
         }
 
         guard let predicate = rest.prefix(3).firstIndex(where: { !predicateLinkers.contains($0) }),
@@ -425,6 +502,43 @@ struct FollowUpResolver: Sendable {
 
     private static let weatherSettings: Set<String> = [
         "in", "outside", "today", "tomorrow", "tonight", "now", "during", "at",
+        "winter", "summer", "night", "evening", "morning",
+    ]
+
+    /// `it` before these stands for the name that follows.
+    private static let namingWords: Set<String> = ["called", "named", "spelled", "pronounced"]
+
+    /// General-knowledge openers that ask the assistant to do something.
+    private static let requestOpeners: Set<String> = ["explain", "define", "translate", "write", "teach me"]
+
+    private static let demonstratives: Set<String> = ["that", "this", "those", "these"]
+
+    /// Pronouns that stand for people.
+    private static let personalPronouns: Set<String> = [
+        "he", "him", "his", "she", "her", "hers", "they", "them", "their", "theirs",
+    ]
+
+    /// Often generic ("how do they make cheese").
+    private static let pluralPronouns: Set<String> = ["they", "them", "their", "theirs"]
+
+    /// Openers that may move to a new topic.
+    private static let topicShiftOpeners = ["what about", "how about"]
+
+    /// Dates and times: they narrow a topic, they do not change it.
+    private static let timeWords: Set<String> = [
+        "today", "tomorrow", "tonight", "yesterday", "week", "weekend", "month", "year",
+        "morning", "afternoon", "evening", "night", "next", "last", "earlier", "later",
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        "january", "february", "march", "april", "june", "july", "august", "september",
+        "october", "november", "december", "time", "date", "day",
+    ]
+
+    /// Names of sources; a question that names one switches source, not topic.
+    private static let sourceWords: Set<String> = [
+        "notes", "note", "mail", "email", "emails", "inbox", "calendar", "reminders",
+        "reminder", "contacts", "contact", "messages", "message", "photos", "books",
+        "files", "file", "folder", "documents", "repo", "repository", "browser",
+        "bookmarks", "history",
     ]
 
     /// May stand between `it` and a weather word.

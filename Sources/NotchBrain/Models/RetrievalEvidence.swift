@@ -12,11 +12,17 @@ struct RetrievalEvidence: Codable, Equatable, Identifiable, Sendable {
     let startOffset: Int
     let endOffset: Int
     let pageNumber: Int?
+    /// The fused rank score (reciprocal rank fusion) the evidence was
+    /// ordered by. Only comparable within one result.
     let score: Double
     let sourceURL: URL?
     /// The record's metadata as its connector stored it (sender, dates,
     /// location, …). `EvidencePromptFormatter` picks what the model is shown.
     let metadata: [String: String]
+    /// The raw scores behind `score`, kept for the relevance gate, the
+    /// confidence flag and the trace. `nil` when that search did not find
+    /// this chunk (or did not run).
+    var signals: RetrievalSignals = .none
 
     init(
         citationID: String,
@@ -31,7 +37,8 @@ struct RetrievalEvidence: Codable, Equatable, Identifiable, Sendable {
         pageNumber: Int?,
         score: Double,
         sourceURL: URL? = nil,
-        metadata: [String: String] = [:]
+        metadata: [String: String] = [:],
+        signals: RetrievalSignals = .none
     ) {
         self.citationID = citationID
         self.chunkID = chunkID
@@ -46,7 +53,29 @@ struct RetrievalEvidence: Codable, Equatable, Identifiable, Sendable {
         self.score = score
         self.sourceURL = sourceURL
         self.metadata = metadata
+        self.signals = signals
     }
+}
+
+extension LexicalScorer: Codable {}
+
+/// The raw relevance scores of one retrieved chunk. Scores from different
+/// searches are on different scales and are never added together; fusion
+/// uses ranks only (`HybridEvidenceRetriever`).
+struct RetrievalSignals: Codable, Equatable, Sendable {
+    /// The keyword score (`LexicalChunkMatch.bm25`, on `lexicalScorer`'s
+    /// scale), or `nil` when keyword search did not find the chunk.
+    var lexicalScore: Double?
+    var lexicalScorer: LexicalScorer?
+    /// Distinct query terms the chunk matched over the query's significant
+    /// terms (0...1). `nil` when unknown (the `bm25()` fallback).
+    var lexicalCoverage: Double?
+    var matchedAllTerms = false
+    /// Raw cosine similarity to the question (-1...1), or `nil` when vector
+    /// search did not return the chunk.
+    var cosineSimilarity: Double?
+
+    static let none = RetrievalSignals()
 }
 
 struct EvidenceSearchResult: Equatable, Sendable {
@@ -59,6 +88,14 @@ struct EvidenceSearchResult: Equatable, Sendable {
     /// What the semantic (vector) step covered, counts only; `nil` when no
     /// semantic step ran for this result.
     var semanticSearch: VectorSearchSummary?
+    /// The best raw cosine the semantic step found in scope, before any
+    /// floor; `nil` when no semantic step ran or it matched nothing.
+    var topCosine: Double?
+    /// True when the semantic step could not see every chunk in scope: it
+    /// failed, sources were still loading or over the memory cap, or some
+    /// in-scope chunks have no vector yet (`EmbeddingCoverage`). Without a
+    /// semantic match this means "not known", never "nothing relevant".
+    var semanticCoverageIncomplete = false
 
     static let empty = Self(evidence: [], isLowConfidence: true)
 
@@ -114,13 +151,11 @@ struct EvidenceSearchResult: Equatable, Sendable {
             for key in keys { perDocument[key, default: 0] += 1 }
             return true
         }
-        return EvidenceSearchResult(
+        return replacing(
             evidence: capped.enumerated().map { index, item in
                 item.renumbered(as: "S\(index + 1)")
             },
-            isLowConfidence: evidence.isEmpty || isLowConfidence,
-            rankedCandidates: rankedCandidates,
-            semanticSearch: semanticSearch
+            isLowConfidence: evidence.isEmpty || isLowConfidence
         )
     }
 
@@ -150,24 +185,28 @@ struct EvidenceSearchResult: Equatable, Sendable {
             }
         }
         guard kept != evidence else { return self }
-        return EvidenceSearchResult(
-            evidence: kept,
-            isLowConfidence: isLowConfidence,
-            rankedCandidates: rankedCandidates,
-            semanticSearch: semanticSearch
-        )
+        return replacing(evidence: kept)
     }
 
     /// Only the items of `kept`, which must be items of this result, in the
     /// order given. Citation IDs, confidence and candidates are unchanged.
     func keeping(_ kept: [RetrievalEvidence]) -> EvidenceSearchResult {
         guard kept != evidence else { return self }
-        return EvidenceSearchResult(
-            evidence: kept,
-            isLowConfidence: isLowConfidence,
+        return replacing(evidence: kept)
+    }
+
+    /// This result with other evidence (and confidence); every other field,
+    /// candidates and semantic coverage included, is kept.
+    func replacing(evidence: [RetrievalEvidence], isLowConfidence: Bool? = nil) -> EvidenceSearchResult {
+        var result = EvidenceSearchResult(
+            evidence: evidence,
+            isLowConfidence: isLowConfidence ?? self.isLowConfidence,
             rankedCandidates: rankedCandidates,
             semanticSearch: semanticSearch
         )
+        result.topCosine = topCosine
+        result.semanticCoverageIncomplete = semanticCoverageIncomplete
+        return result
     }
 
     /// The document `item` belongs to, or the chunk itself when the result
@@ -203,7 +242,8 @@ private extension RetrievalEvidence {
             pageNumber: pageNumber,
             score: score,
             sourceURL: sourceURL,
-            metadata: metadata
+            metadata: metadata,
+            signals: signals
         )
     }
 }
@@ -216,20 +256,65 @@ struct RetrievalConfiguration: Sendable, Equatable {
     /// Chunks one document may contribute, so a long document cannot fill the
     /// result while any number of documents of one connected source can appear.
     var maximumEvidencePerDocument: Int
-    var lowConfidenceThreshold: Double
+    /// `k` of reciprocal rank fusion: a candidate scores `1 / (k + rank)` in
+    /// every list that ranks it. 60 is the usual value (Cormack et al. 2009).
+    var fusionRankConstant: Double
+    /// A vector match below this cosine is not a candidate at all: nearest
+    /// neighbours always exist, and this keeps the plainly unrelated ones out
+    /// of the fused list.
+    var semanticCandidateFloor: Double
+    /// The top cosine at which meaning alone may activate local evidence for
+    /// a personal or source-scoped question (`EvidenceAcceptancePolicy`).
+    var semanticAcceptanceThreshold: Double
+    /// Evidence is "sufficient" (not low confidence) when a selected chunk
+    /// reaches this cosine, or when keyword search matched it strongly
+    /// (`confidentLexicalCoverage`).
+    var confidentSemanticSimilarity: Double
+    /// Share of the question's significant terms one chunk must match for a
+    /// keyword hit to count as strong; a chunk that matched every term always
+    /// counts.
+    var confidentLexicalCoverage: Double
+    /// Share of the shorter chunk's word 5-grams found in an already selected
+    /// chunk of another document at which the chunk is a near duplicate (a
+    /// quoted mail thread) and gives its slot away.
+    var nearDuplicateContainment: Double
+    /// Graph expansion adds chunks that share any entity with a candidate,
+    /// unordered (handoff 6.6). Off until the eval shows it helps.
+    var graphExpansionEnabled: Bool
 
     /// Chunks one document may contribute by default.
     static let standardMaximumEvidencePerDocument = 2
 
+    /// Thresholds are starting points derived from the synthetic fixtures in
+    /// `HybridRelevanceGateTests` (cosines: same fact 0.82, paraphrase 0.70,
+    /// same broad topic 0.50, unrelated 0.15). Acceptance (0.60) sits between
+    /// paraphrase and broad topic; the candidate floor (0.45) just below broad
+    /// topic; "confident" (0.72) just above paraphrase. They are to be
+    /// re-tuned from the real-data eval, which records the top cosine per
+    /// question (`RetrievalGateTrace`).
     init(
         candidateLimit: Int = 16,
         contextCharacterBudget: Int = PromptBudgetPolicy.standard.maximumEvidenceCharacters,
         maximumEvidencePerDocument: Int = Self.standardMaximumEvidencePerDocument,
-        lowConfidenceThreshold: Double = 0.35
+        fusionRankConstant: Double = 60,
+        semanticCandidateFloor: Double = 0.45,
+        semanticAcceptanceThreshold: Double = 0.60,
+        confidentSemanticSimilarity: Double = 0.72,
+        confidentLexicalCoverage: Double = 0.6,
+        nearDuplicateContainment: Double = 0.8,
+        graphExpansionEnabled: Bool = false
     ) {
         self.candidateLimit = candidateLimit
         self.contextCharacterBudget = contextCharacterBudget
         self.maximumEvidencePerDocument = maximumEvidencePerDocument
-        self.lowConfidenceThreshold = lowConfidenceThreshold
+        self.fusionRankConstant = fusionRankConstant
+        self.semanticCandidateFloor = semanticCandidateFloor
+        self.semanticAcceptanceThreshold = semanticAcceptanceThreshold
+        self.confidentSemanticSimilarity = confidentSemanticSimilarity
+        self.confidentLexicalCoverage = confidentLexicalCoverage
+        self.nearDuplicateContainment = nearDuplicateContainment
+        self.graphExpansionEnabled = graphExpansionEnabled
     }
+
+    static let standard = RetrievalConfiguration()
 }

@@ -159,13 +159,27 @@ struct LocalQueryPlannerTests {
                 == .evidenceSearch(scope: nil),
             "A self-contained question does not inherit a source."
         )
-        for general in ["What is it?", "What is Kubernetes and how does it work?", "How does it work?"] {
+        for general in ["What is Kubernetes and how does it work?", "What's Kubernetes?", "Why is the sky blue?"] {
             #expect(
                 planner.plan(prompt: general, records: [], conversation: conversation)
                     == .evidenceSearch(scope: nil),
-                "A general-knowledge form never gets a source back: \(general)"
+                "A general-knowledge question never gets a source back: \(general)"
             )
         }
+        // A general-knowledge form that only points back is a follow-up and
+        // stays in the previous question's source.
+        for pointer in ["What is it?", "How does it work?"] {
+            #expect(
+                planner.plan(prompt: pointer, records: [], conversation: conversation)
+                    == .evidenceSearch(scope: [.appleMail]),
+                "A pure back-reference inherits the source: \(pointer)"
+            )
+        }
+        #expect(
+            planner.plan(prompt: "What is Apple Mail?", records: [], conversation: conversation)
+                == .evidenceSearch(scope: nil),
+            "A general-knowledge form that named a source keeps it cleared."
+        )
     }
 
     @Test

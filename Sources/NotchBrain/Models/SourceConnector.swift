@@ -126,6 +126,20 @@ enum SourceConnectorKind: String, Codable, CaseIterable, Identifiable, Sendable 
         }
     }
 
+    /// Kinds that hold an archive of many long, alike records (a mailbox, a
+    /// folder of files, a repository, years of browser history). At scale
+    /// their chunks outnumber and out-score a small source's on any
+    /// question, so evidence holds only a share of them while records of
+    /// other kinds compete (`RetrievalConfiguration.bulkEvidenceShare`).
+    var holdsBulkArchive: Bool {
+        switch self {
+        case .appleMail, .folder, .gitRepository, .browserProfile:
+            true
+        default:
+            false
+        }
+    }
+
     var displayName: String {
         switch self {
         case .appleNotes: "Apple Notes"

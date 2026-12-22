@@ -228,34 +228,10 @@ actor HybridEvidenceRetriever {
 
     private func makeResult(from fusion: Fusion, limit: Int) -> EvidenceSearchResult {
         let ranked = fusion.ranked
-        var selected = [Candidate]()
-        var represented = [(documentID: UUID, shingles: Set<Int>)]()
-        for candidate in ranked where selected.count < limit {
-            // The cap is per document, not per connected source: one
-            // mailbox or notes account may fill every slot, one long
-            // document may not.
-            guard selected.filter({ $0.chunk.documentID == candidate.chunk.documentID }).count < configuration.maximumEvidencePerDocument else { continue }
-            guard !selected.contains(where: { $0.chunk.documentID == candidate.chunk.documentID && abs($0.chunk.startOffset - candidate.chunk.startOffset) < 160 }) else { continue }
-            // Chunks are passed whole. One that does not fit the budget
-            // left is skipped in favour of a lower-ranked one that does.
-            let currentCharacters = selected.reduce(0) { $0 + excerpt(of: $1.chunk).count }
-            guard currentCharacters + excerpt(of: candidate.chunk).count <= configuration.contextCharacterBudget else { continue }
-            // A quoted mail thread repeats the message it answers: the copy
-            // in another document gives its slot to something new.
-            // A copy of a copy is a copy too: dropped duplicates stay on the
-            // list the next candidates are compared with.
-            // Whichever copy ranks first: a reply that quotes a chosen
-            // message is a copy too when the quote is most of it.
-            let own = Self.shingles(of: candidate.chunk.text)
-            let isDuplicate = represented.contains { other in
-                other.documentID != candidate.chunk.documentID
-                    && (Self.isContained(own, in: other.shingles, threshold: configuration.nearDuplicateContainment)
-                        || Self.quotesMostly(own, other.shingles, threshold: configuration.nearDuplicateContainment))
-            }
-            represented.append((candidate.chunk.documentID, own))
-            guard !isDuplicate else { continue }
-            selected.append(candidate)
-        }
+        let selected = select(
+            from: Self.leadingWithStrongestChunk(ranked, configuration: configuration),
+            limit: limit
+        )
 
         let evidence = selected.enumerated().map { index, candidate in
             makeEvidence(candidate, citationID: "S\(index + 1)")
@@ -273,6 +249,166 @@ actor HybridEvidenceRetriever {
             isLowConfidence: evidence.isEmpty || !isConfident,
             rankedCandidates: ranked.map(traceItem)
         )
+    }
+
+    /// Up to `limit` of `ordered`, kept in their order.
+    ///
+    /// The cap is per document, not per connected source: one mailbox or
+    /// notes account may fill every slot, one long document may not. Chunks
+    /// are passed whole; one that does not fit the budget left is skipped in
+    /// favour of a lower-ranked one that does.
+    ///
+    /// Bulk chunks (`RetrievalConfiguration.bulkSourceKinds`) keep
+    /// `bulkEvidenceShare` of the slots while competitive chunks of other
+    /// kinds are waiting further down: in a large index thousands of long
+    /// mails and files outrank the one note that answers, and the model
+    /// cites whatever comes first. The next bulk chunk waits as long as
+    /// taking it would leave too few slots for them; slots they cannot take
+    /// (budget, duplicates, per-document cap) go back to the waiting bulk
+    /// chunks in rank order. With nothing competitive waiting, nothing is
+    /// held back.
+    private func select(from ordered: [Candidate], limit: Int) -> [Candidate] {
+        guard limit > 0 else { return [] }
+        let bulkShare = max(1, Int((Double(limit) * configuration.bulkEvidenceShare).rounded(.up)))
+        let competitive = ordered.indices.filter { !isBulk(ordered[$0]) && isCompetitive(ordered[$0]) }
+        var selected = [(position: Int, candidate: Candidate)]()
+        var represented = [(documentID: UUID, shingles: Set<Int>)]()
+        var characters = 0
+        var waiting = [Int]()
+
+        func fits(_ candidate: Candidate) -> Bool {
+            let sameDocument = selected.filter { $0.candidate.chunk.documentID == candidate.chunk.documentID }
+            guard sameDocument.count < configuration.maximumEvidencePerDocument,
+                  !sameDocument.contains(where: { abs($0.candidate.chunk.startOffset - candidate.chunk.startOffset) < 160 })
+            else { return false }
+            return characters + excerpt(of: candidate.chunk).count <= configuration.contextCharacterBudget
+        }
+        // A quoted mail thread repeats the message it answers: the copy in
+        // another document gives its slot to something new. A copy of a copy
+        // is a copy too: dropped duplicates stay on the list the next
+        // candidates are compared with. Whichever copy ranks first: a reply
+        // that quotes a chosen message is a copy too when the quote is most
+        // of it.
+        func isDuplicate(_ candidate: Candidate, shingles own: Set<Int>) -> Bool {
+            represented.contains { other in
+                other.documentID != candidate.chunk.documentID
+                    && (Self.isContained(own, in: other.shingles, threshold: configuration.nearDuplicateContainment)
+                        || Self.quotesMostly(own, other.shingles, threshold: configuration.nearDuplicateContainment))
+            }
+        }
+        // Competitive chunks after `position` that could still be taken.
+        func competitiveWaiting(after position: Int) -> Int {
+            var perDocument = [UUID: Int]()
+            for item in selected { perDocument[item.candidate.chunk.documentID, default: 0] += 1 }
+            var count = 0
+            for index in competitive where index > position {
+                let documentID = ordered[index].chunk.documentID
+                guard perDocument[documentID, default: 0] < configuration.maximumEvidencePerDocument else { continue }
+                perDocument[documentID, default: 0] += 1
+                count += 1
+            }
+            return count
+        }
+        func take(_ position: Int, shingles own: Set<Int>) {
+            let candidate = ordered[position]
+            represented.append((candidate.chunk.documentID, own))
+            selected.append((position, candidate))
+            characters += excerpt(of: candidate.chunk).count
+        }
+
+        for (position, candidate) in ordered.enumerated() where selected.count < limit {
+            guard fits(candidate) else { continue }
+            let own = Self.shingles(of: candidate.chunk.text)
+            guard !isDuplicate(candidate, shingles: own) else {
+                represented.append((candidate.chunk.documentID, own))
+                continue
+            }
+            if isBulk(candidate),
+               selected.count(where: { isBulk($0.candidate) }) >= bulkShare,
+               selected.count + 1 + competitiveWaiting(after: position) > limit {
+                waiting.append(position)
+                continue
+            }
+            take(position, shingles: own)
+        }
+        for position in waiting where selected.count < limit {
+            let candidate = ordered[position]
+            guard fits(candidate) else { continue }
+            let own = Self.shingles(of: candidate.chunk.text)
+            guard !isDuplicate(candidate, shingles: own) else {
+                represented.append((candidate.chunk.documentID, own))
+                continue
+            }
+            take(position, shingles: own)
+        }
+        return selected.sorted { $0.position < $1.position }.map(\.candidate)
+    }
+
+    private func isBulk(_ candidate: Candidate) -> Bool {
+        configuration.bulkSourceKinds.contains(candidate.source.kind)
+    }
+
+    /// The candidate matches the question in its own right, on a raw score
+    /// rather than its fused rank: every keyword, most of them, or a cosine
+    /// at which meaning alone may answer (`semanticAcceptanceThreshold`).
+    private func isCompetitive(_ candidate: Candidate) -> Bool {
+        let signals = candidate.signals
+        return signals.matchedAllTerms
+            || (signals.lexicalCoverage ?? 0) >= configuration.confidentLexicalCoverage
+            || (signals.cosineSimilarity ?? -1) >= configuration.semanticAcceptanceThreshold
+    }
+
+    /// `ranked` with each document's chunks reassigned to the places its
+    /// chunks hold, strongest raw match first. A document keeps the places
+    /// fusion gave it; only which of its chunks fills the first one changes.
+    ///
+    /// Fused rank adds lists up: a chunk that sits weakly in both (one rare
+    /// keyword, a middling cosine) outranks, in its own document, the chunk
+    /// only meaning found but found closest, and often only the document's
+    /// first place is inside the slots.
+    /// Strength: every keyword matched, then a confident keyword coverage
+    /// or cosine (`confidentLexicalCoverage`, `confidentSemanticSimilarity`),
+    /// then neither. Among confident chunks the higher coverage, then the
+    /// higher cosine leads; otherwise fused order stands.
+    private static func leadingWithStrongestChunk(
+        _ ranked: [Candidate],
+        configuration: RetrievalConfiguration
+    ) -> [Candidate] {
+        func strength(_ signals: RetrievalSignals) -> Int {
+            if signals.matchedAllTerms { return 2 }
+            if (signals.lexicalCoverage ?? 0) >= configuration.confidentLexicalCoverage
+                || (signals.cosineSimilarity ?? -1) >= configuration.confidentSemanticSimilarity {
+                return 1
+            }
+            return 0
+        }
+        var positions = [UUID: [Int]]()
+        for (position, candidate) in ranked.enumerated() {
+            positions[candidate.chunk.documentID, default: []].append(position)
+        }
+        var result = ranked
+        for places in positions.values where places.count > 1 {
+            let strongestFirst = places.sorted { lhs, rhs in
+                let left = ranked[lhs].signals
+                let right = ranked[rhs].signals
+                let leftStrength = strength(left)
+                let rightStrength = strength(right)
+                if leftStrength != rightStrength { return leftStrength > rightStrength }
+                if leftStrength > 0 {
+                    let leftCoverage = left.lexicalCoverage ?? 0
+                    let rightCoverage = right.lexicalCoverage ?? 0
+                    if leftCoverage != rightCoverage { return leftCoverage > rightCoverage }
+                    let leftCosine = left.cosineSimilarity ?? -1
+                    let rightCosine = right.cosineSimilarity ?? -1
+                    if leftCosine != rightCosine { return leftCosine > rightCosine }
+                }
+                return lhs < rhs
+            }
+            for (place, source) in zip(places, strongestFirst) {
+                result[place] = ranked[source]
+            }
+        }
+        return result
     }
 
     /// The chunk's whole text. Only a chunk longer than the entire budget is

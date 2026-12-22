@@ -384,6 +384,15 @@ struct RetrievalConfiguration: Sendable, Equatable {
     /// Graph expansion adds chunks that share any entity with a candidate,
     /// unordered (handoff 6.6). Off until the eval shows it helps.
     var graphExpansionEnabled: Bool
+    /// Source kinds (`StoredSource.kind`) whose chunks count as bulk
+    /// (`SourceConnectorKind.holdsBulkArchive`).
+    var bulkSourceKinds: Set<String>
+    /// Share of the evidence slots bulk chunks keep while chunks of other
+    /// kinds that match the question in their own right
+    /// (`HybridEvidenceRetriever.isCompetitive`) are waiting for one: at 0.5,
+    /// 3 of 6. A slot no such chunk can take goes back to the next bulk
+    /// chunk, so a question answered by mail still gets every slot.
+    var bulkEvidenceShare: Double
 
     /// Chunks one document may contribute by default.
     static let standardMaximumEvidencePerDocument = 2
@@ -408,7 +417,9 @@ struct RetrievalConfiguration: Sendable, Equatable {
         confidentSemanticSimilarity: Double = 0.72,
         confidentLexicalCoverage: Double = 0.6,
         nearDuplicateContainment: Double = 0.8,
-        graphExpansionEnabled: Bool = false
+        graphExpansionEnabled: Bool = false,
+        bulkSourceKinds: Set<String> = Set(SourceConnectorKind.allCases.filter(\.holdsBulkArchive).map(\.rawValue)),
+        bulkEvidenceShare: Double = 0.5
     ) {
         self.candidateLimit = candidateLimit
         self.contextCharacterBudget = contextCharacterBudget
@@ -422,6 +433,8 @@ struct RetrievalConfiguration: Sendable, Equatable {
         self.confidentLexicalCoverage = confidentLexicalCoverage
         self.nearDuplicateContainment = nearDuplicateContainment
         self.graphExpansionEnabled = graphExpansionEnabled
+        self.bulkSourceKinds = bulkSourceKinds
+        self.bulkEvidenceShare = bulkEvidenceShare
     }
 
     static let standard = RetrievalConfiguration()

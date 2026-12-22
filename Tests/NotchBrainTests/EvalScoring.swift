@@ -179,6 +179,13 @@ struct EvalGateReason: Codable, Equatable, Sendable {
     let topCosine: Double?
     let topLexicalCoverage: Double?
     let semanticCoverageIncomplete: Bool
+    /// "personal", "general", "unavailable", or `null` when the intent
+    /// check was not asked (`RetrievalGateTrace.Intent`).
+    let intent: String?
+    /// Milliseconds the intent check took; `null` when it did not run.
+    let intentLatencyMs: Int?
+    /// "classifier", "fallback" or "rules" (`RetrievalGateTrace.IntentDecision`).
+    let intentDecision: String
 
     /// Writes every key; a score that does not apply is an explicit `null`.
     func encode(to encoder: any Encoder) throws {
@@ -200,12 +207,16 @@ struct EvalGateReason: Codable, Equatable, Sendable {
         try container.encode(topCosine, forKey: .topCosine)
         try container.encode(topLexicalCoverage, forKey: .topLexicalCoverage)
         try container.encode(semanticCoverageIncomplete, forKey: .semanticCoverageIncomplete)
+        try container.encode(intent, forKey: .intent)
+        try container.encode(intentLatencyMs, forKey: .intentLatencyMs)
+        try container.encode(intentDecision, forKey: .intentDecision)
     }
 
     private enum CodingKeys: String, CodingKey {
         case lexicalAccepted, lexicalReason, basis, topicTieFailed, followUp, changedTopic, publicForm
         case localWording, allowsSemantic, allowsStrictSemantic, strictTierClause, semanticAccepted, semanticReason
         case asksForUserRecord, topCosine, topLexicalCoverage, semanticCoverageIncomplete
+        case intent, intentLatencyMs, intentDecision
     }
 
     init(_ gate: RetrievalGateTrace) {
@@ -226,6 +237,9 @@ struct EvalGateReason: Codable, Equatable, Sendable {
         topCosine = gate.topCosine
         topLexicalCoverage = gate.topLexicalCoverage
         semanticCoverageIncomplete = gate.semanticCoverageIncomplete
+        intent = gate.intent?.rawValue
+        intentLatencyMs = gate.intentLatencyMs
+        intentDecision = gate.intentDecision.rawValue
     }
 }
 

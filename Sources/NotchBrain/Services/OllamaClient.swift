@@ -137,6 +137,33 @@ struct OllamaClient: Sendable {
         }
     }
 
+    /// One short, non-streamed chat reply, sent once (no retry) and given
+    /// up after `timeout`: for a quick routing question asked of the chat
+    /// model (`OllamaQuestionIntentClassifier`), not for answers.
+    func chatOnce(
+        model: String,
+        messages: [InferenceChatMessage],
+        options: OllamaChatOptions,
+        keepAlive: String = OllamaChatRequest.chatKeepAlive,
+        timeout: TimeInterval
+    ) async throws -> String {
+        let data = try await request(
+            path: "/api/chat",
+            method: "POST",
+            body: OllamaChatRequest(
+                model: model,
+                messages: messages,
+                stream: false,
+                think: false,
+                keepAlive: keepAlive,
+                options: options
+            ),
+            retryLimit: 0,
+            timeout: timeout
+        )
+        return try decode(OllamaChatEvent.self, from: data).message?.content ?? ""
+    }
+
     func pull(model: String) -> AsyncThrowingStream<OllamaPullProgress, Error> {
         stream(path: "/api/pull", body: OllamaPullRequest(name: model, stream: true), firstTokenTimeout: nil) { data in
             let event = try decode(OllamaPullEvent.self, from: data)
@@ -458,12 +485,15 @@ struct OllamaChatRequest: Encodable {
     let keepAlive: String
     let options: OllamaChatOptions
 
+    /// How long Ollama keeps the chat model loaded after a request.
+    static let chatKeepAlive = "30m"
+
     init(
         model: String,
         messages: [InferenceChatMessage],
         stream: Bool,
         think: Bool,
-        keepAlive: String = "30m",
+        keepAlive: String = OllamaChatRequest.chatKeepAlive,
         options: OllamaChatOptions = .notchBrainDefaults
     ) {
         self.model = model

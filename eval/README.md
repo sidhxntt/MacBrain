@@ -86,6 +86,7 @@ next run.
 | `NOTCHBRAIN_EVAL_PREPARE_BUDGET_MIN` | `30` (minutes the `embed` step may run) |
 | `NOTCHBRAIN_EVAL_PREPARED_CACHE` | `0`; `1` keeps the prepared copy for the next run |
 | `NOTCHBRAIN_EVAL_PREPARED_CACHE_DIR` | `eval/snapshots` in this checkout |
+| `NOTCHBRAIN_EVAL_INTENT` | on (the app's intent check in front of the rule gate); `off` measures the rule gate alone |
 
 To score against a fixed copy of your data (for example one taken before an
 index-format change), put the copy in `eval/snapshots/<name>/` and set

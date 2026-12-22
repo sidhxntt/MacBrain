@@ -58,19 +58,22 @@ struct RetrievalEvidence: Codable, Equatable, Identifiable, Sendable {
 }
 
 extension RetrievalEvidence {
-    /// The metadata key a kind's own connector dates its records by (as the
-    /// typed connector queries read them): when the event starts, the mail
-    /// was sent, the conversation's day, the reminder is due, the note was
-    /// last edited. `nil` for a kind whose records carry no date of their
-    /// own.
-    static func ownDateKey(of kind: SourceConnectorKind) -> String? {
+    /// The metadata keys a kind's own connector dates its records by, in
+    /// order of preference (as the typed connector queries read them):
+    /// when the event starts, the mail was sent (or, without a sent date,
+    /// received), the conversation's day, the reminder is due, the note was
+    /// last edited, the page was visited, the photo was taken. Empty for a
+    /// kind whose records carry no date of their own.
+    static func ownDateKeys(of kind: SourceConnectorKind) -> [String] {
         switch kind {
-        case .calendar: "start"
-        case .appleMail: "sentDate"
-        case .messages: "date"
-        case .reminders: "due"
-        case .appleNotes: "modified"
-        default: nil
+        case .calendar: ["start"]
+        case .appleMail: ["sentDate", "date"]
+        case .messages: ["date"]
+        case .reminders: ["due"]
+        case .appleNotes: ["modified"]
+        case .browserProfile: ["timestamp"]
+        case .photos: ["created"]
+        default: []
         }
     }
 
@@ -78,13 +81,15 @@ extension RetrievalEvidence {
     /// note): it says when something was written, not when it happened.
     static let editDatedKinds: Set<SourceConnectorKind> = [.appleNotes]
 
-    /// When the record is dated by its connector's own key
-    /// (`ownDateKey(of:)`). Never when the document was modified or
-    /// created: a reminder with no due date has no date.
+    /// When the record is dated by its connector's own keys
+    /// (`ownDateKeys(of:)`, the first that holds a date). Never when the
+    /// document was modified or created: a reminder with no due date has
+    /// no date.
     var documentDate: Date? {
-        guard let kind = SourceConnectorKind(rawValue: sourceType), let key = Self.ownDateKey(of: kind),
-              let value = metadata[key] else { return nil }
-        return ConnectorMetadataDate.instant(value)
+        guard let kind = SourceConnectorKind(rawValue: sourceType) else { return nil }
+        return Self.ownDateKeys(of: kind).lazy.compactMap { key in
+            self.metadata[key].flatMap(ConnectorMetadataDate.instant)
+        }.first
     }
 
     /// Whether the record's date is only an edit time (`editDatedKinds`).

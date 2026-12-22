@@ -244,7 +244,12 @@ struct Round8GateTests {
         for (question, marker) in Self.topicalDates {
             #expect(QuestionForm(question).userTimeNeedsRecord || QuestionForm(question).refersToUserTime, "\(question)")
             try await fixture.ask(question)
-            if !fixture.lastPromptText.contains(marker) || fixture.lastPromptText.contains("PRIVATE-LEAK") {
+            // The dated record comes first. A question about the user keeps
+            // what meaning found after it (Task 8 redesign, round-8
+            // breakage 1c), so other chunks may follow.
+            let first = fixture.traces.last?.evidence.first?.item.documentTitle
+            let dated = Self.topicalCorpus.first { $0.text.contains(marker) }?.title
+            if !fixture.lastPromptText.contains(marker) || first != dated {
                 let gate = fixture.traces.last?.gate
                 missed.append("\(question) [\(gate?.lexicalReason ?? "-") / \(gate?.basis ?? "-")]")
             }

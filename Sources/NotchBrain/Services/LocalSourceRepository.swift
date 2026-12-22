@@ -1348,9 +1348,10 @@ actor LocalSourceRepository {
 
     /// The first chunk of each document dated inside `interval` (its
     /// connector's own date: an event's start, a mail's sent date, a
-    /// conversation's day, a reminder's due date, a note's modification),
-    /// newest first, under the same eligibility and scope as search. Each
-    /// kind is dated only by its own key (`RetrievalEvidence.ownDateKey`),
+    /// conversation's day, a reminder's due date, a note's modification, a
+    /// page visit, a photo), newest first, under the same eligibility and
+    /// scope as search. Each kind is dated only by its own keys
+    /// (`RetrievalEvidence.ownDateKeys`),
     /// and a kind dated only by edits (notes) only when
     /// `includesEditDated`.
     func datedEvidence(
@@ -1363,14 +1364,15 @@ actor LocalSourceRepository {
         var searched = Set<UUID>()
         var chunkIDs = [UUID]()
         for kind in SourceConnectorKind.allCases where sourceKinds == nil || sourceKinds?.contains(kind) == true {
-            guard let key = RetrievalEvidence.ownDateKey(of: kind),
+            let keys = RetrievalEvidence.ownDateKeys(of: kind)
+            guard !keys.isEmpty,
                   includesEditDated || !RetrievalEvidence.editDatedKinds.contains(kind) else { continue }
             let sourceIDs = await eligibleSourceIDs(sourceKinds: [kind])
             guard !sourceIDs.isEmpty,
                   let ids = try? await database.firstChunkIDsOfDocuments(
                       sourceIDs: sourceIDs,
                       datedIn: interval,
-                      metadataDateKeys: [key],
+                      metadataDateKeys: keys,
                       limit: limit
                   ) else { continue }
             searched.formUnion(sourceIDs)

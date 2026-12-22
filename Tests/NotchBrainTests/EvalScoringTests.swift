@@ -643,12 +643,30 @@ final class EvalScoringTests: XCTestCase {
             "lexicalAccepted", "lexicalReason", "basis", "topicTieFailed", "followUp", "changedTopic",
             "publicForm", "localWording", "allowsSemantic", "allowsStrictSemantic", "strictTierClause", "semanticAccepted",
             "semanticReason", "asksForUserRecord", "topCosine", "topLexicalCoverage", "semanticCoverageIncomplete",
+            "intent", "intentLatencyMs", "intentDecision",
         ])
         XCTAssertEqual(object["strictTierClause"] as? String, "not-needed")
+        // The intent check was not asked: null label and time, "rules".
+        XCTAssertTrue(object["intent"] is NSNull)
+        XCTAssertTrue(object["intentLatencyMs"] is NSNull)
+        XCTAssertEqual(object["intentDecision"] as? String, "rules")
         XCTAssertEqual(object["lexicalReason"] as? String, gate.lexicalReason)
         XCTAssertEqual(object["topicTieFailed"] as? Bool, true)
         XCTAssertEqual(object["semanticAccepted"] as? Bool, false)
         XCTAssertEqual(object["topCosine"] as? Double, 0.41)
+    }
+
+    func testGateReasonCarriesTheIntentCheckAsCodesAndMilliseconds() throws {
+        var gate = RetrievalGateTrace()
+        gate.intent = .personal
+        gate.intentLatencyMs = 312
+        gate.intentDecision = .classifier
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(EvalGateReason(gate))) as? [String: Any]
+        )
+        XCTAssertEqual(object["intent"] as? String, "personal")
+        XCTAssertEqual(object["intentLatencyMs"] as? Int, 312)
+        XCTAssertEqual(object["intentDecision"] as? String, "classifier")
     }
 
     // MARK: Helpers

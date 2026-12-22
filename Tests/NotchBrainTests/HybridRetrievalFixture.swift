@@ -46,7 +46,9 @@ struct HybridRetrievalFixture {
         notes: [Note],
         answers: [String] = [],
         queryVectors: [String: [Float]] = [:],
-        configuration: RetrievalConfiguration = .standard
+        configuration: RetrievalConfiguration = .standard,
+        intentClassifier: (any QuestionIntentClassifying)? = nil,
+        provider: HybridProbeProvider? = nil
     ) async throws {
         directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("notchbrain-hybrid-" + UUID().uuidString, isDirectory: true)
@@ -100,7 +102,7 @@ struct HybridRetrievalFixture {
         }
         self.records = records
 
-        let provider = HybridProbeProvider(answers: answers, queryVectors: queryVectors)
+        let provider = provider ?? HybridProbeProvider(answers: answers, queryVectors: queryVectors)
         let traces = traces
         self.provider = provider
         responder = StreamingChatResponder(
@@ -110,7 +112,8 @@ struct HybridRetrievalFixture {
             selectedEmbeddingModel: { Self.embeddingModel },
             fallback: LocalMockChatResponder(),
             retrievalTimeout: .seconds(5),
-            retrievalTrace: { traces.record($0) }
+            retrievalTrace: { traces.record($0) },
+            intentClassifier: intentClassifier
         )
     }
 

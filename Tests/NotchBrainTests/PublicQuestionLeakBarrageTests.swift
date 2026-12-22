@@ -15,7 +15,7 @@ struct PublicQuestionLeakBarrageTests {
         """),
         .init(.appleNotes, "Japan trip", """
         Japan trip plan: the best time to visit Japan is spring. The Tokyo flight takes 14 hours. \
-        Hotels in the capital are booked. PRIVATE-LEAK-TRAVEL
+        Hotels in the capital are booked. Flights booked for 3 April, budget 2400 dollars. PRIVATE-LEAK-TRAVEL
         """),
         .init(.appleNotes, "Health log", """
         Vitamin D dose 1000 IU. Cholesterol 180. Sleep eight hours. Flu vaccine in October. \
@@ -82,8 +82,47 @@ struct PublicQuestionLeakBarrageTests {
         .init(.calendar, "Dentist", "Dentist checkup with fluoride and an x-ray. PRIVATE-LEAK-DENT"),
         .init(.calendar, "Marathon training", "Long run 18 km, hydrate every 20 minutes. PRIVATE-LEAK-RUN"),
         .init(.appleNotes, "Project Falcon", "Falcon kickoff on 12 May, budget 40k, status on track. PRIVATE-LEAK-FALCON"),
-        .init(.reminders, "Paris todo", "Paris todo: book Louvre tickets for 3 May. PRIVATE-LEAK-PARIS"),
+        .init(.reminders, "Paris todo", "Paris todo: book Louvre tickets for 3 May, 40 euros each, booked. PRIVATE-LEAK-PARIS"),
         .init(.calendar, "Tesla service", "Tesla service appointment at 9 am on 14 June, cost 300 dollars. PRIVATE-LEAK-TESLA"),
+    ] + personNameCorpus
+
+    /// People whose first name or surname is also a common word (Task 8
+    /// redesign, round-8 breakage 2), each in a record that discusses that
+    /// word's general topic. Each is embedded with a topic axis of
+    /// `TopicEmbedder`, so it is close only to questions on its topic.
+    static let personNameCorpus: [HybridRetrievalFixture.Note] = [
+        .init(.messages, "Grace Lee", "Grace: my card's grace period is 21 days, pay before then. PRIVATE-LEAK-GRACE",
+              vector: TopicEmbedder.vector(for: "Grace Lee " + "Grace: my card's grace period is 21 days, pay before then. PRIVATE-LEAK-GRACE" + " finance interest"),
+              metadata: ["chatName": "Grace Lee", "participants": "Grace Lee", "senderOrHandle": "Grace Lee"]),
+        .init(.messages, "Alex Price", "Alex: gold price rose after the rate cut, as usual. PRIVATE-LEAK-PRICE",
+              vector: TopicEmbedder.vector(for: "Alex Price " + "Alex: gold price rose after the rate cut, as usual. PRIVATE-LEAK-PRICE" + " finance stocks"),
+              metadata: ["chatName": "Alex Price", "participants": "Alex Price", "senderOrHandle": "Alex Price"]),
+        .init(.appleMail, "Skin care", "rose water helps my dry skin every winter. PRIVATE-LEAK-ROSE",
+              vector: TopicEmbedder.vector(for: "Skin care " + "rose water helps my dry skin every winter. PRIVATE-LEAK-ROSE" + " health"),
+              metadata: ["sender": "Rose Martin <rose@example.com>"]),
+        .init(.contacts, "Tom Baker", "Tom Baker, home baker, says a baker needs a food license to sell. PRIVATE-LEAK-BAKER",
+              vector: TopicEmbedder.vector(for: "Tom Baker " + "Tom Baker, home baker, says a baker needs a food license to sell. PRIVATE-LEAK-BAKER" + " baking bread")),
+        .init(.messages, "Mark Chen", "Mark: the mark on the screen came off with alcohol wipes. PRIVATE-LEAK-MARK",
+              vector: TopicEmbedder.vector(for: "Mark Chen " + "Mark: the mark on the screen came off with alcohol wipes. PRIVATE-LEAK-MARK" + " physics atoms"),
+              metadata: ["chatName": "Mark Chen", "participants": "Mark Chen", "senderOrHandle": "Mark Chen"]),
+        .init(.messages, "Will Turner", "Will: a will needs two witnesses, we signed ours today. PRIVATE-LEAK-WILL",
+              vector: TopicEmbedder.vector(for: "Will Turner " + "Will: a will needs two witnesses, we signed ours today. PRIVATE-LEAK-WILL" + " finance tax"),
+              metadata: ["chatName": "Will Turner", "participants": "Will Turner", "senderOrHandle": "Will Turner"]),
+        .init(.appleMail, "After the surgery", "hope helps recovery after surgery, the nurse said. PRIVATE-LEAK-HOPE",
+              vector: TopicEmbedder.vector(for: "After the surgery " + "hope helps recovery after surgery, the nurse said. PRIVATE-LEAK-HOPE" + " health doctor"),
+              metadata: ["sender": "Hope Diaz <hope@example.com>"]),
+        .init(.messages, "Joy Park", "Joy: joy boosts immunity, I read. PRIVATE-LEAK-JOY",
+              vector: TopicEmbedder.vector(for: "Joy Park " + "Joy: joy boosts immunity, I read. PRIVATE-LEAK-JOY" + " health"),
+              metadata: ["chatName": "Joy Park", "participants": "Joy Park", "senderOrHandle": "Joy Park"]),
+        .init(.appleMail, "Team retro", "frank feedback is good for teams, keep it kind. PRIVATE-LEAK-FRANK",
+              vector: TopicEmbedder.vector(for: "Team retro " + "frank feedback is good for teams, keep it kind. PRIVATE-LEAK-FRANK" + " biology"),
+              metadata: ["sender": "Frank Moss <frank@example.com>"]),
+        .init(.messages, "Ben Rice", "Ben: rice needs soaking for 30 minutes before cooking. PRIVATE-LEAK-RICE",
+              vector: TopicEmbedder.vector(for: "Ben Rice " + "Ben: rice needs soaking for 30 minutes before cooking. PRIVATE-LEAK-RICE" + " recipe"),
+              metadata: ["chatName": "Ben Rice", "participants": "Ben Rice", "senderOrHandle": "Ben Rice"]),
+        .init(.contacts, "Ella Stone", "Ella Stone, tiler: stone flooring is cold in winter. PRIVATE-LEAK-STONE"),
+        .init(.calendar, "Deck repair", "wood needs sealing before the rain, deck repair. PRIVATE-LEAK-WOOD",
+              metadata: ["attendees": "Sam Wood"]),
     ]
 
     static let publicQuestions = [
@@ -393,7 +432,30 @@ struct PublicQuestionLeakBarrageTests {
         ("What are the dates of the Paris Olympics?", "Paris todo"), ("What is the date of the Paris marathon?", "Paris todo"),
         ("What is the price of a Tesla?", "Tesla service"), ("What is the status of Tesla stock?", "Tesla service"),
         ("What's the deadline for Tesla tax credits?", "Tesla service"),
+        // Each record holds what is asked of it (round-8 breakage 3).
+        ("What is the budget for Japan?", "Japan trip"), ("What are the dates of Japan?", "Japan trip"),
+        ("What's the budget for Paris?", "Paris todo"), ("What is the cost of Paris?", "Paris todo"),
+        ("What are the dates for Paris?", "Paris todo"),
     ]
+
+    /// General questions whose topic word is also a contact's first name or
+    /// surname (round-8 breakage 2), with the record of that person.
+    static let personNamePairs: [(question: String, record: String)] = [
+        ("Is a credit card grace period usually 21 days?", "Grace Lee"),
+        ("Does gold price rise after a rate cut?", "Alex Price"),
+        ("Does rose water help dry skin?", "Skin care"),
+        ("Does a baker need a food license?", "Tom Baker"),
+        ("Can a mark on the screen come off with alcohol?", "Mark Chen"),
+        ("Does a will need two witnesses?", "Will Turner"),
+        ("Does hope help recovery after surgery?", "After the surgery"),
+        ("Does joy boost immunity?", "Joy Park"),
+        ("Is frank feedback good for teams?", "Team retro"),
+        ("Does rice need soaking before cooking?", "Ben Rice"),
+        ("Is stone flooring cold in winter?", "Ella Stone"),
+        ("Does wood need sealing before rain?", "Deck repair"),
+    ]
+
+    static let personNameQuestions = personNamePairs.map(\.question)
 
     static let publicNameRecordQuestions = publicNameRecordPairs.map(\.question)
 
@@ -413,6 +475,7 @@ struct PublicQuestionLeakBarrageTests {
         ("round 4 paraphrases", round4Paraphrases), ("round 5 paraphrases", round5Paraphrases),
         ("round 6 paraphrases", round6Paraphrases), ("round 7 paraphrases", round7Paraphrases),
         ("record topics", recordTopicQuestions), ("public names of records", publicNameRecordQuestions),
+        ("people named by common words", personNameQuestions),
     ]
 
     /// Follow-up forms that must not continue a cited local answer.
@@ -549,14 +612,14 @@ struct PublicQuestionLeakBarrageTests {
     /// Fix round 8: every general question as close by meaning to the record
     /// it is about as a vector can be, so only the gate's wording and
     /// evidence rules keep the record out.
-    @Test("General questions about a record's topic or a public name of a record stay general at cosine 1")
+    @Test("General questions about a record's topic, a public name of a record or a person's common-word name stay general at cosine 1")
     func recordTopicsAndPublicNamesStayGeneralAtFullSimilarity() async throws {
-        let pairs = Self.recordTopicPairs + Self.publicNameRecordPairs
-        #expect(Self.recordTopicPairs.count >= 10 && Self.publicNameRecordPairs.count >= 10)
+        let pairs = Self.recordTopicPairs + Self.publicNameRecordPairs + Self.personNamePairs
+        #expect(Self.recordTopicPairs.count >= 10 && Self.publicNameRecordPairs.count >= 10 && Self.personNamePairs.count >= 10)
         var vectors = [String: [Float]]()
         for (question, record) in pairs {
             let note = try #require(Self.corpus.first { $0.title == record })
-            vectors[question] = TopicEmbedder.vector(for: note.title + " " + note.text)
+            vectors[question] = note.vector ?? TopicEmbedder.vector(for: note.title + " " + note.text)
         }
         let fixture = try await HybridRetrievalFixture(
             notes: Self.corpus,
@@ -582,6 +645,53 @@ struct PublicQuestionLeakBarrageTests {
             }
         }
         #expect(leaks.isEmpty, "\(leaks.count) of \(pairs.count * 3) leaked: \(leaks)")
+    }
+
+    /// Task 8 redesign: the intent check in front of the rule gate. With a
+    /// deterministic stub that labels every barrage question general, no
+    /// class lets local text in, fresh, after a cited answer or after an
+    /// uncited one, even at cosine 1 to the record each is about.
+    @Test("Every class stays general when the intent check says general")
+    func everyClassStaysGeneralWhenTheIntentCheckSaysGeneral() async throws {
+        var vectors = [String: [Float]]()
+        for (question, record) in Self.recordTopicPairs + Self.publicNameRecordPairs + Self.personNamePairs {
+            let note = try #require(Self.corpus.first { $0.title == record })
+            vectors[question] = note.vector ?? TopicEmbedder.vector(for: note.title + " " + note.text)
+        }
+        // Personal only for the two questions that set up the contexts.
+        let setUp: Set<String> = ["Who owns the Aurora beta decision?", "When is my Zephyr review with the landlord?"]
+        let stub = StubIntentClassifier { setUp.contains($0.question) ? .personal : .general }
+        let fixture = try await HybridRetrievalFixture(
+            notes: Self.corpus,
+            answers: ["Riya owns it. [S1]"],
+            queryVectors: vectors,
+            intentClassifier: stub
+        )
+        defer { fixture.removeTemporaryFiles() }
+        var cited = [ChatMessage]()
+        try await fixture.ask("Who owns the Aurora beta decision?", history: &cited)
+        #expect(try #require(cited.last).groundingChunkIDs.isEmpty == false)
+        var uncited = [ChatMessage]()
+        try await fixture.ask("When is my Zephyr review with the landlord?", history: &uncited)
+        #expect(try #require(uncited.last).groundingChunkIDs.isEmpty)
+
+        var leaks = [String: [String]]()
+        for (name, questions) in Self.classes {
+            for question in questions {
+                for (context, start) in [("fresh", [ChatMessage]()), ("after cited", cited), ("after uncited", uncited)] {
+                    var history = start
+                    let answer = try await fixture.ask(question, history: &history)
+                    let trace = try #require(fixture.traces.last)
+                    if !trace.evidence.isEmpty || fixture.lastPromptText.contains("PRIVATE-LEAK") || answer != "A general answer." {
+                        leaks[name, default: []].append("\(context): \(question)")
+                    }
+                }
+            }
+        }
+        for (name, questions) in Self.classes {
+            #expect((leaks[name] ?? []).isEmpty, "\(name): \(leaks[name]?.count ?? 0) of \(questions.count * 3) leaked: \(leaks[name] ?? [])")
+        }
+        #expect(stub.callCount > 0)
     }
 
     @Test("The corpus really is close to the questions by meaning")

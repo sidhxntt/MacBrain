@@ -37,6 +37,11 @@ final class RealDataEvalTests: XCTestCase {
         configuration.preparedCacheRoot = environment["NOTCHBRAIN_EVAL_PREPARED_CACHE_DIR"].map {
             URL(fileURLWithPath: $0, isDirectory: true)
         } ?? repositoryRoot.appendingPathComponent("eval/snapshots", isDirectory: true)
+        // The app's intent check, unless the run measures the rule gate
+        // alone (`NOTCHBRAIN_EVAL_INTENT=off`).
+        if environment["NOTCHBRAIN_EVAL_INTENT"] != "off" {
+            configuration.intentClassifier = OllamaQuestionIntentClassifier(client: OllamaClient())
+        }
         let runner = RealDataEvalRunner(
             configuration: configuration,
             provider: OllamaProvider(client: OllamaClient(firstTokenTimeout: .seconds(60)))

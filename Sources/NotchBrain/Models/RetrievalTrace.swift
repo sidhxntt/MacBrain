@@ -217,4 +217,29 @@ struct RetrievalGateTrace: Equatable, Sendable {
     /// A lookup about the user's records: with nothing accepted it ends in a
     /// not-found reply.
     var asksForUserRecord = false
+
+    /// The intent check's label (`QuestionIntentClassifying`).
+    enum Intent: String, Equatable, Sendable {
+        case personal, general
+        /// Asked and no usable reply (error, timeout, unreadable), or no
+        /// classifier is configured.
+        case unavailable
+    }
+
+    /// What decided whether local evidence may be used.
+    enum IntentDecision: String, Equatable, Sendable {
+        /// The intent check's label.
+        case classifier
+        /// The rule gate, because the intent check gave no label.
+        case fallback
+        /// The rule gate, on a path that never asks the intent check: named
+        /// sources, a follow-up to a cited answer, a typed route's fallback.
+        case rules
+    }
+
+    /// `nil` when the intent check was not asked (`IntentDecision.rules`).
+    var intent: Intent?
+    /// How long the intent check took; `nil` when it was not run.
+    var intentLatencyMs: Int?
+    var intentDecision = IntentDecision.rules
 }

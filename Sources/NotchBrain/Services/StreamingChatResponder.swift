@@ -408,6 +408,21 @@ struct StreamingChatResponder: ChatResponder {
                     case .general, .unchanged:
                         break
                     }
+                    // Meaning-based search could not see every item, and the
+                    // answer rests on what local search found or missed (a
+                    // personal or scoped question, or local evidence): once
+                    // indexing finishes the same question may be answered
+                    // differently, and the cache key holds no coverage, so
+                    // this answer is not replayed (`ResponseCachePolicy`).
+                    let restsOnLocalSearch: Bool = switch decision.ending {
+                    case .personal: true
+                    case .rules: stage.isPersonalOrScoped || stage.aboutUser || !retrieval.evidence.isEmpty
+                    case .general: !retrieval.evidence.isEmpty
+                    case .unchanged: false
+                    }
+                    if retrieval.notesIncompleteLocalSearch || (coverageIncomplete && restsOnLocalSearch) {
+                        request.grounding?.markProvisional()
+                    }
                 }
 
                 let systemProfile = systemProfileProvider.currentProfile()

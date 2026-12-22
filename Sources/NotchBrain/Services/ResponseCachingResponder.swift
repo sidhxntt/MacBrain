@@ -247,8 +247,9 @@ struct ResponseCachingResponder: ChatResponder {
                         continuation.yield(token)
                     }
                     // An answer the rule gate decided only because the
-                    // intent check gave no label is not replayed: the key
-                    // cannot tell it from one the check decided.
+                    // intent check gave no label, or one given while
+                    // meaning-based search could not see every item, is not
+                    // replayed: the key cannot tell it from a settled one.
                     if ResponseCachePolicy.mayStore(response), !grounding.isProvisional {
                         await cache.store(
                             CachedResponse(text: response, citedChunkIDs: grounding.chunkIDs),

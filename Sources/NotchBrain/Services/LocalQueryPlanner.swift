@@ -2,6 +2,13 @@ import Foundation
 
 struct LocalQueryPlanner: Sendable {
     private let followUps = FollowUpResolver()
+    /// Routes structured questions to typed operations. Its date resolver's
+    /// clock and zone fix what "Friday" or "last week" mean.
+    private let structuredRouter: StructuredQueryRouter
+
+    init(dateResolver: DatePhraseResolver = DatePhraseResolver()) {
+        structuredRouter = StructuredQueryRouter(dateResolver: dateResolver)
+    }
 
     func plan(
         prompt: String,
@@ -27,10 +34,31 @@ struct LocalQueryPlanner: Sendable {
         if isConnectorCapabilityQuestion(normalized), let scope {
             return .connectorCapability(scope: scope)
         }
-        if let operation = connectorOperation(for: normalized, scope: scope) {
-            return .connector(operation, scope: scope)
-        }
         let isPublicConcept = isPublicSourceConcept(normalized)
+        // "What's due tomorrow?" and "What's the latest email?" open like a
+        // definition but ask for records: a date phrase or a recency word
+        // follows the opener. Only a real definition ("What is a meeting?")
+        // keeps a connector noun from routing.
+        let definesConcept = isPublicConcept && !asksForRecords(prompt: prompt, normalized)
+        // A date, person, status or folder filter on one connector is a typed
+        // operation. Its scope stays the one the question named, so the
+        // operation knows whether a noun ("meetings") or the user chose it.
+        if let structured = structuredRouter.route(
+            prompt: prompt,
+            normalized: normalized,
+            explicitScope: scope,
+            isPublicConcept: definesConcept
+        ) {
+            return .connector(.structured(structured), scope: scope)
+        }
+        // "my next meeting", "the latest email": a personal noun is enough
+        // scope for the single-purpose operations.
+        let nounScope = scope == nil && !definesConcept
+            ? StructuredQueryRouter.personalNounScope(in: normalized)
+            : nil
+        if let operation = connectorOperation(for: normalized, scope: scope, nounScope: nounScope) {
+            return .connector(operation, scope: scope ?? (operation == .count ? nil : nounScope))
+        }
         // A general-knowledge form that named a source ("What is Apple Mail?")
         // had its scope cleared on purpose; it never gets one back.
         let clearedNamedSource = isPublicConcept && scope != nil
@@ -71,18 +99,21 @@ struct LocalQueryPlanner: Sendable {
 
     private func connectorOperation(
         for prompt: NormalizedSourcePrompt,
-        scope: Set<SourceConnectorKind>?
+        scope explicitScope: Set<SourceConnectorKind>?,
+        nounScope: Set<SourceConnectorKind>?
     ) -> ConnectorQueryOperation? {
         let hasCountIntent = prompt.containsAnyPhrase([
             "how many", "total number", "number of", "count", "item count"
         ])
-        if hasCountIntent, scope != nil || prompt.containsAnyPhrase(["connected sources", "indexed items"]) {
+        if hasCountIntent, explicitScope != nil || prompt.containsAnyPhrase(["connected sources", "indexed items"]) {
             return .count
         }
+        let scope = explicitScope ?? nounScope
         if scope?.contains(.calendar) == true,
            prompt.containsAnyPhrase([
                "next event", "next calendar event", "next meeting", "next calendar meeting",
-               "upcoming event", "upcoming calendar event", "upcoming meeting"
+               "upcoming event", "upcoming calendar event", "upcoming meeting", "next appointment",
+               "upcoming appointment"
            ]) {
             return .nextEvent
         }
@@ -191,6 +222,25 @@ struct LocalQueryPlanner: Sendable {
             "don t use local sources", "use no local sources"
         ])
     }
+
+    /// The words after a definition opener ask for records, not a concept:
+    /// a date phrase ("What's due tomorrow?", "What are this week's
+    /// meetings?") or a recency or definite word right after the opener
+    /// ("What's the latest email?", "What is the next meeting?").
+    private func asksForRecords(prompt: String, _ normalized: NormalizedSourcePrompt) -> Bool {
+        if structuredRouter.dateResolver.bestMatch(in: prompt) != nil { return true }
+        let stripped = QuestionForm.strippingLeadIns(normalized.tokens)
+        guard let opener = EvidenceAcceptancePolicy.publicKnowledgeOpener(in: stripped.joined(separator: " ")) else {
+            return false
+        }
+        let body = stripped.dropFirst(opener.split(separator: " ").count)
+        let words = body.first == "the" ? body.dropFirst() : body
+        return words.first.map(Self.recencyWords.contains) ?? false
+    }
+
+    private static let recencyWords: Set<String> = [
+        "latest", "newest", "last", "next", "recent", "upcoming", "most", "earliest", "oldest", "first",
+    ]
 
     private func isPublicSourceConcept(_ prompt: NormalizedSourcePrompt) -> Bool {
         // "So what is …", "Can you explain …": lead-ins do not hide the form.

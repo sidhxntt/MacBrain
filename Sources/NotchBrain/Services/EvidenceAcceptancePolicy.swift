@@ -575,12 +575,20 @@ struct EvidenceAcceptancePolicy: Sendable {
             case "me", "us":
                 if isUserAsRecordObject(at: index, in: tokens) { return true }
             default:
-                // "Did Karan send the invoice?", "Will Riya call?": someone
-                // else doing something the user is waiting on.
-                if objectVerbs.contains(token), index >= 2,
-                   thirdPersonAuxiliaries.contains(tokens[index - 2]),
-                   !FollowUpResolver.functionWords.contains(tokens[index - 1]),
-                   !["i", "we", "you"].contains(tokens[index - 1]) {
+                // "Did Karan send the invoice?", "Will Riya call?", "What did
+                // Harbor Plumbing quote?": someone else, named in up to three
+                // words, doing something the user is waiting on.
+                // "How much does Netflix charge?" asks a price, not a record:
+                // longer names and deal verbs count only in the past.
+                func namedSubject(_ distance: Int, _ auxiliaries: Set<String>) -> Bool {
+                    index >= distance && auxiliaries.contains(tokens[index - distance])
+                        && tokens[(index - distance + 1)..<index].allSatisfy { word in
+                            !FollowUpResolver.functionWords.contains(word) && !["i", "we", "you"].contains(word)
+                        }
+                }
+                if objectVerbs.contains(token), namedSubject(2, thirdPersonAuxiliaries) { return true }
+                if objectVerbs.contains(token) || transactionVerbs.contains(token),
+                   (2...4).contains(where: { namedSubject($0, ["did", "has", "have", "had"]) }) {
                     return true
                 }
             }
@@ -736,6 +744,13 @@ struct EvidenceAcceptancePolicy: Sendable {
     ]
 
     private static let thirdPersonAuxiliaries: Set<String> = ["did", "does", "will", "has"]
+
+    /// What a business or person does in a deal with the user: "What did
+    /// Harbor Plumbing quote?", "Did the garage charge VAT?" is not one
+    /// ("the" is no name).
+    private static let transactionVerbs: Set<String> = [
+        "quote", "quoted", "charge", "charged", "bill", "billed", "refund", "refunded", "estimate",
+    ]
 
     /// Not someone doing something to the user: the assistant, the user,
     /// or a dummy subject.

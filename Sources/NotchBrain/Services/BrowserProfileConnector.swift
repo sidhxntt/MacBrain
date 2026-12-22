@@ -286,7 +286,7 @@ struct BrowserProfileConnector: SourceConnector {
                 title: nodeTitle.isEmpty ? url : nodeTitle,
                 text: "URL: \(url)\nFolder: \(path.joined(separator: " / "))",
                 url: url,
-                timestamp: node["date_added"] as? String,
+                date: ConnectorMetadataDate.chromiumDate(microsecondsSince1601: node["date_added"] as? String),
                 extraMetadata: ["folder": path.joined(separator: " / ")]
             ))
         }
@@ -315,7 +315,7 @@ struct BrowserProfileConnector: SourceConnector {
                 title: row[2].isEmpty ? row[1] : row[2],
                 text: "URL: \(row[1])\nFolder: \(row[3])",
                 url: row[1],
-                timestamp: row[4],
+                date: ConnectorMetadataDate.parsedInstant(row[4]),
                 extraMetadata: ["folder": row[3]]
             )
         }
@@ -368,7 +368,7 @@ struct BrowserProfileConnector: SourceConnector {
                 title: title.isEmpty ? url : title,
                 text: "URL: \(url)\nFolder: \(path.joined(separator: " / "))",
                 url: url,
-                timestamp: nil,
+                date: nil,
                 extraMetadata: ["folder": path.joined(separator: " / ")]
             ))
         }
@@ -389,7 +389,7 @@ struct BrowserProfileConnector: SourceConnector {
                 title: row[2].isEmpty ? row[1] : row[2],
                 text: "URL: \(row[1])\nVisits: \(row[4])",
                 url: row[1],
-                timestamp: row[3],
+                date: ConnectorMetadataDate.parsedInstant(row[3]),
                 extraMetadata: ["visitCount": row[4]]
             )
         }
@@ -406,7 +406,7 @@ struct BrowserProfileConnector: SourceConnector {
                 title: row[2].isEmpty ? row[1] : row[2],
                 text: "URL: \(row[1])\nDownloaded file: \(row[2])\nBytes: \(row[4])",
                 url: row[1],
-                timestamp: row[3],
+                date: ConnectorMetadataDate.parsedInstant(row[3]),
                 extraMetadata: ["bytes": row[4]]
             )
         }
@@ -423,7 +423,7 @@ struct BrowserProfileConnector: SourceConnector {
                 title: tab.title,
                 text: "URL: \(tab.url)\nCurrent open tab",
                 url: tab.url,
-                timestamp: nil
+                date: nil
             )
         }
     }
@@ -436,7 +436,7 @@ struct BrowserProfileConnector: SourceConnector {
         title: String,
         text: String,
         url: String,
-        timestamp: String?,
+        date: Date?,
         extraMetadata: [String: String] = [:]
     ) -> ConnectorDocument {
         var metadata = extraMetadata
@@ -445,13 +445,24 @@ struct BrowserProfileConnector: SourceConnector {
         metadata["profile"] = record.configuration.browserProfileName ?? record.displayName
         metadata["dataType"] = dataType
         metadata["url"] = url
-        if let timestamp, !timestamp.isEmpty { metadata["timestamp"] = timestamp }
+        // `timestamp` is a UTC instant in the `ConnectorMetadataDate` form:
+        // the last visit of a history item, when a bookmark or reading-list
+        // item was added, when a download started. The SQL queries give
+        // SQLite's UTC `datetime()` text and Chromium bookmarks their raw
+        // epoch, so every source is normalised here.
+        // Browsers write 0 for "never"; that reads as 1601 or 1970, which is
+        // not a date anything happened on.
+        let date = date.flatMap { $0.timeIntervalSince1970 > 0 ? $0 : nil }
+        if let date { metadata["timestamp"] = ConnectorMetadataDate.instantString(date) }
+        let isVisit = dataType == "history"
         return ConnectorDocument(
             connectorID: record.id,
             externalID: "\(browser.rawValue):\(externalID)",
             title: title,
             text: text,
             sourceLabel: "\(browserDisplayName) · \(dataType)",
+            createdAt: isVisit ? nil : date,
+            modifiedAt: date,
             metadata: metadata
         )
     }
@@ -463,21 +474,23 @@ struct BrowserProfileConnector: SourceConnector {
     }
 }
 
+/// Chromium and Firefox store 0 for a time never recorded, so each time is
+/// `NULLIF(x, 0)` before conversion: otherwise it reads as 1601 or 1970.
 private let chromiumHistoryQuery = """
-SELECT id, url, COALESCE(title, ''), COALESCE(datetime(last_visit_time / 1000000 - 11644473600, 'unixepoch'), ''), COALESCE(visit_count, 0)
+SELECT id, url, COALESCE(title, ''), COALESCE(datetime(NULLIF(last_visit_time, 0) / 1000000 - 11644473600, 'unixepoch'), ''), COALESCE(visit_count, 0)
 FROM urls
 ORDER BY last_visit_time DESC
 LIMIT 10000;
 """
 
 private let chromiumDownloadsQuery = """
-SELECT id, COALESCE(tab_url, ''), COALESCE(target_path, ''), COALESCE(datetime(start_time / 1000000 - 11644473600, 'unixepoch'), ''), COALESCE(total_bytes, 0)
+SELECT id, COALESCE(tab_url, ''), COALESCE(target_path, ''), COALESCE(datetime(NULLIF(start_time, 0) / 1000000 - 11644473600, 'unixepoch'), ''), COALESCE(total_bytes, 0)
 FROM downloads
 ORDER BY start_time DESC;
 """
 
 private let firefoxBookmarksQuery = """
-SELECT b.id, p.url, COALESCE(b.title, p.title, ''), COALESCE(parent.title, ''), COALESCE(datetime(b.dateAdded / 1000000, 'unixepoch'), '')
+SELECT b.id, p.url, COALESCE(b.title, p.title, ''), COALESCE(parent.title, ''), COALESCE(datetime(NULLIF(b.dateAdded, 0) / 1000000, 'unixepoch'), '')
 FROM moz_bookmarks b
 JOIN moz_places p ON p.id = b.fk
 LEFT JOIN moz_bookmarks parent ON parent.id = b.parent
@@ -486,7 +499,7 @@ ORDER BY b.dateAdded DESC;
 """
 
 private let firefoxHistoryQuery = """
-SELECT id, url, COALESCE(title, ''), COALESCE(datetime(last_visit_date / 1000000, 'unixepoch'), ''), COALESCE(visit_count, 0)
+SELECT id, url, COALESCE(title, ''), COALESCE(datetime(NULLIF(last_visit_date, 0) / 1000000, 'unixepoch'), ''), COALESCE(visit_count, 0)
 FROM moz_places
 WHERE last_visit_date IS NOT NULL
 ORDER BY last_visit_date DESC
@@ -494,7 +507,7 @@ LIMIT 10000;
 """
 
 private let firefoxDownloadsQuery = """
-SELECT a.id, COALESCE(p.url, ''), REPLACE(COALESCE(a.content, ''), 'file://', ''), COALESCE(datetime(a.dateAdded / 1000000, 'unixepoch'), ''), COALESCE(p.visit_count, 0)
+SELECT a.id, COALESCE(p.url, ''), REPLACE(COALESCE(a.content, ''), 'file://', ''), COALESCE(datetime(NULLIF(a.dateAdded, 0) / 1000000, 'unixepoch'), ''), COALESCE(p.visit_count, 0)
 FROM moz_annos a
 JOIN moz_anno_attributes attr ON attr.id = a.anno_attribute_id
 LEFT JOIN moz_places p ON p.id = a.place_id

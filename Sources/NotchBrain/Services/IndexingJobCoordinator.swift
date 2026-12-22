@@ -56,8 +56,26 @@ actor IndexingJobCoordinator {
         /// before the source's job stops for this pass. Bounds the requests a
         /// model that rejects most of a source can draw; other sources go on.
         var maximumSkippedChunksInARow = 8
+        /// Most chunks that get a vector across all folder sources together.
+        /// Folder documents are embedded in one priority order
+        /// (`EmbeddingPriority`) and the rest stay searchable by keyword only.
+        /// See `EmbeddingBudget`.
+        var folderEmbeddingChunkLimit = EmbeddingBudget.defaultFolderChunkLimit
+        /// Chunks one graph-extraction page loads, extracts and saves in one
+        /// transaction. Bounds memory and how long the database is held.
+        var graphExtractionPageSize = 500
+        /// Pages a graph job does before it checks for other open index work
+        /// and, if there is any, steps aside until the next pass.
+        var graphPagesBeforeYield = 4
 
         init() {}
+
+        /// The defaults, with the folder embedding budget read from
+        /// `EmbeddingBudget.folderChunkLimitDefaultsKey` when it is set.
+        init(defaults: UserDefaults) {
+            self.init()
+            folderEmbeddingChunkLimit = EmbeddingBudget.folderChunkLimit(defaults: defaults)
+        }
     }
 
     typealias Sleeper = @Sendable (Duration) async throws -> Void
@@ -90,7 +108,7 @@ actor IndexingJobCoordinator {
     private var outputDimensionChangesInDrain = 0
 
     init(database: NotchBrainDatabase) {
-        self.init(database: database, configuration: Configuration())
+        self.init(database: database, configuration: Configuration(defaults: .standard))
     }
 
     init(
@@ -205,6 +223,12 @@ actor IndexingJobCoordinator {
             try? await database.setMetadata(EmbeddingIndex.metadataKey, value: indexIdentifier)
         }
 
+        // Folder sources are ranked before anything counts what they miss,
+        // so the backfill sees each one's budget, not its whole size.
+        if !request.embeddingModel.isEmpty {
+            await refreshEmbeddingBudgets(now: passStartedAt)
+        }
+
         if !embeddingIsHalted,
            let queued = try? await database.queueEmbeddingBackfill(
                indexIdentifier: indexIdentifier,
@@ -222,7 +246,14 @@ actor IndexingJobCoordinator {
             guard !Task.isCancelled else { return }
             switch job.kind {
             case .graphExtraction:
-                await processGraphExtraction(job)
+                switch await processGraphExtraction(job) {
+                case .finished:
+                    break
+                case .yielded:
+                    rerunRequested = true
+                case .paused:
+                    return
+                }
             case .embedding:
                 guard !embeddingIsHalted, sourceRetryNotBefore[job.sourceID] == nil else { continue }
                 let outcome = await processEmbedding(
@@ -325,8 +356,21 @@ actor IndexingJobCoordinator {
         run.job.detail = "Embedding chunks in batches of \(run.batchSize)."
         run.job.updatedAt = now()
         guard await checkpoint(run.job) else { return .finished }
+        // A commit since the pass began may have changed a folder's ranking.
+        // A folder is embedded only in its ranked, budgeted order: without a
+        // ranking it waits rather than being embedded uncapped.
+        if await isBudgetedSource(run.job.sourceID) {
+            await refreshEmbeddingBudgets(now: now())
+            guard (try? await database.hasEmbeddingBudget(sourceID: run.job.sourceID)) == true else {
+                logger.error("Embedding job deferred: folder source has no embedding ranking")
+                return await fail(run, stop: EmbeddingStop(
+                    failure: EmbeddingAttemptFailure(kind: .storage, description: "The folder's embedding order could not be computed."),
+                    stopsEmbeddingPass: false
+                ))
+            }
+        }
 
-        var cursor: UUID?
+        var cursor: EmbeddingWorkItem?
         var batchesSinceYieldCheck = 0
         while true {
             guard !Task.isCancelled else { return await pause(run) }
@@ -336,7 +380,8 @@ actor IndexingJobCoordinator {
                 batch = try await database.chunksMissingEmbedding(
                     sourceID: run.job.sourceID,
                     indexIdentifier: indexIdentifier,
-                    afterChunkID: cursor,
+                    afterChunkID: cursor?.chunkID,
+                    afterPosition: cursor?.priorityPosition,
                     limit: run.batchSize,
                     now: now()
                 )
@@ -352,7 +397,7 @@ actor IndexingJobCoordinator {
             switch await embed(batch, policy: firstTryPolicy, isSplitPart: false, run: &run) {
             case .done:
                 // Every chunk of the batch is now stored or set aside.
-                cursor = lastItem.chunkID
+                cursor = lastItem
                 if run.timedOutChunkWasSetAside {
                     // One chunk was the reason for the timeouts, not the size
                     // of the batch.
@@ -465,17 +510,41 @@ actor IndexingJobCoordinator {
         EmbeddingAttemptPolicy(attempts: 1, timeoutAttempts: 1)
     }
 
+    private func isBudgetedSource(_ sourceID: UUID) async -> Bool {
+        guard let kind = (try? await database.source(id: sourceID))?.kind,
+              let sourceKind = SourceConnectorKind(rawValue: kind) else { return false }
+        return EmbeddingBudget.budgetedKinds.contains(sourceKind)
+    }
+
+    /// Ranks the folder sources against the shared budget. A failure is
+    /// logged (counts only); the folder jobs then wait for a ranking.
+    private func refreshEmbeddingBudgets(now date: Date) async {
+        do {
+            _ = try await database.refreshEmbeddingBudgets(
+                chunkLimit: configuration.folderEmbeddingChunkLimit,
+                now: date
+            )
+        } catch {
+            logger.error("Embedding budget ranking failed; folder sources wait for the next pass")
+        }
+    }
+
     /// Whether index work other than this job could run now: any open graph
     /// job, an open embedding job of another source that is not waiting out a
     /// cooldown, or a source whose cooldown has ended (the next pass re-queues
     /// it). Another embedding job of the same source would only do this job's
     /// work, so it is no reason to step aside.
-    private func otherIndexWorkIsOpen(besides job: IndexingJob) async -> Bool {
+    ///
+    /// With `countingOwnSourceEmbedding` (a graph job), the embedding job of
+    /// the job's own source counts too, so a long extraction does not hold up
+    /// the semantic index of the source it is reading.
+    private func otherIndexWorkIsOpen(besides job: IndexingJob, countingOwnSourceEmbedding: Bool = false) async -> Bool {
         let checkedAt = now()
         if sourceRetryNotBefore.contains(where: { $0.key != job.sourceID && $0.value <= checkedAt }) {
             return true
         }
-        let sourcesToIgnore = Set(sourceRetryNotBefore.keys).union([job.sourceID])
+        var sourcesToIgnore = Set(sourceRetryNotBefore.keys)
+        if !countingOwnSourceEmbedding { sourcesToIgnore.insert(job.sourceID) }
         let openJobCount = try? await database.openIndexingJobCount(
             excluding: job.id,
             ignoringEmbeddingJobsOf: sourcesToIgnore
@@ -653,38 +722,72 @@ actor IndexingJobCoordinator {
     /// is the problem, not the chunk that failed just before it.
     private static let modelCheckInput = "NotchBrain embedding model check"
 
-    private func processGraphExtraction(_ queuedJob: IndexingJob) async {
+    /// Extracts graph facts for the job's chunks one page at a time: each page
+    /// is loaded, extracted and saved in its own transaction, and the job's
+    /// progress is saved with it, so memory stays at one page and a pause, a
+    /// yield or a crash resumes after the last saved page. Every few pages
+    /// the job steps aside if other index work is open.
+    private func processGraphExtraction(_ queuedJob: IndexingJob) async -> GraphJobOutcome {
         var job = queuedJob
         guard await sourceExists(job.sourceID) else {
             await cancelForMissingSource(job)
-            return
+            return .finished
         }
         job.state = .processing
         job.attempts += 1
         job.detail = "Processing local index work."
         job.updatedAt = now()
-        guard await checkpoint(job) else { return }
+        guard await checkpoint(job) else { return .finished }
 
+        let pageSize = max(1, configuration.graphExtractionPageSize)
+        var pagesSinceYieldCheck = 0
         do {
+            while job.processedChunkCount < job.chunkIDs.count {
+                try Task.checkCancellation()
+                let start = max(0, job.processedChunkCount)
+                let end = min(job.chunkIDs.count, start + pageSize)
+                // Deterministic evidence is extracted synchronously inside this durable background
+                // job. A local chat model may enrich ambiguous text in a later job pass; it is
+                // deliberately never invoked from search or the UI interaction path.
+                let chunks = try await database.chunks(ids: Array(job.chunkIDs[start..<end]))
+                let mutation = DeterministicGraphExtractor().extract(from: chunks)
+                var progressed = job
+                progressed.processedChunkCount = end
+                progressed.detail = "Graph facts saved for \(end) of \(job.chunkIDs.count) chunks."
+                progressed.updatedAt = now()
+                try await database.save(graph: mutation, recordingProgressOf: progressed)
+                job = progressed
+                await Task.yield()
+
+                pagesSinceYieldCheck += 1
+                if job.processedChunkCount < job.chunkIDs.count,
+                   pagesSinceYieldCheck >= configuration.graphPagesBeforeYield {
+                    pagesSinceYieldCheck = 0
+                    if await otherIndexWorkIsOpen(besides: job, countingOwnSourceEmbedding: true) {
+                        job.state = .pending
+                        job.attempts = max(0, job.attempts - 1)
+                        job.detail = "Graph facts saved for \(job.processedChunkCount) of \(job.chunkIDs.count) chunks, then made way for other index work; continues in the next pass."
+                        job.updatedAt = now()
+                        _ = await checkpoint(job)
+                        return .yielded
+                    }
+                }
+            }
             try Task.checkCancellation()
-            // Deterministic evidence is extracted synchronously inside this durable background
-            // job. A local chat model may enrich ambiguous text in a later job pass; it is
-            // deliberately never invoked from search or the UI interaction path.
-            let chunks = try await database.chunks(ids: job.chunkIDs)
-            try await database.save(graph: DeterministicGraphExtractor().extract(from: chunks))
-            job.detail = "Graph facts saved for \(chunks.count) chunks."
+            job.detail = "Graph facts saved for \(job.chunkIDs.count) chunks."
             job.state = .completed
         } catch is CancellationError {
             // The app is quitting. Nothing re-queues a cancelled job, so it
-            // stays open and the next pass runs it.
+            // stays open and the next pass resumes after the last saved page.
             job.state = .pending
-            job.detail = "Paused before local index work completed; resumes on the next pass."
+            job.detail = "Paused after \(job.processedChunkCount) of \(job.chunkIDs.count) chunks; resumes on the next pass."
         } catch {
             job.state = .failed
             job.detail = "Local index work failed: \(error.localizedDescription)"
         }
         job.updatedAt = now()
         _ = await checkpoint(job)
+        return job.state == .pending ? .paused : .finished
     }
 
     private func retryDelay(afterFailedAttempts failedAttempts: Int) -> Duration {
@@ -787,6 +890,14 @@ private struct EmbeddingRun {
     var skippedCount = 0
     var skippedInARow = 0
     var timedOutChunkWasSetAside = false
+}
+
+private enum GraphJobOutcome {
+    case finished
+    /// Stepped aside for other open index work; the next pass continues it.
+    case yielded
+    /// Cancelled; the job stays open.
+    case paused
 }
 
 /// How often one request is tried before it counts as failed.

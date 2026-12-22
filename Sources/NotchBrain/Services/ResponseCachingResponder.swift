@@ -7,26 +7,78 @@ protocol SourceRevisionProviding: Sendable {
 
 extension LocalSourceRepository: SourceRevisionProviding {}
 
-protocol ResponseCaching: Sendable {
-    func response(for key: ResponseCacheKey) async -> String?
-    func store(_ response: String, for key: ResponseCacheKey) async
+/// A cached answer: its text and the index chunks it cites, so a replay
+/// hands the caller the same grounding a fresh answer would (a follow-up to
+/// it then carries those chunks over).
+struct CachedResponse: Sendable, Equatable {
+    let text: String
+    let citedChunkIDs: [UUID]
+
+    init(text: String, citedChunkIDs: [UUID] = []) {
+        self.text = text
+        self.citedChunkIDs = citedChunkIDs
+    }
 }
 
+protocol ResponseCaching: Sendable {
+    func response(for key: ResponseCacheKey) async -> CachedResponse?
+    func store(_ response: CachedResponse, for key: ResponseCacheKey) async
+}
+
+/// What a cached answer was produced from. Two questions share an answer
+/// only when everything here matches.
 struct ResponseCacheKey: Sendable, Hashable {
+    /// The version of everything between the question and the answer that
+    /// the rest of the key does not capture: planning, retrieval, evidence
+    /// selection, the prompt texts, `OllamaChatOptions` (context size, answer
+    /// length, temperature), the answer checks.
+    ///
+    /// Bump it in every change to retrieval, prompting or the chat options,
+    /// so no answer the old pipeline wrote is ever replayed. Keys written
+    /// before the version existed (it starts at 2; 1 was the unversioned key)
+    /// hash material without it, so none of them can match a key built now.
+    /// 3: folder sources embed a ranked, budgeted subset (Task C4).
+    /// 4: structured questions are answered by typed operations (Task 10).
+    static let pipelineVersion = 4
+
     let value: String
     let model: String
     let sourceRevision: String
 
-    init(prompt: String, conversation: [ChatMessage], model: String, sourceRevision: String) {
+    /// - Parameters:
+    ///   - model: The chat model.
+    ///   - embeddingIndex: `EmbeddingIndex.currentIdentifier` of the
+    ///     embedding model: vector search ranks by it.
+    ///   - currentDate: Every prompt carries the local date, so an answer
+    ///     may say "tomorrow" without the question saying so; the key holds
+    ///     the local calendar day (ISO, in `timeZone`) and the time zone.
+    init(
+        prompt: String,
+        conversation: [ChatMessage],
+        model: String,
+        embeddingIndex: String,
+        sourceRevision: String,
+        currentDate: Date,
+        timeZone: TimeZone,
+        pipelineVersion: Int = Self.pipelineVersion
+    ) {
         self.model = model
         self.sourceRevision = sourceRevision
         let history = conversation.suffix(8).map { message in
             let grounding = message.groundingSourceIDs.sorted().joined(separator: ",")
-            // A follow-up retrieves the chunks the previous answer cited.
             let chunks = message.groundingChunkIDs.map(\.uuidString).joined(separator: ",")
             return "\(message.role.rawValue):\(Self.normalize(message.text)):grounding=\(grounding):chunks=\(chunks)"
         }.joined(separator: "\n")
-        let material = [model, sourceRevision, history, Self.normalize(prompt)].joined(separator: "\n---\n")
+        let material = [
+            "pipeline=\(pipelineVersion)",
+            model,
+            "embedding=\(embeddingIndex)",
+            sourceRevision,
+            "day=\(PromptDate(currentDate, timeZone: timeZone).isoDate)",
+            "zone=\(timeZone.identifier)",
+            history,
+            Self.normalize(prompt),
+        ].joined(separator: "\n---\n")
         value = Self.digest(material)
     }
 
@@ -43,11 +95,11 @@ struct ResponseCacheKey: Sendable, Hashable {
 }
 
 actor InMemoryResponseCache: ResponseCaching {
-    private var responses: [ResponseCacheKey: String] = [:]
+    private var responses: [ResponseCacheKey: CachedResponse] = [:]
 
-    func response(for key: ResponseCacheKey) -> String? { responses[key] }
+    func response(for key: ResponseCacheKey) -> CachedResponse? { responses[key] }
 
-    func store(_ response: String, for key: ResponseCacheKey) {
+    func store(_ response: CachedResponse, for key: ResponseCacheKey) {
         responses[key] = response
     }
 }
@@ -59,11 +111,11 @@ actor LocalResponseCache: ResponseCaching {
         self.database = database
     }
 
-    func response(for key: ResponseCacheKey) async -> String? {
+    func response(for key: ResponseCacheKey) async -> CachedResponse? {
         try? await database.cachedResponse(for: key.value)
     }
 
-    func store(_ response: String, for key: ResponseCacheKey) async {
+    func store(_ response: CachedResponse, for key: ResponseCacheKey) async {
         try? await database.saveCachedResponse(
             response,
             key: key.value,
@@ -78,20 +130,31 @@ struct ResponseCachingResponder: ChatResponder {
     let cache: any ResponseCaching
     let sourceRevisionProvider: any SourceRevisionProviding
     let selectedModel: @MainActor @Sendable () -> String
+    let selectedEmbeddingModel: @MainActor @Sendable () -> String
     let queryPlanner: LocalQueryPlanner
+    /// The clock and time zone the prompt's date is read in
+    /// (`LocalSystemProfileProvider` uses the same defaults).
+    let now: @Sendable () -> Date
+    let timeZone: @Sendable () -> TimeZone
 
     init(
         upstream: any ChatResponder,
         cache: any ResponseCaching,
         sourceRevisionProvider: any SourceRevisionProviding,
         selectedModel: @escaping @MainActor @Sendable () -> String,
-        queryPlanner: LocalQueryPlanner = LocalQueryPlanner()
+        selectedEmbeddingModel: @escaping @MainActor @Sendable () -> String = { LocalModelProfile.lightweightEmbedding.rawValue },
+        queryPlanner: LocalQueryPlanner = LocalQueryPlanner(),
+        now: @escaping @Sendable () -> Date = { Date() },
+        timeZone: @escaping @Sendable () -> TimeZone = { TimeZone.autoupdatingCurrent }
     ) {
         self.upstream = upstream
         self.cache = cache
         self.sourceRevisionProvider = sourceRevisionProvider
         self.selectedModel = selectedModel
+        self.selectedEmbeddingModel = selectedEmbeddingModel
         self.queryPlanner = queryPlanner
+        self.now = now
+        self.timeZone = timeZone
     }
 
     func respond(to prompt: String) async throws -> String {
@@ -125,37 +188,65 @@ struct ResponseCachingResponder: ChatResponder {
                     records: [],
                     conversation: conversation
                 )
-                // An answer built from attached context (clipboard, selected
-                // text) is never read from or written to the cache.
-                guard request.attachedContext.isEmpty, Self.isCacheable(plan, prompt: prompt) else {
+                // The same follow-up test retrieval uses: a follow-up is
+                // searched with earlier questions and carries chunks over.
+                let isFollowUp = queryPlanner.followUp(prompt: prompt, conversation: conversation) != nil
+                guard ResponseCachePolicy.mayUseCache(
+                    question: prompt,
+                    attachedContext: request.attachedContext,
+                    plan: plan,
+                    isFollowUp: isFollowUp
+                ) else {
                     await Self.forward(upstream.stream(request), to: continuation)
                     return
                 }
 
                 let model = await selectedModel()
+                let embeddingModel = await selectedEmbeddingModel()
                 let revision = await sourceRevisionProvider.currentSourceRevision()
                 let key = ResponseCacheKey(
                     prompt: prompt,
                     conversation: conversation,
                     model: model,
-                    sourceRevision: revision
+                    embeddingIndex: EmbeddingIndex.currentIdentifier(embeddingModel: embeddingModel),
+                    sourceRevision: revision,
+                    currentDate: now(),
+                    timeZone: timeZone()
                 )
 
-                if let cached = await cache.response(for: key) {
-                    continuation.yield(cached)
+                // A stored answer the current rules would refuse is not
+                // replayed either.
+                if let cached = await cache.response(for: key), ResponseCachePolicy.mayStore(cached.text) {
+                    request.grounding?.record(cached.citedChunkIDs)
+                    continuation.yield(cached.text)
                     continuation.finish()
                     return
                 }
 
+                // The upstream reports the chunks its answer cites; they are
+                // kept with the answer even when the caller does not ask.
+                let grounding = request.grounding ?? AnswerGroundingRecorder()
+                let upstreamRequest = request.grounding == nil
+                    ? ChatRequest(
+                        question: request.question,
+                        attachedContext: request.attachedContext,
+                        conversation: request.conversation,
+                        grounding: grounding,
+                        activity: request.activity
+                    )
+                    : request
                 var response = ""
                 do {
-                    for try await token in upstream.stream(request) {
+                    for try await token in upstream.stream(upstreamRequest) {
                         try Task.checkCancellation()
                         response.append(token)
                         continuation.yield(token)
                     }
-                    if Self.isReusable(response) {
-                        await cache.store(response, for: key)
+                    if ResponseCachePolicy.mayStore(response) {
+                        await cache.store(
+                            CachedResponse(text: response, citedChunkIDs: grounding.chunkIDs),
+                            for: key
+                        )
                     }
                     continuation.finish()
                 } catch is CancellationError {
@@ -183,28 +274,5 @@ struct ResponseCachingResponder: ChatResponder {
         } catch {
             continuation.finish(throwing: error)
         }
-    }
-
-    private static func isCacheable(_ plan: LocalQueryPlan, prompt: String) -> Bool {
-        if LocalFileReadTool.isFileContentRequest(prompt) { return false }
-        switch plan {
-        case .system, .restricted, .connectorCapability, .connector:
-            return false
-        case .evidenceSearch, .casual:
-            return true
-        }
-    }
-
-    private static func isReusable(_ response: String) -> Bool {
-        let normalized = response.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !normalized.isEmpty else { return false }
-        let transientMarkers = [
-            "i couldn't complete that local response",
-            "i couldn't find matching material",
-            "i found relevant local material, but i couldn't verify",
-            "didn't respond in time",
-            "check ollama in settings"
-        ]
-        return !transientMarkers.contains { normalized.contains($0) }
     }
 }

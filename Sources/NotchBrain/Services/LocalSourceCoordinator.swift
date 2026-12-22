@@ -237,6 +237,16 @@ actor LocalSourceCoordinator {
                     try await repository.invalidateIndexFormat(for: id)
                     record.configuration.fileFingerprints = [:]
                 }
+                // A source read under other content rules (or before they
+                // existed) is read again in full, so files those rules now
+                // leave out or cut are found even though they did not change.
+                // The new version is recorded by the commit that applies it.
+                if let rulesVersion = fileBackedConnector.indexingRulesVersion,
+                   record.configuration.indexingRulesVersion != rulesVersion,
+                   priorVerifiedHealth != nil || !record.configuration.fileFingerprints.isEmpty {
+                    try await repository.invalidateIndexFormat(for: id)
+                    record.configuration.fileFingerprints = [:]
+                }
                 let outcome = try await scanAndCommit(
                     using: fileBackedConnector,
                     record: record,
@@ -356,6 +366,12 @@ actor LocalSourceCoordinator {
         logger.notice(
             "Connector scan completed: \(record.kind.rawValue, privacy: .public), changed \(result.changedDocuments.count, privacy: .public), present \(result.presentExternalIDs.count, privacy: .public), elapsed_ms \(Int(Date.now.timeIntervalSince(scanStartedAt) * 1_000), privacy: .public)"
         )
+        if let exclusions = result.exclusions {
+            // Counts only, per reason.
+            logger.notice(
+                "Connector scan left out: \(record.kind.rawValue, privacy: .public), \(exclusions.logDescription, privacy: .public)"
+            )
+        }
         if let latest = await repository.record(id: id), latest.status == .paused {
             return FileBackedSyncOutcome(record: latest, changedExternalIDs: [])
         }
@@ -366,6 +382,12 @@ actor LocalSourceCoordinator {
         var committed = record
         committed.configuration.initialSyncCompleted = true
         Self.markSucceeded(&committed, at: .now)
+        if let exclusions = result.exclusions {
+            committed.scanExclusions = exclusions
+        }
+        if let rulesVersion = connector.indexingRulesVersion {
+            committed.configuration.indexingRulesVersion = rulesVersion
+        }
 
         // Most refreshes find nothing changed. Reconciling anyway re-counts
         // every document, chunk and search row of the source inside one
@@ -620,6 +642,16 @@ actor LocalSourceCoordinator {
     func pause(id: UUID) async throws {
         guard var record = await repository.record(id: id) else { return }
         record.status = .paused
+        try await repository.save(record)
+    }
+
+    /// Whether a folder source indexes linked Git worktrees that duplicate a
+    /// repository in the same folder. The next sync applies it: those files
+    /// enter or leave the scan's fingerprints, and the commit adds or removes them.
+    func setIncludesLinkedWorktrees(_ includes: Bool, id: UUID) async throws {
+        guard var record = await repository.record(id: id),
+              record.configuration.includesLinkedWorktrees != includes else { return }
+        record.configuration.includesLinkedWorktrees = includes
         try await repository.save(record)
     }
 

@@ -214,6 +214,13 @@ struct SourceConnectorConfiguration: Codable, Equatable, Sendable {
     var initialSyncCompleted: Bool
     var excludedRelativePaths: [String]
     var fileFingerprints: [String: FileFingerprint]
+    /// `FolderIndexingRules.contentRulesVersion` of the rules the source's
+    /// last verified commit was read with. A different version makes the next
+    /// sync read every file again, so the new rules apply to all of them.
+    var indexingRulesVersion: String?
+    /// Index linked Git worktrees even when they duplicate a repository in the
+    /// same folder (folder sources; off by default).
+    var includesLinkedWorktrees: Bool
 
     init(
         accountName: String? = nil,
@@ -227,7 +234,9 @@ struct SourceConnectorConfiguration: Codable, Equatable, Sendable {
         syncOffset: Int? = nil,
         initialSyncCompleted: Bool = false,
         excludedRelativePaths: [String] = [],
-        fileFingerprints: [String: FileFingerprint] = [:]
+        fileFingerprints: [String: FileFingerprint] = [:],
+        indexingRulesVersion: String? = nil,
+        includesLinkedWorktrees: Bool = false
     ) {
         self.accountName = accountName
         self.containerName = containerName
@@ -241,6 +250,8 @@ struct SourceConnectorConfiguration: Codable, Equatable, Sendable {
         self.initialSyncCompleted = initialSyncCompleted
         self.excludedRelativePaths = excludedRelativePaths
         self.fileFingerprints = fileFingerprints
+        self.indexingRulesVersion = indexingRulesVersion
+        self.includesLinkedWorktrees = includesLinkedWorktrees
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -256,6 +267,8 @@ struct SourceConnectorConfiguration: Codable, Equatable, Sendable {
         case initialSyncCompleted
         case excludedRelativePaths
         case fileFingerprints
+        case indexingRulesVersion
+        case includesLinkedWorktrees
     }
 
     init(from decoder: Decoder) throws {
@@ -272,6 +285,8 @@ struct SourceConnectorConfiguration: Codable, Equatable, Sendable {
         initialSyncCompleted = try container.decodeIfPresent(Bool.self, forKey: .initialSyncCompleted) ?? false
         excludedRelativePaths = try container.decodeIfPresent([String].self, forKey: .excludedRelativePaths) ?? []
         fileFingerprints = try container.decodeIfPresent([String: FileFingerprint].self, forKey: .fileFingerprints) ?? [:]
+        indexingRulesVersion = try container.decodeIfPresent(String.self, forKey: .indexingRulesVersion)
+        includesLinkedWorktrees = try container.decodeIfPresent(Bool.self, forKey: .includesLinkedWorktrees) ?? false
     }
 }
 
@@ -279,6 +294,18 @@ struct FileFingerprint: Codable, Equatable, Sendable {
     let byteCount: Int64
     let modifiedAt: Date?
     let documentExternalIDs: [String]
+    /// What the folder rules did with the item when it was last read: left
+    /// out for its content (then `documentExternalIDs` is empty) or indexed
+    /// only up to the chunk cap. A `FolderScanExclusionReason` raw value, so
+    /// an unchanged file is counted without being read again.
+    var scanNote: String?
+
+    init(byteCount: Int64, modifiedAt: Date?, documentExternalIDs: [String], scanNote: String? = nil) {
+        self.byteCount = byteCount
+        self.modifiedAt = modifiedAt
+        self.documentExternalIDs = documentExternalIDs
+        self.scanNote = scanNote
+    }
 }
 
 struct ConnectorDocument: Codable, Identifiable, Equatable, Sendable {
@@ -336,6 +363,9 @@ struct ConnectorRecord: Codable, Identifiable, Equatable, Sendable {
     /// `SyncRetryBackoff` spaces automatic retries from them.
     var consecutiveSyncFailures: Int?
     var lastSyncFailure: Date?
+    /// What the latest successful folder scan left out of the index, or kept
+    /// only in part, by reason. Counts only; nil for other kinds of source.
+    var scanExclusions: FolderScanExclusions?
 
     init(
         id: UUID = UUID(),
@@ -348,7 +378,8 @@ struct ConnectorRecord: Codable, Identifiable, Equatable, Sendable {
         documentCount: Int = 0,
         syncProgress: String? = nil,
         consecutiveSyncFailures: Int? = nil,
-        lastSyncFailure: Date? = nil
+        lastSyncFailure: Date? = nil,
+        scanExclusions: FolderScanExclusions? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -361,6 +392,7 @@ struct ConnectorRecord: Codable, Identifiable, Equatable, Sendable {
         self.syncProgress = syncProgress
         self.consecutiveSyncFailures = consecutiveSyncFailures
         self.lastSyncFailure = lastSyncFailure
+        self.scanExclusions = scanExclusions
     }
 }
 

@@ -19,7 +19,7 @@ final class RealDataEvalTests: XCTestCase {
         let defaultDataDirectory = FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("MacBrain", isDirectory: true)
-        let configuration = RealDataEvalConfiguration(
+        var configuration = RealDataEvalConfiguration(
             dataDirectory: environment["NOTCHBRAIN_EVAL_DATA_DIR"].map {
                 URL(fileURLWithPath: $0, isDirectory: true)
             } ?? defaultDataDirectory,
@@ -33,6 +33,10 @@ final class RealDataEvalTests: XCTestCase {
             embeddingModel: environment["NOTCHBRAIN_LIVE_EMBEDDING_MODEL"] ?? "nomic-embed-text",
             revision: Self.gitRevision(in: repositoryRoot)
         )
+        configuration.preparation = try EvalPreparationOptions.parse(environment: environment)
+        configuration.preparedCacheRoot = environment["NOTCHBRAIN_EVAL_PREPARED_CACHE_DIR"].map {
+            URL(fileURLWithPath: $0, isDirectory: true)
+        } ?? repositoryRoot.appendingPathComponent("eval/snapshots", isDirectory: true)
         let runner = RealDataEvalRunner(
             configuration: configuration,
             provider: OllamaProvider(client: OllamaClient(firstTokenTimeout: .seconds(60)))
@@ -45,6 +49,7 @@ final class RealDataEvalTests: XCTestCase {
             throw XCTSkip(skip.description)
         }
         print(EvalReportRenderer.summaryTables(result.report))
+        print(EvalReportRenderer.preparationSection(result.report))
         print("Results: \(result.markdownURL.path)")
     }
 

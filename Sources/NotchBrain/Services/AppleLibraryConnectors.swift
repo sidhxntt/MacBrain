@@ -25,26 +25,61 @@ struct BooksConnector: SourceConnector {
         self.libraryLocator = libraryLocator
     }
 
+    /// Core Data dates Books may keep per asset: when it joined the library
+    /// and when it was last opened. Older libraries can lack either column,
+    /// so each is read only when the table has it.
+    static let dateColumns = (added: "ZCREATIONDATE", lastOpened: "ZLASTOPENDATE")
+
     func sync(record: ConnectorRecord) async throws -> [ConnectorDocument] {
         let databaseURL = try resolvedDatabaseURL()
-        let query = "SELECT ZASSETID, COALESCE(ZTITLE, ''), COALESCE(ZAUTHOR, ''), COALESCE(ZPATH, '') FROM ZBKLIBRARYASSET WHERE ZTITLE IS NOT NULL;"
+        let columnsOutput = try await reader.read(
+            databaseURL: databaseURL,
+            queries: ["SELECT name FROM pragma_table_info('ZBKLIBRARYASSET');"],
+            sourceName: "your Apple Books library"
+        )[0]
+        let columns = Set(columnsOutput.split(whereSeparator: \.isNewline).map { $0.uppercased() })
         let output = try await reader.read(
             databaseURL: databaseURL,
-            queries: [query],
+            queries: [Self.libraryQuery(columns: columns)],
             sourceName: "your Apple Books library"
         )[0]
         return output.split(whereSeparator: \.isNewline).compactMap { row in
             let parts = row.split(separator: "\u{1F}", omittingEmptySubsequences: false).map(String.init)
-            guard parts.count == 4 else { return nil }
+            guard parts.count == 4 || parts.count == 6 else { return nil }
+            let added = parts.count == 6 ? Self.positiveDate(parts[4]) : nil
+            let lastOpened = parts.count == 6 ? Self.positiveDate(parts[5]) : nil
+            var metadata = ["author": parts[2], "path": parts[3]]
+            if let added { metadata["added"] = ConnectorMetadataDate.instantString(added) }
+            if let lastOpened { metadata["lastOpened"] = ConnectorMetadataDate.instantString(lastOpened) }
             return ConnectorDocument(
                 connectorID: record.id,
                 externalID: parts[0].isEmpty ? parts[1] : parts[0],
                 title: parts[1].isEmpty ? "Untitled book" : parts[1],
                 text: "Author: \(parts[2])\nLibrary path: \(parts[3])",
                 sourceLabel: "Apple Books",
-                metadata: ["author": parts[2], "path": parts[3]]
+                createdAt: added,
+                modifiedAt: lastOpened ?? added,
+                metadata: metadata
             )
         }
+    }
+
+    /// Six columns whatever the schema: a date column the table lacks is ''.
+    /// Core Data counts seconds from 2001-01-01 UTC; 0 means never.
+    static func libraryQuery(columns: Set<String>) -> String {
+        func date(_ column: String) -> String {
+            guard columns.contains(column) else { return "''" }
+            return "COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', NULLIF(\(column), 0) + 978307200, 'unixepoch'), '')"
+        }
+        return """
+            SELECT ZASSETID, COALESCE(ZTITLE, ''), COALESCE(ZAUTHOR, ''), COALESCE(ZPATH, ''), \
+            \(date(dateColumns.added)), \(date(dateColumns.lastOpened)) \
+            FROM ZBKLIBRARYASSET WHERE ZTITLE IS NOT NULL;
+            """
+    }
+
+    private static func positiveDate(_ text: String) -> Date? {
+        ConnectorMetadataDate.parsedInstant(text).flatMap { $0.timeIntervalSince1970 > 0 ? $0 : nil }
     }
 
     private func resolvedDatabaseURL() throws -> URL {

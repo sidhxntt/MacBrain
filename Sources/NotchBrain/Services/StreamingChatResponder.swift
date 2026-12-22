@@ -139,8 +139,29 @@ struct StreamingChatResponder: ChatResponder {
                         for: operation,
                         scope: scope
                     )
+                    if let fallback = answer.fallbackScope {
+                        // The typed operation found nothing to answer with:
+                        // the question is searched like any other.
+                        Self.logger.info(
+                            "structured_fallback=true scoped=\(fallback.kinds != nil)"
+                        )
+                        trace = RetrievalTraceRecorder(
+                            sink: retrievalTrace,
+                            plan: .evidenceSearch(scope: fallback.kinds),
+                            route: "structured-fallback"
+                        )
+                        searchesEvidence = true
+                        evidenceScope = fallback.kinds
+                        break
+                    }
                     let response = answer.text
                     continuation.yield(response)
+                    // Documents listed with citation markers carry their IDs,
+                    // so the trace's citations resolve to them.
+                    let cited = Dictionary(
+                        answer.evidence.map { ($0.chunkID, $0.citationID) },
+                        uniquingKeysWith: { first, _ in first }
+                    )
                     trace.emit(
                         terminal: "connector-query",
                         answer: response,
@@ -148,7 +169,8 @@ struct StreamingChatResponder: ChatResponder {
                             .document(
                                 document,
                                 connectorKind: records.first { $0.id == document.connectorID }?
-                                    .kind.rawValue ?? ""
+                                    .kind.rawValue ?? "",
+                                citationID: cited[document.id] ?? ""
                             )
                         }
                     )
@@ -449,10 +471,12 @@ struct StreamingChatResponder: ChatResponder {
 
     /// The reply when a question named sources and nothing in them matched.
     static func noEvidenceMessage(semanticIncomplete: Bool) -> String {
-        let base = "I couldn't find matching material in the selected connected sources."
-        guard semanticIncomplete else { return base }
-        return base + " " + indexStillPreparingNote
+        semanticIncomplete ? scopedNoEvidenceWhileIndexingMessage : scopedNoEvidenceMessage
     }
+
+    /// `scopedNoEvidenceMessage` while meaning-based search could not yet
+    /// see every item in the named sources.
+    static let scopedNoEvidenceWhileIndexingMessage = scopedNoEvidenceMessage + " " + indexStillPreparingNote
 
     /// The reply when a question about the user found nothing while
     /// meaning-based search could not yet see every item: "not indexed yet"
@@ -647,7 +671,7 @@ struct StreamingChatResponder: ChatResponder {
             "- [\(evidence.citationID)] \(evidence.sourceTitle): \(cleanedExcerpt(evidence.excerpt))"
         }.joined(separator: "\n\n")
         let sources = CitationValidator.renderedSources(for: boundedEvidence)
-        return "Here is the matching local evidence:\n\n\(excerpts)\n\n\(sources)"
+        return "\(evidenceFallbackOpening)\n\n\(excerpts)\n\n\(sources)"
     }
 
     private static func requiresEveryLabeledFact(_ prompt: String) -> Bool {
@@ -897,7 +921,15 @@ struct StreamingChatResponder: ChatResponder {
         logger.info("terminal=\(category, privacy: .public) duration=\(elapsed, privacy: .public)")
     }
 
-    private static let providerUnavailableMessage =
+    /// The `local-no-evidence` reply: a scoped question with no evidence.
+    static let scopedNoEvidenceMessage =
+        "I couldn't find matching material in the selected connected sources."
+
+    /// How the raw-evidence fallback (`citation-fallback`,
+    /// `lexical-fallback`) opens.
+    static let evidenceFallbackOpening = "Here is the matching local evidence:"
+
+    static let providerUnavailableMessage =
         "I couldn't complete that local response because Ollama or the selected model is unavailable. Check Ollama in Settings, then try again."
 }
 

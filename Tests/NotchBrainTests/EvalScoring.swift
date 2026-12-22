@@ -110,12 +110,19 @@ struct EvalQuestionScore: Codable, Equatable, Sendable {
     let answerCorrect: Bool
     /// `answerCorrect` and not a fallback.
     let answerCorrectModel: Bool
+    /// What the semantic (vector) step of the last retrieval stage covered;
+    /// `nil` when no semantic step ran.
+    var semanticSearch: EvalSemanticSearch? = nil
+    /// Vector search contributed at least one candidate; `nil` when no
+    /// semantic step ran.
+    var semantic: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, category, connector, route, terminal, candidateCount, evidenceCount
         case latencyMilliseconds = "latencyMs"
         case expectedRank, hitAt6, hitAt16, evidenceHit, citationHit, factsMatched, leaked
         case fallback, answerCorrect, answerCorrectModel
+        case semanticSearch, semantic
     }
 
     /// Writes every key; a metric that does not apply is an explicit `null`.
@@ -139,6 +146,30 @@ struct EvalQuestionScore: Codable, Equatable, Sendable {
         try container.encode(fallback, forKey: .fallback)
         try container.encode(answerCorrect, forKey: .answerCorrect)
         try container.encode(answerCorrectModel, forKey: .answerCorrectModel)
+        try container.encode(semanticSearch, forKey: .semanticSearch)
+        try container.encode(semantic, forKey: .semantic)
+    }
+}
+
+/// `VectorSearchSummary` as the results file writes it: counts only.
+struct EvalSemanticSearch: Codable, Equatable, Sendable {
+    /// Vector matches returned (each one is a retrieval candidate).
+    let matches: Int
+    /// Sources whose vectors were scored.
+    let searched: Int
+    /// Sources still being read when the search stopped waiting.
+    let pending: Int
+    /// Sources left out by the vector index's memory cap.
+    let skipped: Int
+    /// The question could not be embedded or searched.
+    let failed: Bool
+
+    init(_ summary: VectorSearchSummary) {
+        matches = summary.matchCount
+        searched = summary.searchedSourceCount
+        pending = summary.pendingSourceCount
+        skipped = summary.skippedSourceCount
+        failed = summary.failed
     }
 }
 
@@ -254,7 +285,11 @@ enum EvalScoring {
             leaked: leaked,
             fallback: fallback,
             answerCorrect: answerCorrect,
-            answerCorrectModel: answerCorrect && !fallback
+            answerCorrectModel: answerCorrect && !fallback,
+            semanticSearch: trace?.semanticSearch.map(EvalSemanticSearch.init),
+            // Every vector match is fused into the ranked candidates, so a
+            // match means vector search contributed a candidate.
+            semantic: trace?.semanticSearch.map { $0.matchCount > 0 }
         )
     }
 

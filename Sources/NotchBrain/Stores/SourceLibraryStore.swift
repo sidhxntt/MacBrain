@@ -300,6 +300,13 @@ final class SourceLibraryStore: ObservableObject {
         }
     }
 
+    func setIncludesLinkedWorktrees(_ includes: Bool, for record: ConnectorRecord) {
+        perform(for: record.id) {
+            try await self.coordinator.setIncludesLinkedWorktrees(includes, id: record.id)
+            _ = try await self.coordinator.sync(id: record.id)
+        }
+    }
+
     func resume(_ record: ConnectorRecord) {
         perform(for: record.id) {
             try await self.coordinator.resume(id: record.id)
@@ -576,7 +583,7 @@ final class SourceLibraryStore: ObservableObject {
             guard embeddedSinceBaseline > 0 else { continue }
             var coverage = baseline
             coverage.embeddedChunkCount = min(
-                baseline.liveChunkCount,
+                baseline.targetChunkCount,
                 baseline.embeddedChunkCount + embeddedSinceBaseline
             )
             health[sourceID]?.embeddingCoverage = coverage

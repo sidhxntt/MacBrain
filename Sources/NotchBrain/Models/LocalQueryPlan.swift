@@ -6,6 +6,41 @@ enum ConnectorQueryOperation: Equatable, Sendable {
     case oldest(limit: Int)
     case nextEvent
     case firstDueReminder
+    /// A typed operation with a date, person, status or folder filter.
+    case structured(StructuredOperation)
+}
+
+/// A typed operation and its named arguments, as the planner chose it.
+/// `ConnectorQueryService` calls the matching `LocalSourceRepository`
+/// function (`events(in:attendee:…)`, `mail(from:to:in:…)`, …).
+enum StructuredOperation: Equatable, Sendable {
+    case events(EventQuery)
+    case mail(MailQuery)
+    case messages(MessageQuery)
+    case reminders(ReminderQuery)
+    case notes(NoteQuery)
+
+    /// The one connector kind the operation reads.
+    var kind: SourceConnectorKind {
+        switch self {
+        case .events: .calendar
+        case .mail: .appleMail
+        case .messages: .messages
+        case .reminders: .reminders
+        case .notes: .appleNotes
+        }
+    }
+
+    /// The date filter, when the operation has one.
+    var range: StructuredDateFilter? {
+        switch self {
+        case .events(let query): query.range
+        case .mail(let query): query.range
+        case .messages(let query): query.range
+        case .reminders(let query): query.range
+        case .notes(let query): query.range
+        }
+    }
 }
 
 enum SystemQueryDomain: String, CaseIterable, Hashable, Sendable {

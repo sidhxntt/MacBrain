@@ -26,7 +26,7 @@ struct DatabaseSourceRevisionState: Sendable {
 }
 
 actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
-    static let currentSchemaVersion = 28
+    static let currentSchemaVersion = 30
 
     private let logger = Logger(subsystem: "com.macbrain.app", category: "connector-index")
     private let connection: SQLiteConnection
@@ -162,7 +162,7 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
     private func fileFingerprints(sourceID: UUID) throws -> [String: FileFingerprint] {
         if let stored = storedFileFingerprints[sourceID] { return stored }
         let rows = try connection.rows(
-            "SELECT fingerprint_key, byte_count, modified_at, document_external_ids FROM source_file_fingerprints WHERE source_id = ?",
+            "SELECT fingerprint_key, byte_count, modified_at, document_external_ids, scan_note FROM source_file_fingerprints WHERE source_id = ?",
             [.text(sourceID.uuidString)]
         )
         var fingerprints: [String: FileFingerprint] = [:]
@@ -182,7 +182,8 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
                 // them. A fingerprint matches only on an identical date, so a
                 // conversion that rounds would make every file look modified.
                 modifiedAt: (try? row.double("modified_at")).map(Date.init(timeIntervalSinceReferenceDate:)),
-                documentExternalIDs: documentExternalIDs
+                documentExternalIDs: documentExternalIDs,
+                scanNote: try? row.text("scan_note")
             )
         }
         storedFileFingerprints[sourceID] = fingerprints
@@ -199,9 +200,12 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
                 [.text(sourceID.uuidString)]
             )
         } else {
-            try connection.withPreparedStatement(Self.upsertFileFingerprintSQL) { upsert in
+            try connection.withPreparedStatement(Self.upsertNotedFileFingerprintSQL) { upsert in
                 for (key, fingerprint) in fingerprints where stored[key] != fingerprint {
-                    try upsert(try Self.fileFingerprintBindings(sourceID: sourceID.uuidString, key: key, fingerprint: fingerprint))
+                    try upsert(
+                        try Self.fileFingerprintBindings(sourceID: sourceID.uuidString, key: key, fingerprint: fingerprint)
+                            + [fingerprint.scanNote.map(SQLiteValue.text) ?? .null]
+                    )
                 }
             }
             try connection.withPreparedStatement(
@@ -215,6 +219,19 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
         storedFileFingerprints[sourceID] = fingerprints
     }
 
+    /// The runtime form, with the scan note of migration 30.
+    fileprivate static let upsertNotedFileFingerprintSQL = """
+        INSERT INTO source_file_fingerprints(source_id, fingerprint_key, byte_count, modified_at, document_external_ids, scan_note)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(source_id, fingerprint_key) DO UPDATE SET
+            byte_count = excluded.byte_count,
+            modified_at = excluded.modified_at,
+            document_external_ids = excluded.document_external_ids,
+            scan_note = excluded.scan_note
+        """
+
+    /// The form migration 24 writes with, before `scan_note` exists. It must
+    /// keep naming only the columns of that schema.
     fileprivate static let upsertFileFingerprintSQL = """
         INSERT INTO source_file_fingerprints(source_id, fingerprint_key, byte_count, modified_at, document_external_ids)
         VALUES (?, ?, ?, ?, ?)
@@ -827,6 +844,117 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
         return try rows.map(StoredDocument.init(row:))
     }
 
+    /// Every document of `sourceIDs` that passes the metadata conditions of
+    /// `filter` (not its `refinements`), in the filter's order, with an
+    /// empty text: names and "written by me" are decided on metadata, and
+    /// only the documents a typed answer uses are read in full afterwards.
+    /// A typed operation refines, counts and cuts this one list, so its count
+    /// and its items come from one read.
+    ///
+    /// At most `limit` rows (never more than `structuredCandidateLimit`);
+    /// `reachedLimit` says more rows matched than were returned.
+    func structuredCandidates(
+        sourceIDs: Set<UUID>,
+        matching filter: StructuredDocumentFilter,
+        limit: Int = structuredCandidateLimit
+    ) throws -> (documents: [StoredDocument], reachedLimit: Bool) {
+        try ensureMigrated()
+        guard !sourceIDs.isEmpty else { return ([], false) }
+        let boundedLimit = min(max(limit, 1), Self.structuredCandidateLimit)
+        let (whereSQL, whereBindings) = try structuredWhere(sourceIDs: sourceIDs, filter: filter)
+        let (orderSQL, orderBindings) = filter.sqlOrdering()
+        // One row past the limit tells a cut list from a complete one.
+        let rows = try connection.rows(
+            """
+            SELECT d.id AS id, d.source_id AS source_id, d.external_id AS external_id, d.title AS title,
+                   d.source_label AS source_label,
+                   d.content_hash AS content_hash, d.created_at AS created_at, d.modified_at AS modified_at,
+                   d.is_deleted AS is_deleted, d.metadata AS metadata
+            FROM documents d
+            WHERE \(whereSQL)
+            ORDER BY \(orderSQL)
+            LIMIT ?
+            """,
+            whereBindings + orderBindings.map(SQLiteValue.text) + [.integer(boundedLimit + 1)]
+        )
+        let decoder = JSONDecoder()
+        let documents = try rows.prefix(boundedLimit).map { try StoredDocument(candidateRow: $0, decoder: decoder) }
+        return (documents, rows.count > boundedLimit)
+    }
+
+    static let structuredCandidateLimit = 100_000
+
+    /// The user's own messages in the conversation documents with these IDs:
+    /// occurrences of `StructuredDocumentFilter.myMessageMarker`, counted
+    /// inside SQLite so no conversation text is loaded into memory.
+    func messagesWrittenByMe(ids: [UUID]) throws -> Int {
+        try ensureMigrated()
+        let marker = StructuredDocumentFilter.myMessageMarker
+        var total = 0
+        var start = 0
+        while start < ids.count {
+            let batch = Array(ids[start..<min(start + Self.idBatchSize, ids.count)])
+            start += batch.count
+            structuredTextReadObserver?(batch)
+            let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ",")
+            total += try connection.integer(
+                """
+                SELECT COALESCE(SUM((length(text) - length(replace(text, ?, ''))) / length(?)), 0)
+                FROM documents WHERE is_deleted = 0 AND id IN (\(placeholders))
+                """,
+                [.text(marker), .text(marker)] + batch.map { .text($0.uuidString) }
+            )
+        }
+        return total
+    }
+
+    private static let idBatchSize = 500
+
+    /// Called with the IDs of documents whose text a typed answer reads
+    /// (`documents(ids:)`, `messagesWrittenByMe(ids:)`). For tests that hold
+    /// a question to reading only the documents it matched.
+    private var structuredTextReadObserver: (@Sendable ([UUID]) -> Void)?
+
+    func observeStructuredTextReads(_ observer: (@Sendable ([UUID]) -> Void)?) {
+        structuredTextReadObserver = observer
+    }
+
+    /// Live documents with these IDs, in the order given.
+    func documents(ids: [UUID]) throws -> [StoredDocument] {
+        try ensureMigrated()
+        guard !ids.isEmpty else { return [] }
+        structuredTextReadObserver?(ids)
+        let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
+        let rows = try connection.rows(
+            """
+            SELECT id, source_id, external_id, title, text, source_label, content_hash,
+                   created_at, modified_at, is_deleted, metadata
+            FROM documents WHERE is_deleted = 0 AND id IN (\(placeholders))
+            """,
+            ids.map { .text($0.uuidString) }
+        )
+        let byID = Dictionary(
+            try rows.map(StoredDocument.init(row:)).map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return ids.compactMap { byID[$0] }
+    }
+
+    private func structuredWhere(
+        sourceIDs: Set<UUID>,
+        filter: StructuredDocumentFilter
+    ) throws -> (String, [SQLiteValue]) {
+        guard filter.keys.allSatisfy(Self.isSafeMetadataKey) else {
+            throw NotchBrainDatabaseError.sqlite("A structured source query used an invalid metadata key.")
+        }
+        let orderedSourceIDs = sourceIDs.sorted { $0.uuidString < $1.uuidString }
+        let placeholders = Array(repeating: "?", count: orderedSourceIDs.count).joined(separator: ",")
+        let (conditions, bindings) = filter.sqlConditions()
+        let sql = (["d.is_deleted = 0", "d.source_id IN (\(placeholders))"] + conditions)
+            .joined(separator: " AND ")
+        return (sql, orderedSourceIDs.map { .text($0.uuidString) } + bindings.map(SQLiteValue.text))
+    }
+
     /// Keyword search that returns the chunks alone. With `matchAllTerms` a
     /// chunk must contain every significant term; without it this is
     /// `searchLexicalChunks` minus the scores.
@@ -1377,30 +1505,33 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
         ).map(StoredMessage.init(row:))
     }
 
-    func cachedResponse(for key: String) throws -> String? {
+    func cachedResponse(for key: String) throws -> CachedResponse? {
         try ensureMigrated()
         guard let row = try connection.row(
-            "SELECT response FROM response_cache WHERE cache_key = ?",
+            "SELECT response, cited_chunk_ids FROM response_cache WHERE cache_key = ?",
             [.text(key)]
         ) else { return nil }
         try connection.execute(
             "UPDATE response_cache SET accessed_at = ? WHERE cache_key = ?",
             [.double(Date.now.timeIntervalSince1970), .text(key)]
         )
-        return try row.text("response")
+        let chunkIDs = (try? JSONDecoder().decode([String].self, from: row.data("cited_chunk_ids"))) ?? []
+        return CachedResponse(text: try row.text("response"), citedChunkIDs: chunkIDs.compactMap(UUID.init(uuidString:)))
     }
 
-    func saveCachedResponse(_ response: String, key: String, model: String, sourceRevision: String) throws {
+    func saveCachedResponse(_ response: CachedResponse, key: String, model: String, sourceRevision: String) throws {
         try ensureMigrated()
         let now = Date.now.timeIntervalSince1970
+        let chunkIDs = try JSONEncoder().encode(response.citedChunkIDs.map(\.uuidString))
         try connection.execute(
             """
-            INSERT INTO response_cache(cache_key, response, model, source_revision, created_at, accessed_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO response_cache(cache_key, response, model, source_revision, created_at, accessed_at, cited_chunk_ids)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(cache_key) DO UPDATE SET response = excluded.response, model = excluded.model,
-                source_revision = excluded.source_revision, accessed_at = excluded.accessed_at
+                source_revision = excluded.source_revision, accessed_at = excluded.accessed_at,
+                cited_chunk_ids = excluded.cited_chunk_ids
             """,
-            [.text(key), .text(response), .text(model), .text(sourceRevision), .double(now), .double(now)]
+            [.text(key), .text(response.text), .text(model), .text(sourceRevision), .double(now), .double(now), .blob(chunkIDs)]
         )
         try connection.execute(
             "DELETE FROM response_cache WHERE cache_key NOT IN (SELECT cache_key FROM response_cache ORDER BY accessed_at DESC LIMIT 500)"
@@ -1466,13 +1597,29 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
     func save(graph mutation: GraphMutation) throws {
         try ensureMigrated()
         try connection.transaction {
-            for entity in mutation.entities {
-                try connection.execute("INSERT INTO entities(id, source_id, type, name, created_at, confidence) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, confidence = excluded.confidence", [.text(entity.id.uuidString), .text(entity.sourceID.uuidString), .text(entity.type.rawValue), .text(entity.name), .double(Date.now.timeIntervalSince1970), .double(entity.confidence)])
-            }
-            for alias in mutation.aliases { try connection.execute("INSERT INTO entity_aliases(entity_id, alias, confidence) VALUES (?, ?, ?) ON CONFLICT(entity_id, alias) DO UPDATE SET confidence = excluded.confidence", [.text(alias.entityID.uuidString), .text(alias.value), .double(alias.confidence)]) }
-            for mention in mutation.mentions { try connection.execute("INSERT INTO mentions(id, entity_id, chunk_id, start_offset, end_offset, confidence) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET confidence = excluded.confidence", [.text(mention.id.uuidString), .text(mention.entityID.uuidString), .text(mention.provenanceChunkID.uuidString), .integer(mention.startOffset), .integer(mention.endOffset), .double(mention.confidence)]) }
-            for relationship in mutation.relationships { try connection.execute("INSERT INTO relationships(id, from_entity_id, to_entity_id, type, provenance_chunk_id, confidence) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET confidence = excluded.confidence", [.text(relationship.id.uuidString), .text(relationship.fromEntityID.uuidString), .text(relationship.toEntityID.uuidString), .text(relationship.type.rawValue), .text(relationship.provenanceChunkID.uuidString), .double(relationship.confidence)]) }
+            try insertGraph(mutation)
         }
+    }
+
+    /// Saves one page of a graph-extraction job and the job's progress in one
+    /// transaction, so a crash never leaves a page saved but not counted.
+    func save(graph mutation: GraphMutation, recordingProgressOf job: IndexingJob) throws {
+        try ensureMigrated()
+        try connection.transaction {
+            try insertGraph(mutation)
+            try saveProgress(of: job)
+        }
+    }
+
+    /// A chunk a re-sync removed after its page was read is skipped, not
+    /// failed on its foreign key: its facts went with it.
+    private func insertGraph(_ mutation: GraphMutation) throws {
+        for entity in mutation.entities {
+            try connection.execute("INSERT INTO entities(id, source_id, type, name, created_at, confidence) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, confidence = excluded.confidence", [.text(entity.id.uuidString), .text(entity.sourceID.uuidString), .text(entity.type.rawValue), .text(entity.name), .double(Date.now.timeIntervalSince1970), .double(entity.confidence)])
+        }
+        for alias in mutation.aliases { try connection.execute("INSERT INTO entity_aliases(entity_id, alias, confidence) VALUES (?, ?, ?) ON CONFLICT(entity_id, alias) DO UPDATE SET confidence = excluded.confidence", [.text(alias.entityID.uuidString), .text(alias.value), .double(alias.confidence)]) }
+        for mention in mutation.mentions { try connection.execute("INSERT INTO mentions(id, entity_id, chunk_id, start_offset, end_offset, confidence) SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM chunks WHERE id = ?3) ON CONFLICT(id) DO UPDATE SET confidence = excluded.confidence", [.text(mention.id.uuidString), .text(mention.entityID.uuidString), .text(mention.provenanceChunkID.uuidString), .integer(mention.startOffset), .integer(mention.endOffset), .double(mention.confidence)]) }
+        for relationship in mutation.relationships { try connection.execute("INSERT INTO relationships(id, from_entity_id, to_entity_id, type, provenance_chunk_id, confidence) SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM chunks WHERE id = ?5) ON CONFLICT(id) DO UPDATE SET confidence = excluded.confidence", [.text(relationship.id.uuidString), .text(relationship.fromEntityID.uuidString), .text(relationship.toEntityID.uuidString), .text(relationship.type.rawValue), .text(relationship.provenanceChunkID.uuidString), .double(relationship.confidence)]) }
     }
 
     func entity(matching name: String) throws -> GraphEntity? {
@@ -1515,12 +1662,13 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
     func save(job: IndexingJob) throws {
         try ensureMigrated()
         try connection.execute(
-            "INSERT INTO indexing_jobs(id, source_id, state, detail, created_at, updated_at, kind, chunk_ids, attempts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET state = excluded.state, detail = excluded.detail, kind = excluded.kind, chunk_ids = excluded.chunk_ids, attempts = excluded.attempts, updated_at = excluded.updated_at",
+            "INSERT INTO indexing_jobs(id, source_id, state, detail, created_at, updated_at, kind, chunk_ids, attempts, processed_chunk_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET state = excluded.state, detail = excluded.detail, kind = excluded.kind, chunk_ids = excluded.chunk_ids, attempts = excluded.attempts, updated_at = excluded.updated_at, processed_chunk_count = excluded.processed_chunk_count",
             [
                 .text(job.id.uuidString), .text(job.sourceID.uuidString), .text(job.state.rawValue),
                 job.detail.map(SQLiteValue.text) ?? .null, .double(job.createdAt.timeIntervalSince1970),
                 .double(job.updatedAt.timeIntervalSince1970), .text(job.kind.rawValue),
-                .blob(try JSONEncoder().encode(job.chunkIDs)), .integer(job.attempts)
+                .blob(try JSONEncoder().encode(job.chunkIDs)), .integer(job.attempts),
+                .integer(job.processedChunkCount)
             ]
         )
     }
@@ -1528,7 +1676,7 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
     func indexingJobs(sourceID: UUID) throws -> [IndexingJob] {
         try ensureMigrated()
         return try connection.rows(
-            "SELECT id, source_id, state, detail, created_at, updated_at, kind, chunk_ids, attempts FROM indexing_jobs WHERE source_id = ? ORDER BY created_at",
+            "SELECT id, source_id, state, detail, created_at, updated_at, kind, chunk_ids, attempts, processed_chunk_count FROM indexing_jobs WHERE source_id = ? ORDER BY created_at",
             [.text(sourceID.uuidString)]
         ).map(IndexingJob.init(row:))
     }
@@ -1539,7 +1687,7 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
     func pendingIndexingJobs() throws -> [IndexingJob] {
         try ensureMigrated()
         return try connection.rows(
-            "SELECT id, source_id, state, detail, created_at, updated_at, kind, chunk_ids, attempts FROM indexing_jobs WHERE state IN ('pending', 'processing') ORDER BY updated_at, attempts, created_at",
+            "SELECT id, source_id, state, detail, created_at, updated_at, kind, chunk_ids, attempts, processed_chunk_count FROM indexing_jobs WHERE state IN ('pending', 'processing') ORDER BY updated_at, attempts, created_at",
             []
         ).map(IndexingJob.init(row:))
     }
@@ -1564,11 +1712,11 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
     func saveProgress(of job: IndexingJob) throws {
         try ensureMigrated()
         try connection.execute(
-            "UPDATE indexing_jobs SET state = ?, detail = ?, attempts = ?, updated_at = ? WHERE id = ?",
+            "UPDATE indexing_jobs SET state = ?, detail = ?, attempts = ?, updated_at = ?, processed_chunk_count = ? WHERE id = ?",
             [
                 .text(job.state.rawValue), job.detail.map(SQLiteValue.text) ?? .null,
                 .integer(job.attempts), .double(job.updatedAt.timeIntervalSince1970),
-                .text(job.id.uuidString)
+                .integer(job.processedChunkCount), .text(job.id.uuidString)
             ]
         )
     }
@@ -1629,17 +1777,47 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
             [.text(indexIdentifier)]
         )
         let skipped = try setAsideChunkCounts(indexIdentifier: indexIdentifier, stillSetAsideAt: nil)
+        let budgeted = try budgetedEmbeddingCounts(indexIdentifier: indexIdentifier)
         return Dictionary(uniqueKeysWithValues: try rows.map { row in
             let sourceID = try row.uuid("source_id")
-            return (
-                sourceID,
-                EmbeddingCoverage(
-                    embeddedChunkCount: try row.integer("embedded_count"),
-                    liveChunkCount: try row.integer("live_count"),
-                    skippedChunkCount: skipped[sourceID] ?? 0
-                )
+            var coverage = EmbeddingCoverage(
+                embeddedChunkCount: try row.integer("embedded_count"),
+                liveChunkCount: try row.integer("live_count"),
+                skippedChunkCount: skipped[sourceID] ?? 0
             )
+            if let budget = budgeted[sourceID] {
+                coverage.embeddedChunkCount = budget.embedded
+                coverage.budgetedChunkCount = budget.budgeted
+            }
+            return (sourceID, coverage)
         })
+    }
+
+    /// For each ranked source that the shared budget does not cover in full:
+    /// its live chunks within the budget, and how many of those have
+    /// a vector for `indexIdentifier`. Sources within their budget are not
+    /// listed; every one of their chunks is meant to be embedded.
+    private func budgetedEmbeddingCounts(indexIdentifier: String) throws -> [UUID: (budgeted: Int, embedded: Int)] {
+        let limited = try connection.rows(
+            "SELECT source_id FROM embedding_budgets WHERE budgeted_chunk_count < live_chunk_count",
+            []
+        )
+        var counts: [UUID: (budgeted: Int, embedded: Int)] = [:]
+        for row in limited {
+            let sourceID = try row.text("source_id")
+            guard let counted = try connection.row(
+                """
+                SELECT COUNT(*) AS budgeted_count, COUNT(e.chunk_id) AS embedded_count
+                FROM embedding_priority p
+                JOIN chunks c ON c.document_id = p.document_id
+                LEFT JOIN embeddings e ON e.chunk_id = c.id AND e.index_identifier = ?
+                WHERE p.source_id = ? AND p.within_budget = 1 AND \(Self.liveChunkPredicate)
+                """,
+                [.text(indexIdentifier), .text(sourceID)]
+            ), let id = UUID(uuidString: sourceID) else { continue }
+            counts[id] = (try counted.integer("budgeted_count"), try counted.integer("embedded_count"))
+        }
+        return counts
     }
 
     /// The embedding backfill. Every source that has live chunks without a
@@ -1678,12 +1856,22 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
             [.text(indexIdentifier)]
         )
         let setAside = try setAsideChunkCounts(indexIdentifier: indexIdentifier, stillSetAsideAt: now)
+        // A source over its embedding budget is missing only what its budget
+        // still lacks; the chunks beyond it are never embedded, so counting
+        // them would queue the source on every pass.
+        let budgeted = try budgetedEmbeddingCounts(indexIdentifier: indexIdentifier)
 
         var queued: [UUID: Int] = [:]
         try connection.transaction {
             for row in backlog {
                 let sourceID = try row.uuid("source_id")
-                let missingCount = try row.integer("missing_count") - (setAside[sourceID] ?? 0)
+                let rawMissingCount: Int
+                if let budget = budgeted[sourceID] {
+                    rawMissingCount = budget.budgeted - budget.embedded
+                } else {
+                    rawMissingCount = try row.integer("missing_count")
+                }
+                let missingCount = rawMissingCount - (setAside[sourceID] ?? 0)
                 guard missingCount > 0, !excludingSourceIDs.contains(sourceID) else { continue }
                 let sourceBinding: [SQLiteValue] = [.text(sourceID.uuidString)]
                 let openJobCount = try connection.integer(
@@ -1721,35 +1909,78 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
     /// `indexIdentifier`, in chunk-ID order after `afterChunkID`. Embedding
     /// work pages through this so only one batch of text is in memory. Chunks
     /// set aside by `recordEmbeddingFailure` are left out until their retry time.
+    ///
+    /// A ranked source (`refreshEmbeddingBudgets`) is read in its embedding
+    /// order instead, `afterPosition` and `afterChunkID` naming the last item
+    /// of the previous batch, and only from documents within its budget.
+    /// Documents committed since the ranking are left for the next ranking.
     func chunksMissingEmbedding(
         sourceID: UUID,
         indexIdentifier: String,
         afterChunkID: UUID? = nil,
+        afterPosition: EmbeddingPriorityPosition? = nil,
         limit: Int,
         now: Date = .now
     ) throws -> [EmbeddingWorkItem] {
         try ensureMigrated()
         guard limit > 0 else { return [] }
-        let rows = try connection.rows(
-            """
-            SELECT c.id AS id, c.text AS text, c.document_id AS document_id
-            FROM chunks c
-            LEFT JOIN embeddings e ON e.chunk_id = c.id AND e.index_identifier = ?
-            WHERE c.source_id = ? AND c.id > ? AND \(Self.liveChunkPredicate)
-              AND e.chunk_id IS NULL
-              AND NOT EXISTS (
-                  SELECT 1 FROM embedding_failures f
-                  WHERE f.chunk_id = c.id AND f.index_identifier = ? AND f.next_eligible_at > ?
-              )
-            ORDER BY c.id
-            LIMIT ?
-            """,
-            [
-                .text(indexIdentifier), .text(sourceID.uuidString),
-                .text(afterChunkID?.uuidString ?? ""),
-                .text(indexIdentifier), .double(now.timeIntervalSince1970), .integer(limit)
-            ]
-        )
+        let isRanked = try connection.row(
+            "SELECT 1 AS ranked FROM embedding_budgets WHERE source_id = ?",
+            [.text(sourceID.uuidString)]
+        ) != nil
+        let rows: [SQLiteRow]
+        if isRanked {
+            // The index on (source, within budget, priority, external ID)
+            // gives the order; only each document's few chunks are sorted, by
+            // their place in the document.
+            rows = try connection.rows(
+                """
+                SELECT c.id AS id, c.text AS text, c.document_id AS document_id, c.start_offset AS start_offset,
+                       p.priority AS priority, p.external_id AS external_id
+                FROM embedding_priority p
+                JOIN chunks c ON c.document_id = p.document_id
+                LEFT JOIN embeddings e ON e.chunk_id = c.id AND e.index_identifier = ?1
+                WHERE p.source_id = ?2 AND p.within_budget = 1
+                  AND (p.priority, p.external_id) >= (?3, ?4)
+                  AND NOT (p.priority = ?3 AND p.external_id = ?4 AND (c.start_offset, c.id) <= (?5, ?6))
+                  AND \(Self.liveChunkPredicate)
+                  AND e.chunk_id IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM embedding_failures f
+                      WHERE f.chunk_id = c.id AND f.index_identifier = ?1 AND f.next_eligible_at > ?7
+                  )
+                ORDER BY p.priority, p.external_id, c.start_offset, c.id
+                LIMIT ?8
+                """,
+                [
+                    .text(indexIdentifier), .text(sourceID.uuidString),
+                    .integer(afterPosition?.priority ?? -1), .text(afterPosition?.externalID ?? ""),
+                    .integer(afterPosition?.startOffset ?? -1), .text(afterChunkID?.uuidString ?? ""),
+                    .double(now.timeIntervalSince1970), .integer(limit)
+                ]
+            )
+        } else {
+            rows = try connection.rows(
+                """
+                SELECT c.id AS id, c.text AS text, c.document_id AS document_id
+                FROM chunks c
+                LEFT JOIN embeddings e ON e.chunk_id = c.id AND e.index_identifier = ?
+                WHERE c.source_id = ? AND c.id > ? AND \(Self.liveChunkPredicate)
+                  AND e.chunk_id IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM embedding_failures f
+                      WHERE f.chunk_id = c.id AND f.index_identifier = ? AND f.next_eligible_at > ?
+                  )
+                ORDER BY c.id
+                LIMIT ?
+                """,
+                [
+                    .text(indexIdentifier), .text(sourceID.uuidString),
+                    .text(afterChunkID?.uuidString ?? ""),
+                    .text(indexIdentifier), .double(now.timeIntervalSince1970), .integer(limit)
+                ]
+            )
+        }
         guard !rows.isEmpty else { return [] }
 
         // What the embedded header is built from. Read once per document of
@@ -1771,15 +2002,267 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
             )
         }
         return try rows.map { row in
-            let header = headers[try row.text("document_id")]
+            let documentID = try row.text("document_id")
+            let header = headers[documentID]
             return EmbeddingWorkItem(
                 chunkID: try row.uuid("id"),
                 text: try row.text("text"),
                 title: header?.title ?? "",
                 date: header?.date,
-                sourceKind: sourceKind
+                sourceKind: sourceKind,
+                priorityPosition: isRanked
+                    ? EmbeddingPriorityPosition(
+                        priority: try row.integer("priority"),
+                        externalID: try row.text("external_id"),
+                        startOffset: try row.integer("start_offset")
+                    )
+                    : nil
             )
         }
+    }
+
+    /// Whether a source has been ranked for embedding (`refreshEmbeddingBudgets`).
+    func hasEmbeddingBudget(sourceID: UUID) throws -> Bool {
+        try ensureMigrated()
+        return try connection.row(
+            "SELECT 1 AS ranked FROM embedding_budgets WHERE source_id = ?",
+            [.text(sourceID.uuidString)]
+        ) != nil
+    }
+
+    /// Ranks the documents of every source of a budgeted kind
+    /// (`EmbeddingBudget.budgetedKinds`) in one order across those sources,
+    /// and marks the leading ones whose chunks fit in `chunkLimit` in all. The
+    /// limit is shared, so several large folders together stay within what the
+    /// in-memory vector index holds. The vectors and failure markers of
+    /// documents that no longer fit are removed.
+    ///
+    /// Nothing is ranked again unless a source's verified content, its live
+    /// document or chunk count, its ranked documents (a replaced document
+    /// loses its row) or the limit changed; then all budgeted sources are
+    /// ranked again, since one source's change moves the shared cut.
+    @discardableResult
+    func refreshEmbeddingBudgets(chunkLimit: Int, now: Date = .now) throws -> [UUID: EmbeddingBudgetSummary] {
+        try ensureMigrated()
+        let limit = max(1, chunkLimit)
+        let kinds = EmbeddingBudget.budgetedKinds.map(\.rawValue).sorted()
+        let sources = try connection.rows(
+            """
+            SELECT s.id AS id, COALESCE(h.content_revision, '') AS content_revision
+            FROM sources s LEFT JOIN source_index_state h ON h.source_id = s.id
+            WHERE s.kind IN (\(Array(repeating: "?", count: kinds.count).joined(separator: ",")))
+            ORDER BY s.id
+            """,
+            kinds.map(SQLiteValue.text)
+        )
+        // One line per source of what the ranking depends on; all from indexes.
+        var signatureLines = ["limit \(limit)"]
+        for row in sources {
+            let sourceID = try row.text("id")
+            let binding: [SQLiteValue] = [.text(sourceID)]
+            let liveDocuments = try connection.integer(
+                "SELECT COUNT(*) FROM documents WHERE source_id = ? AND is_deleted = 0", binding
+            )
+            let liveChunks = try connection.integer(
+                "SELECT COUNT(*) FROM chunks c WHERE c.source_id = ? AND \(Self.liveChunkPredicate)", binding
+            )
+            let rankedDocuments = try connection.integer(
+                "SELECT COUNT(*) FROM embedding_priority p JOIN documents d ON d.id = p.document_id WHERE p.source_id = ? AND d.is_deleted = 0",
+                binding
+            )
+            let hasBudget = try connection.row("SELECT 1 AS ranked FROM embedding_budgets WHERE source_id = ?", binding) != nil
+            guard rankedDocuments == liveDocuments, hasBudget else {
+                return try rankForEmbedding(sourceRows: sources, chunkLimit: limit, now: now)
+            }
+            signatureLines.append("\(sourceID)|\(try row.text("content_revision"))|\(liveDocuments)|\(liveChunks)")
+        }
+        let signature = signatureLines.joined(separator: "\n")
+        guard (try metadata(Self.embeddingBudgetSignatureKey)) == signature else {
+            return try rankForEmbedding(sourceRows: sources, chunkLimit: limit, now: now)
+        }
+        var summaries: [UUID: EmbeddingBudgetSummary] = [:]
+        for row in try connection.rows("SELECT source_id, chunk_limit, live_chunk_count, budgeted_chunk_count FROM embedding_budgets", []) {
+            guard let id = UUID(uuidString: try row.text("source_id")) else { continue }
+            summaries[id] = EmbeddingBudgetSummary(
+                chunkLimit: try row.integer("chunk_limit"),
+                liveChunkCount: try row.integer("live_chunk_count"),
+                budgetedChunkCount: try row.integer("budgeted_chunk_count")
+            )
+        }
+        return summaries
+    }
+
+    private static let embeddingBudgetSignatureKey = "embedding_budget_signature"
+
+    private func rankForEmbedding(sourceRows: [SQLiteRow], chunkLimit: Int, now: Date) throws -> [UUID: EmbeddingBudgetSummary] {
+        let startedAt = Date.now
+        struct Ranked {
+            let sourceID: String
+            let documentID: String
+            let externalID: String
+            let priority: Int
+            let chunkCount: Int
+        }
+        var documents: [Ranked] = []
+        var revisions: [String: String] = [:]
+        var signatureCounts: [String: (documents: Int, chunks: Int)] = [:]
+        for row in sourceRows {
+            let sourceID = try row.text("id")
+            revisions[sourceID] = try row.text("content_revision")
+            let binding: [SQLiteValue] = [.text(sourceID)]
+            // The tier is judged from the path inside the folder, so a folder
+            // that itself sits under `docs/` does not rank everything first.
+            let root = try sourceRootPath(sourceID: sourceID)
+            var chunkCounts: [String: Int] = [:]
+            for chunkRow in try connection.rows(
+                "SELECT c.document_id AS document_id, COUNT(*) AS chunk_count FROM chunks c WHERE c.source_id = ? AND \(Self.liveChunkPredicate) GROUP BY c.document_id",
+                binding
+            ) {
+                chunkCounts[try chunkRow.text("document_id")] = try chunkRow.integer("chunk_count")
+            }
+            // Answered from `documents_embedding_priority_index`, without the text.
+            let rows = try connection.rows(
+                "SELECT id, external_id, modified_at FROM documents WHERE source_id = ? AND is_deleted = 0",
+                binding
+            )
+            for documentRow in rows {
+                let documentID = try documentRow.text("id")
+                let externalID = try documentRow.text("external_id")
+                documents.append(Ranked(
+                    sourceID: sourceID,
+                    documentID: documentID,
+                    externalID: externalID,
+                    priority: EmbeddingPriority.key(
+                        relativePath: EmbeddingPriority.relativePath(externalID: externalID, rootPath: root),
+                        modifiedAt: documentRow.optionalDate("modified_at")
+                    ),
+                    chunkCount: chunkCounts[documentID] ?? 0
+                ))
+            }
+            signatureCounts[sourceID] = (rows.count, chunkCounts.values.reduce(0, +))
+        }
+        // Ties are broken by path, then source, so the order is stable.
+        documents.sort {
+            ($0.priority, $0.externalID, $0.sourceID) < ($1.priority, $1.externalID, $1.sourceID)
+        }
+
+        // The leading documents, in order, while their chunks fit. The first
+        // that does not fit ends the budget, so it is a prefix of the order.
+        var ranking: [String: (sourceID: String, externalID: String, priority: Int, withinBudget: Bool)] = [:]
+        ranking.reserveCapacity(documents.count)
+        var budgetedCount = 0
+        var budgetIsFull = false
+        var perSource: [String: (live: Int, budgeted: Int)] = [:]
+        for row in sourceRows { perSource[try row.text("id")] = (0, 0) }
+        for document in documents {
+            var counts = perSource[document.sourceID] ?? (0, 0)
+            counts.live += document.chunkCount
+            if !budgetIsFull, budgetedCount + document.chunkCount <= chunkLimit {
+                budgetedCount += document.chunkCount
+                counts.budgeted += document.chunkCount
+                ranking[document.documentID] = (document.sourceID, document.externalID, document.priority, true)
+            } else {
+                budgetIsFull = true
+                ranking[document.documentID] = (document.sourceID, document.externalID, document.priority, false)
+            }
+            perSource[document.sourceID] = counts
+        }
+
+        var existing: [String: (priority: Int, externalID: String, withinBudget: Bool)] = [:]
+        for row in try connection.rows("SELECT document_id, priority, external_id, within_budget FROM embedding_priority", []) {
+            existing[try row.text("document_id")] = (
+                try row.integer("priority"), try row.text("external_id"), try row.integer("within_budget") != 0
+            )
+        }
+
+        var removedVectorCount = 0
+        try connection.transaction {
+            try connection.withPreparedStatement("DELETE FROM embedding_priority WHERE document_id = ?") { delete in
+                for documentID in existing.keys where ranking[documentID] == nil {
+                    try delete([.text(documentID)])
+                }
+            }
+            try connection.withPreparedStatement(
+                """
+                INSERT INTO embedding_priority(document_id, source_id, priority, external_id, within_budget) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(document_id) DO UPDATE SET priority = excluded.priority, external_id = excluded.external_id,
+                    within_budget = excluded.within_budget
+                """
+            ) { upsert in
+                for (documentID, rank) in ranking {
+                    if let current = existing[documentID], current.priority == rank.priority,
+                       current.externalID == rank.externalID, current.withinBudget == rank.withinBudget {
+                        continue
+                    }
+                    try upsert([
+                        .text(documentID), .text(rank.sourceID), .integer(rank.priority),
+                        .text(rank.externalID), .integer(rank.withinBudget ? 1 : 0)
+                    ])
+                }
+            }
+            // Vectors of documents that left the budget (or never were in
+            // it: the first ranking of a source embedded without one).
+            for (documentID, rank) in ranking where !rank.withinBudget && existing[documentID]?.withinBudget != false {
+                let documentBinding: [SQLiteValue] = [.text(documentID)]
+                try connection.execute(
+                    "DELETE FROM embedding_failures WHERE chunk_id IN (SELECT id FROM chunks WHERE document_id = ?)",
+                    documentBinding
+                )
+                removedVectorCount += try connection.integer(
+                    "SELECT COUNT(*) FROM embeddings WHERE chunk_id IN (SELECT id FROM chunks WHERE document_id = ?)",
+                    documentBinding
+                )
+                try connection.execute(
+                    "DELETE FROM embeddings WHERE chunk_id IN (SELECT id FROM chunks WHERE document_id = ?)",
+                    documentBinding
+                )
+            }
+            try connection.execute(
+                "DELETE FROM embedding_budgets WHERE source_id NOT IN (SELECT id FROM sources WHERE kind IN (\(Array(repeating: "?", count: EmbeddingBudget.budgetedKinds.count).joined(separator: ","))))",
+                EmbeddingBudget.budgetedKinds.map(\.rawValue).sorted().map(SQLiteValue.text)
+            )
+            try connection.withPreparedStatement(
+                """
+                INSERT INTO embedding_budgets(source_id, content_revision, chunk_limit, live_chunk_count, budgeted_chunk_count, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source_id) DO UPDATE SET content_revision = excluded.content_revision,
+                    chunk_limit = excluded.chunk_limit, live_chunk_count = excluded.live_chunk_count,
+                    budgeted_chunk_count = excluded.budgeted_chunk_count, updated_at = excluded.updated_at
+                """
+            ) { upsert in
+                for (sourceID, counts) in perSource {
+                    try upsert([
+                        .text(sourceID), .text(revisions[sourceID] ?? ""), .integer(chunkLimit),
+                        .integer(counts.live), .integer(counts.budgeted), .double(now.timeIntervalSince1970)
+                    ])
+                }
+            }
+            var signatureLines = ["limit \(chunkLimit)"]
+            for sourceID in perSource.keys.sorted() {
+                let counts = signatureCounts[sourceID] ?? (0, 0)
+                signatureLines.append("\(sourceID)|\(revisions[sourceID] ?? "")|\(counts.documents)|\(counts.chunks)")
+            }
+            try setMetadata(Self.embeddingBudgetSignatureKey, value: signatureLines.joined(separator: "\n"))
+        }
+        // Counts only.
+        logger.notice(
+            "Embedding budget ranked: sources \(perSource.count, privacy: .public), documents \(documents.count, privacy: .public), chunks \(perSource.values.reduce(0) { $0 + $1.live }, privacy: .public), budgeted \(budgetedCount, privacy: .public), limit \(chunkLimit, privacy: .public), vectors_removed \(removedVectorCount, privacy: .public), elapsed_ms \(Int(Date.now.timeIntervalSince(startedAt) * 1_000), privacy: .public)"
+        )
+        var summaries: [UUID: EmbeddingBudgetSummary] = [:]
+        for (sourceID, counts) in perSource {
+            guard let id = UUID(uuidString: sourceID) else { continue }
+            summaries[id] = EmbeddingBudgetSummary(chunkLimit: chunkLimit, liveChunkCount: counts.live, budgetedChunkCount: counts.budgeted)
+        }
+        return summaries
+    }
+
+    /// The folder a file-backed source reads, from its stored record.
+    private func sourceRootPath(sourceID: String) throws -> String? {
+        guard let row = try connection.row("SELECT record_json FROM source_records WHERE source_id = ?", [.text(sourceID)]),
+              let record = try? JSONDecoder().decode(ConnectorRecord.self, from: row.data("record_json")),
+              let path = record.configuration.localPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !path.isEmpty else { return nil }
+        return URL(fileURLWithPath: path).standardizedFileURL.path
     }
 
     /// "Live" as the commit verification counts it (neither the chunk nor its
@@ -1890,13 +2373,21 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
 
     func chunks(ids: [UUID]) throws -> [StoredChunk] {
         try ensureMigrated()
-        return try ids.compactMap { id in
-            guard let row = try connection.row(
-                "SELECT id, document_id, source_id, text, start_offset, end_offset, page_number, line_start, line_end FROM chunks WHERE id = ? AND is_deleted = 0",
-                [.text(id.uuidString)]
-            ) else { return nil }
-            return try StoredChunk(row: row)
+        // One query per 500 IDs, in the order asked for.
+        var byID: [UUID: StoredChunk] = [:]
+        var start = 0
+        while start < ids.count {
+            let page = ids[start..<min(ids.count, start + 500)]
+            for row in try connection.rows(
+                "SELECT id, document_id, source_id, text, start_offset, end_offset, page_number, line_start, line_end FROM chunks WHERE is_deleted = 0 AND id IN (\(Array(repeating: "?", count: page.count).joined(separator: ",")))",
+                page.map { .text($0.uuidString) }
+            ) {
+                let chunk = try StoredChunk(row: row)
+                byID[chunk.id] = chunk
+            }
+            start += page.count
         }
+        return ids.compactMap { byID[$0] }
     }
 
     func chunkIDs(sourceID: UUID, documentExternalIDs: Set<String>) throws -> [UUID] {
@@ -2284,6 +2775,16 @@ private struct DatabaseMigration {
 
 /// Fills an empty `chunks_fts` from the stored chunks and their documents,
 /// with the same columns a newly indexed chunk gets.
+/// Migration 29's column, added only when missing: a file whose schema
+/// version was set back by hand may already have it.
+private func addResponseCacheChunkIDs(_ connection: SQLiteConnection) throws {
+    let existing = try connection.integer(
+        "SELECT COUNT(*) FROM pragma_table_info('response_cache') WHERE name = 'cited_chunk_ids'"
+    )
+    guard existing == 0 else { return }
+    try connection.execute("ALTER TABLE response_cache ADD COLUMN cited_chunk_ids BLOB NOT NULL DEFAULT X'5B5D'")
+}
+
 private func rebuildChunkSearchIndex(_ connection: SQLiteConnection) throws {
     var lastRowID = 0
     while true {
@@ -2532,8 +3033,81 @@ private let migrations: [DatabaseMigration] = [
     // 26 and 27 are reserved for lanes that merge later).
     DatabaseMigration(version: 28, statements: [
         "ALTER TABLE messages ADD COLUMN grounding_chunk_ids BLOB NOT NULL DEFAULT X'5B5D'"
-    ])
+    ]),
+    // Every cached answer was written by the pipeline before the answer-
+    // accuracy changes, without a date in its prompt; none may be replayed.
+    // `ResponseCacheKey.pipelineVersion` keeps them from matching anyway.
+    // A cached answer now keeps the index chunks it cites (a JSON array of
+    // chunk IDs), so a replay grounds a follow-up like a fresh answer.
+    DatabaseMigration(
+        version: 29,
+        statements: ["DELETE FROM response_cache"],
+        afterStatements: addResponseCacheChunkIDs
+    ),
+    // Index size control for large folders (Task C4).
+    // - `scan_note`: what the folder rules did with a file when it was last
+    //   read (left out for its content, or cut at the chunk cap), so an
+    //   unchanged file is counted without being read again.
+    // - `processed_chunk_count`: how far a paged graph-extraction job got.
+    // - `embedding_priority`: each ranked document's place in its source's
+    //   embedding order and whether it fits the source's embedding budget.
+    //   Removed with the document.
+    // - `embedding_budgets`: the content revision, limit and counts a source
+    //   was last ranked at, so ranking reruns only when one of them changes.
+    // - `documents_embedding_priority_index` covers what ranking reads, so it
+    //   never walks document text.
+    //   The two columns are added only where missing, like the tables.
+    DatabaseMigration(version: 30, statements: [
+        "CREATE TABLE IF NOT EXISTS embedding_priority (document_id TEXT PRIMARY KEY NOT NULL REFERENCES documents(id) ON DELETE CASCADE, source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE, priority INTEGER NOT NULL, external_id TEXT NOT NULL, within_budget INTEGER NOT NULL) WITHOUT ROWID",
+        "CREATE INDEX IF NOT EXISTS embedding_priority_order_index ON embedding_priority(source_id, within_budget, priority, external_id)",
+        "CREATE TABLE IF NOT EXISTS embedding_budgets (source_id TEXT PRIMARY KEY NOT NULL REFERENCES sources(id) ON DELETE CASCADE, content_revision TEXT NOT NULL, chunk_limit INTEGER NOT NULL, live_chunk_count INTEGER NOT NULL, budgeted_chunk_count INTEGER NOT NULL, updated_at REAL NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS documents_embedding_priority_index ON documents(source_id, is_deleted, id, external_id, modified_at)"
+    ], afterStatements: { connection in
+        try addColumnIfMissing("scan_note", definition: "TEXT", to: "source_file_fingerprints", connection)
+        try addColumnIfMissing("processed_chunk_count", definition: "INTEGER NOT NULL DEFAULT 0", to: "indexing_jobs", connection)
+        try replaceGraphFactsWithRandomIdentifiers(connection)
+    })
 ]
+
+/// Graph facts saved before IDs were derived from what they describe carry
+/// random IDs, so the same entity exists once per extraction run and paged
+/// extraction would only add more copies. They are removed (mentions,
+/// aliases and relationships go with their entity) and each affected source
+/// gets one graph-extraction job over its live chunks, which saves them again
+/// under the derived IDs.
+private func replaceGraphFactsWithRandomIdentifiers(_ connection: SQLiteConnection) throws {
+    var affectedSources = Set<String>()
+    try connection.withPreparedStatement("DELETE FROM entities WHERE id = ?") { delete in
+        for row in try connection.rows("SELECT id, source_id, type, name FROM entities") {
+            guard let sourceID = UUID(uuidString: try row.text("source_id")) else { continue }
+            let expected = DeterministicGraphExtractor.entityID(
+                sourceID: sourceID, type: try row.text("type"), name: try row.text("name")
+            )
+            guard UUID(uuidString: try row.text("id")) != expected else { continue }
+            try delete([.text(try row.text("id"))])
+            affectedSources.insert(try row.text("source_id"))
+        }
+    }
+    let now = Date.now.timeIntervalSince1970
+    for sourceID in affectedSources.sorted() {
+        try connection.execute(
+            """
+            INSERT INTO indexing_jobs(id, source_id, state, detail, created_at, updated_at, kind, chunk_ids, attempts, processed_chunk_count)
+            SELECT ?, ?, 'pending', 'Re-extracting graph facts under stable identifiers.', ?, ?, 'graphExtraction',
+                   CAST(json_group_array(c.id) AS BLOB), 0, 0
+            FROM chunks c WHERE c.source_id = ? AND c.is_deleted = 0
+            HAVING COUNT(*) > 0
+            """,
+            [.text(UUID().uuidString), .text(sourceID), .double(now), .double(now), .text(sourceID)]
+        )
+    }
+}
+
+private func addColumnIfMissing(_ column: String, definition: String, to table: String, _ connection: SQLiteConnection) throws {
+    let existing = try connection.rows("PRAGMA table_info(\(table))").map { try $0.text("name") }
+    guard !existing.contains(column) else { return }
+    try connection.execute("ALTER TABLE \(table) ADD COLUMN \(column) \(definition)")
+}
 
 private enum SQLiteValue {
     case integer(Int)
@@ -2787,6 +3361,22 @@ private extension StoredDocument {
         [.text(id.uuidString), .text(sourceID.uuidString), .text(externalID), .text(title), .text(text), .text(sourceLabel), .text(contentHash), createdAt.map { .double($0.timeIntervalSince1970) } ?? .null, modifiedAt.map { .double($0.timeIntervalSince1970) } ?? .null, .integer(isDeleted ? 1 : 0), .blob((try? JSONEncoder().encode(metadata)) ?? Data())]
     }
 
+    /// A typed operation's candidate row: no text, and the stored content
+    /// hash instead of a new one, since tens of thousands are read at once.
+    init(candidateRow row: SQLiteRow, decoder: JSONDecoder) throws {
+        id = try row.uuid("id")
+        sourceID = try row.uuid("source_id")
+        externalID = try row.text("external_id")
+        title = try row.text("title")
+        text = ""
+        sourceLabel = try row.text("source_label")
+        contentHash = try row.text("content_hash")
+        createdAt = row.values["created_at"].flatMap { if case .double(let value) = $0 { Date(timeIntervalSince1970: value) } else { nil } }
+        modifiedAt = row.values["modified_at"].flatMap { if case .double(let value) = $0 { Date(timeIntervalSince1970: value) } else { nil } }
+        isDeleted = try row.integer("is_deleted") != 0
+        metadata = (try? decoder.decode([String: String].self, from: row.data("metadata"))) ?? [:]
+    }
+
     init(row: SQLiteRow) throws {
         self.init(id: try row.uuid("id"), sourceID: try row.uuid("source_id"), externalID: try row.text("external_id"), title: try row.text("title"), text: try row.text("text"), sourceLabel: try row.text("source_label"), createdAt: row.values["created_at"].flatMap { if case .double(let value) = $0 { Date(timeIntervalSince1970: value) } else { nil } }, modifiedAt: row.values["modified_at"].flatMap { if case .double(let value) = $0 { Date(timeIntervalSince1970: value) } else { nil } }, isDeleted: try row.integer("is_deleted") != 0, metadata: (try? JSONDecoder().decode([String: String].self, from: row.data("metadata"))) ?? [:])
     }
@@ -2820,7 +3410,8 @@ private extension IndexingJob {
             attempts: row.optionalInteger("attempts") ?? 0,
             detail: row.values["detail"].flatMap { if case .text(let value) = $0 { value } else { nil } },
             createdAt: try row.date("created_at"),
-            updatedAt: try row.date("updated_at")
+            updatedAt: try row.date("updated_at"),
+            processedChunkCount: row.optionalInteger("processed_chunk_count") ?? 0
         )
     }
 }

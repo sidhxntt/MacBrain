@@ -12,6 +12,9 @@ enum NotFoundSentinel {
     /// "not found": a short remark, not an answer.
     static let maximumRemarkCharacters = 200
 
+    /// How `reply(evidence:scope:)` opens.
+    static let replyOpening = "I couldn't find the answer to that in"
+
     /// Evidence items listed under the reply as closest matches.
     static let maximumClosestMatches = 3
 
@@ -59,7 +62,7 @@ enum NotFoundSentinel {
             for: Array(evidence.prefix(maximumClosestMatches)),
             heading: ChatCitationCard.closestMatchesHeading
         )
-        let sentence = "I couldn't find the answer to that in \(place(for: scope))."
+        let sentence = "\(replyOpening) \(place(for: scope))."
         return closest.isEmpty ? sentence : "\(sentence)\n\n\(closest)"
     }
 

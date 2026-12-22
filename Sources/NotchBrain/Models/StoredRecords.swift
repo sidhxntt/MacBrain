@@ -249,6 +249,9 @@ struct IndexingJob: Codable, Equatable, Identifiable, Sendable {
     var detail: String?
     var createdAt: Date
     var updatedAt: Date
+    /// How many of `chunkIDs`, from the start, a paged job has finished.
+    /// Graph extraction resumes from here after a pause, a yield or a crash.
+    var processedChunkCount: Int
 
     init(
         id: UUID = UUID(),
@@ -259,7 +262,8 @@ struct IndexingJob: Codable, Equatable, Identifiable, Sendable {
         attempts: Int = 0,
         detail: String? = nil,
         createdAt: Date = .now,
-        updatedAt: Date = .now
+        updatedAt: Date = .now,
+        processedChunkCount: Int = 0
     ) {
         self.id = id
         self.sourceID = sourceID
@@ -270,6 +274,7 @@ struct IndexingJob: Codable, Equatable, Identifiable, Sendable {
         self.detail = detail
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.processedChunkCount = processedChunkCount
     }
 }
 

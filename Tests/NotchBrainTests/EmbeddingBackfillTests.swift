@@ -1027,14 +1027,14 @@ struct EmbeddingIndexMigrationTests {
         let database = try NotchBrainDatabase(url: databaseURL)
         try await database.migrate()
 
-        // Migrations 14, 15, 23, 24, 25 and 28 all ran, in that order, and
+        // Migrations 14, 15, 23, 24, 25, 28, 29 and 30 all ran, in that order, and
         // left their indexes, columns, keyword index and tables behind.
         #expect(await database.schemaVersion == NotchBrainDatabase.currentSchemaVersion)
-        #expect(NotchBrainDatabase.currentSchemaVersion == 28)
+        #expect(NotchBrainDatabase.currentSchemaVersion == 30)
         let after = try runProcess("/usr/bin/sqlite3", ["-readonly", databaseURL.path, """
             SELECT group_concat(version, ',') FROM (SELECT version FROM schema_migrations WHERE version > 13 ORDER BY applied_at, version);
             """ + addedByLaterMigrations])
-        #expect(after.split(separator: "\n").map(String.init) == ["14,15,23,24,25,28", "6", "1", "3"])
+        #expect(after.split(separator: "\n").map(String.init) == ["14,15,23,24,25,28,29,30", "6", "1", "3"])
         // Migration 28: a message stored before chunk IDs were recorded reads
         // back with none and keeps its citation IDs.
         let messages = try await database.messages(conversationID: conversationID)

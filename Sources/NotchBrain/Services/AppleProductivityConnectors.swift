@@ -117,6 +117,71 @@ enum ConnectorMetadataDate {
         return try? Date(value, strategy: .iso8601)
     }
 
+    /// Reads a date a connector receives as text into an instant: ISO 8601
+    /// with `Z` or a numeric offset (git's `--date=iso-strict`), or SQLite's
+    /// `datetime()` text `yyyy-MM-dd HH:mm:ss`, which SQLite computes in UTC.
+    /// Fractional seconds are kept here and dropped by the metadata form.
+    /// Anything else, including
+    /// locale-dependent text, is nil rather than a guess.
+    static func parsedInstant(_ value: String?) -> Date? {
+        // ISO 8601 allows a lowercase `t` and `z`; the parser does not.
+        guard let value = value?.trimmingCharacters(in: .whitespaces).uppercased(), !value.isEmpty else { return nil }
+        let characters = Array(value)
+        if characters.count == 19, characters[10] == " ",
+           let date = instant(String(characters[..<10]) + "T" + String(characters[11...]) + "Z")
+        {
+            return date
+        }
+        return instant(value)
+    }
+
+    /// `parsedInstant` written back in the metadata form, or nil.
+    static func normalizedInstantString(_ value: String?) -> String? {
+        parsedInstant(value).map(instantString)
+    }
+
+    /// Seconds from 1601-01-01 to 1970-01-01, the Chromium (Windows) epoch offset.
+    private static let chromiumEpochOffset: Int64 = 11_644_473_600
+
+    /// A Chromium timestamp, microseconds since 1601-01-01 UTC as Chromium
+    /// writes it in its bookmarks file. Zero means "not recorded".
+    static func chromiumDate(microsecondsSince1601 text: String?) -> Date? {
+        guard let text, let microseconds = Int64(text.trimmingCharacters(in: .whitespaces)), microseconds > 0 else {
+            return nil
+        }
+        let seconds = microseconds / 1_000_000 - chromiumEpochOffset
+        // Outside years 1970...9999 is not a real bookmark date.
+        guard seconds > 0, seconds < 253_402_300_800 else { return nil }
+        return Date(timeIntervalSince1970: TimeInterval(seconds))
+    }
+
+    /// The instant of a local wall-clock time in `timeZone`, from numeric
+    /// fields such as an AppleScript date's `year`, `month`, `day` and `time`.
+    /// Each date gets the offset in force on that date, so a summer date read
+    /// in winter is not an hour off. Fields that name no real day give nil.
+    static func localDate(
+        year: Int,
+        month: Int,
+        day: Int,
+        secondOfDay: Int,
+        timeZone: TimeZone
+    ) -> Date? {
+        guard (1...9_999).contains(year), (1...12).contains(month), (1...31).contains(day),
+              (0..<86_400).contains(secondOfDay) else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let components = DateComponents(
+            year: year, month: month, day: day,
+            hour: secondOfDay / 3_600, minute: secondOfDay % 3_600 / 60, second: secondOfDay % 60
+        )
+        // `date(from:)` rolls 30 February over into March; refuse that.
+        guard let date = calendar.date(from: components),
+              calendar.component(.month, from: date) == month,
+              calendar.component(.day, from: date) == day
+        else { return nil }
+        return date
+    }
+
     /// The `yyyy-MM-dd` calendar day `date` falls on in `timeZone`. ISO 8601
     /// days are Gregorian whatever calendar the user displays.
     static func dayString(_ date: Date, timeZone: TimeZone) -> String {
@@ -819,11 +884,34 @@ struct PhotosMetadataConnector: BatchedSourceConnector {
                 connectorID: record.id, externalID: asset.localIdentifier, title: title,
                 text: "Type: \(mediaType)\nCreated: \(asset.creationDate?.formatted() ?? "Unknown")\nFavorite: \(asset.isFavorite ? "Yes" : "No")\nCollections: \(collections)\nDimensions: \(asset.pixelWidth) × \(asset.pixelHeight)\nDuration: \(asset.duration) seconds\nLocation: \(location)",
                 sourceLabel: "Photos metadata", createdAt: asset.creationDate, modifiedAt: asset.modificationDate,
-                metadata: ["mediaType": mediaType, "favorite": asset.isFavorite ? "true" : "false", "collections": collections, "width": "\(asset.pixelWidth)", "height": "\(asset.pixelHeight)", "location": location]
+                metadata: Self.metadata(
+                    mediaType: mediaType, isFavorite: asset.isFavorite, collections: collections,
+                    width: asset.pixelWidth, height: asset.pixelHeight, location: location,
+                    creationDate: asset.creationDate
+                )
             ))
         }
         let hasMore = endIndex < assets.count
         return ConnectorSyncBatch(documents: documents, nextOffset: hasMore ? endIndex : nil, initialSyncCompleted: !hasMore, progressDescription: "Indexed \(endIndex) of \(assets.count) Photos metadata")
+    }
+
+    /// A photo's metadata. `created` is the capture instant in the UTC form
+    /// of `ConnectorMetadataDate`, absent when Photos has no date for it.
+    static func metadata(
+        mediaType: String,
+        isFavorite: Bool,
+        collections: String,
+        width: Int,
+        height: Int,
+        location: String,
+        creationDate: Date?
+    ) -> [String: String] {
+        var metadata = [
+            "mediaType": mediaType, "favorite": isFavorite ? "true" : "false", "collections": collections,
+            "width": "\(width)", "height": "\(height)", "location": location,
+        ]
+        if let creationDate { metadata["created"] = ConnectorMetadataDate.instantString(creationDate) }
+        return metadata
     }
 }
 

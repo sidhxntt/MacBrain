@@ -50,9 +50,12 @@ enum ResponseCachePolicy {
     /// the dentist?" → "tomorrow") is kept from a later day by the local day
     /// in `ResponseCacheKey`.
     ///
-    /// This is the one place the cache decides it; switch it to the date
-    /// phrase resolver once that exists, keeping the false-positive bias.
+    /// This is the one place the cache decides it. `DatePhraseResolver`
+    /// decides first (any date phrase it finds, absolute ones included, so
+    /// the bias stays towards a miss); the word list catches what it does
+    /// not cover ("latest", "recent", "upcoming", "due", "next steps").
     static func dependsOnCurrentDate(_ question: String) -> Bool {
+        if !DatePhraseResolver().allMatches(in: question).isEmpty { return true }
         let words = question.lowercased()
             .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
             .map(String.init)
@@ -85,6 +88,9 @@ enum ResponseCachePolicy {
     static func dependsOnCurrentDate(_ operation: ConnectorQueryOperation) -> Bool {
         switch operation {
         case .nextEvent, .firstDueReminder, .newest:
+            return true
+        case .structured:
+            // Date ranges, "overdue" and "upcoming" are measured from today.
             return true
         case .count, .oldest:
             return false

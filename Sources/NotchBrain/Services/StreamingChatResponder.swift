@@ -139,8 +139,29 @@ struct StreamingChatResponder: ChatResponder {
                         for: operation,
                         scope: scope
                     )
+                    if let fallback = answer.fallbackScope {
+                        // The typed operation found nothing to answer with:
+                        // the question is searched like any other.
+                        Self.logger.info(
+                            "structured_fallback=true scoped=\(fallback.kinds != nil)"
+                        )
+                        trace = RetrievalTraceRecorder(
+                            sink: retrievalTrace,
+                            plan: .evidenceSearch(scope: fallback.kinds),
+                            route: "structured-fallback"
+                        )
+                        searchesEvidence = true
+                        evidenceScope = fallback.kinds
+                        break
+                    }
                     let response = answer.text
                     continuation.yield(response)
+                    // Documents listed with citation markers carry their IDs,
+                    // so the trace's citations resolve to them.
+                    let cited = Dictionary(
+                        answer.evidence.map { ($0.chunkID, $0.citationID) },
+                        uniquingKeysWith: { first, _ in first }
+                    )
                     trace.emit(
                         terminal: "connector-query",
                         answer: response,
@@ -148,7 +169,8 @@ struct StreamingChatResponder: ChatResponder {
                             .document(
                                 document,
                                 connectorKind: records.first { $0.id == document.connectorID }?
-                                    .kind.rawValue ?? ""
+                                    .kind.rawValue ?? "",
+                                citationID: cited[document.id] ?? ""
                             )
                         }
                     )

@@ -38,7 +38,8 @@ struct ResponseCacheKey: Sendable, Hashable {
     /// before the version existed (it starts at 2; 1 was the unversioned key)
     /// hash material without it, so none of them can match a key built now.
     /// 3: folder sources embed a ranked, budgeted subset (Task C4).
-    static let pipelineVersion = 3
+    /// 4: structured questions are answered by typed operations (Task 10).
+    static let pipelineVersion = 4
 
     let value: String
     let model: String

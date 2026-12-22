@@ -392,13 +392,10 @@ struct DatePhraseResolverTests {
             "photos in the sun",
             "notes on Jan's laptop",
             "interested in May's plan",
-            "emails from June",
-            "messages from April about August",
             "this may take a while",
             "next may be better",
             "the last march of the band",
             "it may rain",
-            "notes from Mar",
             "what did Sat say",
         ] {
             #expect(resolver.allMatches(in: question).isEmpty, "\(question)")
@@ -468,5 +465,118 @@ struct DatePhraseResolverTests {
         #expect(resolver.resolve("this friday")?.ambiguity == nil)
         #expect(resolver.resolve("between today and next friday")?.ambiguity?.kind == .nextWeekdayMeansNextWeek)
         #expect(resolver.bestMatch(in: "lunch next friday")?.range.ambiguity?.kind == .nextWeekdayMeansNextWeek)
+    }
+
+    // MARK: Task 10: cues, compounds and ordinary words
+
+    @Test
+    func boundingWordsAreMonthAndYearCues() throws {
+        let resolver = resolver()
+        let since = try #require(resolver.bestMatch(in: "emails since June", preferring: .past))
+        #expect(since.phrase == "June")
+        #expect(since.bound == .since)
+        #expect(since.range.firstDay == "2026-06-01")
+        #expect(resolver.bestMatch(in: "notes before May", preferring: .past)?.bound == .before)
+        #expect(resolver.bestMatch(in: "notes before May", preferring: .past)?.range.firstDay == "2026-05-01")
+        #expect(resolver.bestMatch(in: "mail after March", preferring: .past)?.bound == .after)
+        #expect(resolver.bestMatch(in: "mail after March", preferring: .past)?.range.firstDay == "2026-03-01")
+        let from = try #require(resolver.bestMatch(in: "notes from August", preferring: .past))
+        #expect(from.phrase == "August")
+        #expect(from.bound == nil)
+        #expect(from.range.firstDay == "2026-08-01")
+        #expect(resolver.bestMatch(in: "emails from Dec", preferring: .past)?.range.firstDay == "2026-12-01")
+        #expect(resolver.bestMatch(in: "notes from Sept", preferring: .past)?.range.firstDay == "2026-09-01")
+        let year = try #require(resolver.bestMatch(in: "photos since 2024"))
+        #expect(year.phrase == "2024")
+        #expect(year.bound == .since)
+        #expect([year.range.firstDay, year.range.lastDay] == ["2024-01-01", "2024-12-31"])
+        let until = try #require(resolver.bestMatch(in: "reminders due until Friday"))
+        #expect(until.bound == .until)
+        #expect(until.range.firstDay == "2026-12-25")
+        // "by" is not a cue: "a song by June", "written by May".
+        #expect(resolver.bestMatch(in: "reminders due by Friday")?.bound == nil)
+        #expect(resolver.allMatches(in: "a song by June").isEmpty)
+        #expect(resolver.allMatches(in: "written by May").isEmpty)
+        #expect(resolver.bestMatch(in: "notes until 3/4")?.bound == .until)
+        // The bounding word is found but is not part of the phrase.
+        let question = "anything since last week?"
+        let match = try #require(resolver.bestMatch(in: question))
+        #expect(match.phrase == "last week")
+        #expect(match.boundRange.map { String(question[$0]) } == "since")
+    }
+
+    @Test
+    func aCueBeforeANameMonthMakesItAMonth() {
+        // Since Task 10, "from" is a month cue: these name months.
+        let resolver = resolver()
+        #expect(resolver.allMatches(in: "emails from June").map(\.phrase) == ["June"])
+        #expect(resolver.allMatches(in: "messages from April about August").map(\.phrase) == ["April"])
+        #expect(resolver.allMatches(in: "notes from Mar").map(\.phrase) == ["Mar"])
+    }
+
+    @Test
+    func modifiedMayAndMarchAreMonthsExceptTheVerb() {
+        let resolver = resolver()
+        #expect(resolver.bestMatch(in: "photos from last May")?.range.firstDay == "2026-05-01")
+        #expect(resolver.bestMatch(in: "trip next March")?.range.firstDay == "2027-03-01")
+        #expect(resolver.bestMatch(in: "budget this March")?.range.firstDay == "2026-03-01")
+        #expect(resolver.bestMatch(in: "next may be better") == nil)
+        #expect(resolver.bestMatch(in: "this may take a while") == nil)
+        #expect(resolver.bestMatch(in: "the last march of the band") == nil)
+        #expect(resolver.bestMatch(in: "what did I do in May I wonder")?.phrase == "in May")
+    }
+
+    @Test
+    func compoundPhrasesNameOneRange() throws {
+        let resolver = resolver()
+        let june = try #require(resolver.bestMatch(in: "notes in June last year"))
+        #expect(june.phrase == "in June last year")
+        #expect([june.range.firstDay, june.range.lastDay] == ["2025-06-01", "2025-06-30"])
+        #expect(resolver.allMatches(in: "notes in June last year").count == 1)
+        #expect(resolver.bestMatch(in: "photos from June of next year")?.range.firstDay == "2027-06-01")
+
+        let friday = try #require(resolver.bestMatch(in: "lunch on Friday next week"))
+        #expect(friday.phrase == "on Friday next week")
+        #expect([friday.range.firstDay, friday.range.lastDay] == ["2027-01-01", "2027-01-01"])
+        #expect(friday.range.ambiguity == nil)
+        #expect(resolver.bestMatch(in: "standup on Monday last week")?.range.firstDay == "2026-12-14")
+        #expect(resolver.bestMatch(in: "lunch on Fri next week")?.range.firstDay == "2027-01-01")
+        #expect(resolver.bestMatch(in: "party on 24 December last year")?.range.firstDay == "2025-12-24")
+    }
+
+    @Test
+    func remainingOrdinaryEnglishNamesNoDate() {
+        let resolver = resolver()
+        for question in [
+            "lunch on the sun deck",
+            "what's on the sun",
+            "May 5 people join?",
+            "march 5 miles",
+        ] {
+            #expect(resolver.allMatches(in: question).isEmpty, "\(question)")
+        }
+        // A cue, a year or an ordinal still makes them dates.
+        #expect(resolver.bestMatch(in: "meeting on May 5")?.range.firstDay == "2027-05-05")
+        #expect(resolver.bestMatch(in: "meeting May 5th")?.range.firstDay == "2027-05-05")
+        #expect(resolver.bestMatch(in: "meeting May 5 2026")?.range.firstDay == "2026-05-05")
+        #expect(resolver.bestMatch(in: "lunch on Sun")?.range.firstDay == "2026-12-27")
+        #expect(resolver.bestMatch(in: "lunch on the Friday")?.range.firstDay == "2026-12-25")
+    }
+
+    @Test
+    func monthAndYearEndsAreTheStartOfTheNextPeriod() throws {
+        // Paraguay skipped the midnight that began 1 October 2023 (00:00
+        // became 01:00, UTC-4 to UTC-3).
+        let asuncion = TimeZone(identifier: "America/Asuncion")!
+        let resolver = resolver(now: instant("2023-12-15T12:00:00Z"), timeZone: asuncion)
+        let october = try #require(resolver.resolve("October 2023"))
+        #expect(october.start == instant("2023-10-01T04:00:00Z"))
+        #expect(october.end == instant("2023-11-01T03:00:00Z"))
+        let september = try #require(resolver.resolve("September 2023"))
+        #expect(september.end == october.start)
+        let year = try #require(resolver.resolve("2023"))
+        #expect(year.start == instant("2023-01-01T03:00:00Z"))
+        #expect(year.end == instant("2024-01-01T03:00:00Z"))
+        #expect(year.granularity == .year)
     }
 }

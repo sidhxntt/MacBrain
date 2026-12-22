@@ -97,6 +97,15 @@ struct StructuredRoutingTests {
             Issue.record("not a notes query"); return
         }
         #expect(november.range?.named.firstDay == "2026-11-01")
+        guard case .notes(let changed)? = structured("Which notes did I change last month?") else {
+            Issue.record("not a notes query"); return
+        }
+        #expect(changed.range?.named.firstDay == "2026-11-01")
+        guard case .reminders(let due)? = structured("What's due tomorrow?") else {
+            Issue.record("not a reminders query"); return
+        }
+        #expect(due.status == .incomplete)
+        #expect(due.range?.named.firstDay == "2026-12-23")
         guard case .notes(let work)? = structured("Show my notes in the Work folder") else {
             Issue.record("not a notes query"); return
         }

@@ -52,7 +52,8 @@ struct RetrievalTrace: Equatable, Sendable {
     static let candidateLimit = 16
 
     let plan: LocalQueryPlan
-    /// Stable route name, matching the `plan=` log value.
+    /// Stable route name, matching the `plan=` log value; `structured-fallback`
+    /// when a typed operation found nothing and evidence search answered.
     let route: String
     /// False when no retrieval stage ran for this question (a route that
     /// skips retrieval), so `candidates` says nothing about ranking quality.

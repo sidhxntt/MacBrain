@@ -150,6 +150,10 @@ struct StructuredQueryRouter: Sendable {
            !prompt.containsAnyPhrase(["texts", "texted", "text message", "text messages", "imessage", "imessages", "sms"]) {
             kinds.remove(.messages)
         }
+        if kinds.isEmpty, prompt.containsAnyPhrase(["due", "overdue"]) {
+            // "What's due tomorrow?": only reminders have due dates.
+            return .reminders
+        }
         return kinds.count == 1 ? kinds.first : nil
     }
 
@@ -369,6 +373,7 @@ struct StructuredQueryRouter: Sendable {
             "received", "receive", "sent", "send", "wrote", "write", "written", "emailed", "texted",
             "messaged", "mailed", "came", "come", "arrived", "edited", "edit", "modified", "changed",
             "updated", "created", "made", "added", "saved", "meet", "met", "attend", "attending",
+            "change", "update", "modify", "create", "make", "add", "save", "touch", "touched",
             // what a listing shows
             "subject", "subjects", "title", "titles", "name", "names", "called", "titled", "location",
             "attendee", "attendees", "sender", "senders", "folder", "folders", "list", "lists",

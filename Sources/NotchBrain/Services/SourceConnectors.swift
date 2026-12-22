@@ -111,6 +111,50 @@ struct AppleScriptExecutor: AppleScriptExecuting {
     }
 }
 
+/// An AppleScript date written as locale-independent numbers.
+///
+/// `date as text` follows the user's language and region settings
+/// ("Friday, 18 December 2026 at 9:14:05 AM", or another wording, order and
+/// clock elsewhere), so it cannot be read back reliably. A script instead
+/// passes the date to `handler`, which writes `year month day seconds`, the
+/// local wall-clock time as four integers: `2026 12 18 33245`. Taking a
+/// date value apart is done by AppleScript itself and sends no Apple event.
+///
+/// AppleScript dates carry no zone: they are wall-clock times in the Mac's
+/// time zone, converted with the offset in force on that date. `date(from:)`
+/// therefore reads them back in that zone, giving each date its own offset.
+/// `time to GMT` is not used, because it is today's offset only.
+enum AppleScriptDateParts {
+    static let handlerName = "notchBrainDateParts"
+
+    /// The Mac's time zone now. `TimeZone.current` is cached by Foundation
+    /// until the system zone changes are noticed; the autoupdating zone
+    /// follows them, and a fixed copy keeps one sync consistent.
+    @Sendable
+    static func systemTimeZone() -> TimeZone {
+        let zone = TimeZone.autoupdatingCurrent
+        return TimeZone(identifier: zone.identifier) ?? zone
+    }
+
+    static let handler = """
+        on \(handlerName)(dateValue)
+            try
+                return ((year of dateValue) as integer as text) & " " & ((month of dateValue) as integer as text) & " " & ((day of dateValue) as integer as text) & " " & ((time of dateValue) as integer as text)
+            on error
+                return ""
+            end try
+        end \(handlerName)
+        """
+
+    static func date(from text: String, timeZone: TimeZone) -> Date? {
+        let fields = text.split(separator: " ").compactMap { Int($0) }
+        guard fields.count == 4, text.split(separator: " ").count == 4 else { return nil }
+        return ConnectorMetadataDate.localDate(
+            year: fields[0], month: fields[1], day: fields[2], secondOfDay: fields[3], timeZone: timeZone
+        )
+    }
+}
+
 struct AppleNotesConnector: SourceConnector {
     /// Notes read per script. Each script blocks the main thread while it
     /// runs, so this bounds how long the app is unresponsive at a time.
@@ -130,12 +174,27 @@ struct AppleNotesConnector: SourceConnector {
 
     let kind: SourceConnectorKind = .appleNotes
     let scriptExecutor: any AppleScriptExecuting
+    /// The zone AppleScript writes the Mac's dates in: the system zone at
+    /// the time of the sync, read again by every sync so a Mac that changes
+    /// zone while NotchBrain runs is not read in the zone it launched in.
+    let currentTimeZone: @Sendable () -> TimeZone
 
-    init(scriptExecutor: any AppleScriptExecuting = AppleScriptExecutor()) {
+    init(
+        scriptExecutor: any AppleScriptExecuting = AppleScriptExecutor(),
+        currentTimeZone: @escaping @Sendable () -> TimeZone = AppleScriptDateParts.systemTimeZone
+    ) {
         self.scriptExecutor = scriptExecutor
+        self.currentTimeZone = currentTimeZone
+    }
+
+    /// A connector that always reads dates in `timeZone`.
+    init(scriptExecutor: any AppleScriptExecuting, timeZone: TimeZone) {
+        self.init(scriptExecutor: scriptExecutor, currentTimeZone: { timeZone })
     }
 
     func sync(record: ConnectorRecord) async throws -> [ConnectorDocument] {
+        // One zone for the whole sync, so its pages agree with each other.
+        let timeZone = currentTimeZone()
         // One short script lists note identifiers per folder. The notes are
         // then read by identifier, a page at a time, so the order cannot shift
         // between pages when a note is edited during the sync.
@@ -165,7 +224,8 @@ struct AppleNotesConnector: SourceConnector {
                     output,
                     record: record,
                     account: folder.account.trimmedNonEmpty ?? record.configuration.accountName ?? "All accounts",
-                    folder: folder.name.trimmedNonEmpty ?? record.configuration.containerName ?? "All folders"
+                    folder: folder.name.trimmedNonEmpty ?? record.configuration.containerName ?? "All folders",
+                    timeZone: timeZone
                 )
                 readCount += page.count
                 SyncHeartbeat.beat(SyncProgress(activity: "Reading notes", completed: readCount, total: noteCount))
@@ -215,18 +275,24 @@ struct AppleNotesConnector: SourceConnector {
         """
     }
 
-    /// Rows of `identifier, name, body, modification date` for the given notes.
+    /// Rows of `identifier, name, body, modification date` for the given
+    /// notes. The date is written as numbers (`AppleScriptDateParts`), never
+    /// as `date as text`, whose wording follows the user's locale. Taking it
+    /// apart happens in the script, so it costs no Apple event beyond the
+    /// one that reads the date.
     static func pageScript(noteIDs: [String]) -> String {
         let identifiers = noteIDs.map { "\"\($0.appleScriptLiteral)\"" }.joined(separator: ", ")
         return """
         \(scrubHandler)
+        \(AppleScriptDateParts.handler)
         with timeout of \(pageRequestTimeout) seconds
         tell application "Notes"
             set outputRows to {}
             repeat with noteID in {\(identifiers)}
                 try
                     set sourceNote to note id (noteID as text)
-                    set rowText to (noteID as text) & character id 30 & my scrub(name of sourceNote as text) & character id 30 & my scrub(body of sourceNote as text) & character id 30 & (modification date of sourceNote as text)
+                    set modificationDate to (get modification date of sourceNote)
+                    set rowText to (noteID as text) & character id 30 & my scrub(name of sourceNote as text) & character id 30 & my scrub(body of sourceNote as text) & character id 30 & my \(AppleScriptDateParts.handlerName)(modificationDate)
                     set end of outputRows to rowText
                 on error errorMessage number errorNumber
                     -- -1728: the note no longer exists. Anything else is a real failure.
@@ -244,12 +310,23 @@ struct AppleNotesConnector: SourceConnector {
 struct AppleMailConnector: BatchedSourceConnector {
     let kind: SourceConnectorKind = .appleMail
     let scriptExecutor: any AppleScriptExecuting
+    /// Read at every batch; see `AppleNotesConnector.currentTimeZone`.
+    let currentTimeZone: @Sendable () -> TimeZone
     // Mail serializes body retrieval through Apple events; larger batches can
     // exceed its response window and return an empty result without an error.
     private let batchSize = 10
 
-    init(scriptExecutor: any AppleScriptExecuting = AppleScriptExecutor()) {
+    init(
+        scriptExecutor: any AppleScriptExecuting = AppleScriptExecutor(),
+        currentTimeZone: @escaping @Sendable () -> TimeZone = AppleScriptDateParts.systemTimeZone
+    ) {
         self.scriptExecutor = scriptExecutor
+        self.currentTimeZone = currentTimeZone
+    }
+
+    /// A connector that always reads dates in `timeZone`.
+    init(scriptExecutor: any AppleScriptExecuting, timeZone: TimeZone) {
+        self.init(scriptExecutor: scriptExecutor, currentTimeZone: { timeZone })
     }
 
     func sync(record: ConnectorRecord) async throws -> [ConnectorDocument] {
@@ -270,6 +347,7 @@ struct AppleMailConnector: BatchedSourceConnector {
             ? max(0, Int(Date().timeIntervalSince(record.lastSuccessfulSync ?? .now) - 60))
             : 0
         let script = """
+            \(AppleScriptDateParts.handler)
             on scrub(valueText)
                 set AppleScript's text item delimiters to character id 31
                 set valueText to text items of valueText
@@ -322,7 +400,8 @@ struct AppleMailConnector: BatchedSourceConnector {
                                         try
                                             set recipientText to address of every to recipient of sourceMessage as text
                                         end try
-                                        set rowText to (id of sourceMessage as text) & character id 30 & my scrub(subject of sourceMessage as text) & character id 30 & my scrub(sender of sourceMessage as text) & character id 30 & my scrub(recipientText) & character id 30 & my scrub(content of sourceMessage as text) & character id 30 & (date sent of sourceMessage as text) & character id 30 & (message id of sourceMessage as text) & character id 30 & (name of sourceAccount as text) & character id 30 & (name of sourceMailbox as text)
+                                        set sentDate to (get date sent of sourceMessage)
+                                        set rowText to (id of sourceMessage as text) & character id 30 & my scrub(subject of sourceMessage as text) & character id 30 & my scrub(sender of sourceMessage as text) & character id 30 & my scrub(recipientText) & character id 30 & my scrub(content of sourceMessage as text) & character id 30 & my \(AppleScriptDateParts.handlerName)(sentDate) & character id 30 & (message id of sourceMessage as text) & character id 30 & (name of sourceAccount as text) & character id 30 & (name of sourceMailbox as text)
                                         set end of outputRows to rowText
                                         set processedMessages to processedMessages + 1
                                     end repeat
@@ -339,7 +418,7 @@ struct AppleMailConnector: BatchedSourceConnector {
             end timeout
             """
         let output = try await scriptExecutor.execute(script)
-        let documents = try ConnectorRowParser.mail(output, record: record)
+        let documents = try ConnectorRowParser.mail(output, record: record, timeZone: currentTimeZone())
         let hasMore = documents.count == batchSize
         let nextOffset = hasMore ? offset + documents.count : nil
         let phase = useIncrementalCutoff ? "new mail" : "mail history"
@@ -669,29 +748,37 @@ private enum ConnectorRowParser {
         _ output: String,
         record: ConnectorRecord,
         account: String,
-        folder: String
+        folder: String,
+        timeZone: TimeZone
     ) -> [ConnectorDocument] {
         guard !output.isEmpty else { return [] }
         return output.split(separator: "\u{1D}").compactMap { row in
             let parts = row.split(separator: "\u{1E}", omittingEmptySubsequences: false).map(
                 String.init)
             guard parts.count >= 3 else { return nil }
+            let modified = parts.count > 3 ? AppleScriptDateParts.date(from: parts[3], timeZone: timeZone) : nil
             return ConnectorDocument(
                 connectorID: record.id,
                 externalID: parts[0],
                 title: parts[1].isEmpty ? "Untitled note" : parts[1],
                 text: parts[2].strippingHTML,
                 sourceLabel: "Notes: \(account) / \(folder)",
+                // Notes' creation date is not read. Asking for it costs one
+                // more Apple event per note on the main thread, and
+                // `properties of note`, the one event that returns it with
+                // the name, body and modification date, also returns the
+                // note's `plaintext`, a second copy of its body.
+                modifiedAt: modified,
                 metadata: [
                     "account": account,
                     "folder": folder,
-                    "modified": parts.count > 3 ? parts[3] : "",
+                    "modified": modified.map(ConnectorMetadataDate.instantString) ?? "",
                 ]
             )
         }
     }
 
-    static func mail(_ output: String, record: ConnectorRecord) throws -> [ConnectorDocument] {
+    static func mail(_ output: String, record: ConnectorRecord, timeZone: TimeZone) throws -> [ConnectorDocument] {
         guard !output.isEmpty else { return [] }
         return output.split(separator: "\u{1D}").compactMap { row in
             let parts = row.split(separator: "\u{1E}", omittingEmptySubsequences: false).map(
@@ -701,6 +788,7 @@ private enum ConnectorRowParser {
             let sender = parts[2]
             let recipients = parts[3]
             let body = parts[4]
+            let sentDate = AppleScriptDateParts.date(from: parts[5], timeZone: timeZone)
             return ConnectorDocument(
                 connectorID: record.id,
                 externalID: parts[0],
@@ -708,8 +796,11 @@ private enum ConnectorRowParser {
                 text: "From: \(sender)\nTo: \(recipients)\n\n\(body)",
                 sourceLabel:
                     "Mail: \(parts.count > 7 ? parts[7] : record.configuration.accountName ?? "All accounts") / \(parts.count > 8 ? parts[8] : record.configuration.containerName ?? "All mailboxes")",
+                createdAt: sentDate,
+                modifiedAt: sentDate,
                 metadata: [
-                    "sender": sender, "recipients": recipients, "sentDate": parts[5],
+                    "sender": sender, "recipients": recipients,
+                    "sentDate": sentDate.map(ConnectorMetadataDate.instantString) ?? "",
                     "threadID": parts.count > 6 ? parts[6] : parts[0],
                     "account": parts.count > 7 ? parts[7] : record.configuration.accountName ?? "",
                     "mailbox": parts.count > 8
@@ -730,6 +821,9 @@ private enum ConnectorRowParser {
             guard fields.count >= 5 else { return nil }
             let files = Array(lines.dropFirst()).filter { !$0.isEmpty }
             let subject = fields[4]
+            // `--date=iso-strict` carries the author's offset; metadata
+            // keeps the UTC instant so dates from every source compare as text.
+            let date = ConnectorMetadataDate.parsedInstant(fields[3])
             let references = subject.matches(
                 pattern: "(?i)(?:#\\d+|(?:issue|pr|pull request)\\s*#?\\d+)")
             return ConnectorDocument(
@@ -739,8 +833,11 @@ private enum ConnectorRowParser {
                 text:
                     "Commit \(fields[0])\nAuthor: \(fields[1]) <\(fields[2])>\nDate: \(fields[3])\nBranches: \(branches.joined(separator: ", "))\nChanged files:\n\(files.joined(separator: "\n"))",
                 sourceLabel: "Git: \(record.displayName)",
+                createdAt: date,
+                modifiedAt: date,
                 metadata: [
-                    "commit": fields[0], "author": fields[1], "email": fields[2], "date": fields[3],
+                    "commit": fields[0], "author": fields[1], "email": fields[2],
+                    "date": date.map(ConnectorMetadataDate.instantString) ?? "",
                     "branches": branches.joined(separator: ", "),
                     "changedFiles": files.joined(separator: "\n"),
                     "references": references.joined(separator: ", "),

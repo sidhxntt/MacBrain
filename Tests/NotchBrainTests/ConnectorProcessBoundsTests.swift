@@ -362,7 +362,7 @@ struct ConnectorProcessBoundsTests {
         ])
         let record = ConnectorRecord(kind: .appleNotes, displayName: "Apple Notes", configuration: .init())
 
-        let documents = try await AppleNotesConnector(scriptExecutor: executor).sync(record: record)
+        let documents = try await AppleNotesConnector(scriptExecutor: executor, timeZone: .gmt).sync(record: record)
 
         // One listing, then 25 + 5 for the first folder and 25 + 1 for the second.
         #expect(await executor.pageSizes == [25, 5, 25, 1])
@@ -373,7 +373,7 @@ struct ConnectorProcessBoundsTests {
         #expect(workNote.title == "Title of note-work-30")
         #expect(workNote.text == "Body of note-work-30")
         #expect(workNote.sourceLabel == "Notes: iCloud / Work")
-        #expect(workNote.metadata == ["account": "iCloud", "folder": "Work", "modified": "Monday"])
+        #expect(workNote.metadata == ["account": "iCloud", "folder": "Work", "modified": "2026-12-18T09:14:05Z"])
         #expect(documents.first { $0.externalID == "note-home-26" }?.metadata["folder"] == "Home")
     }
 
@@ -569,7 +569,7 @@ private actor PagedNotesExecutor: AppleScriptExecuting {
         }
         guard !returnsNoRows else { return "" }
         return requested.map { id in
-            [id, "Title of \(id)", "Body of \(id)", "Monday"].joined(separator: "\u{1E}")
+            [id, "Title of \(id)", "Body of \(id)", "2026 12 18 33245"].joined(separator: "\u{1E}")
         }.joined(separator: "\u{1D}")
     }
 }

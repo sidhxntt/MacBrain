@@ -167,7 +167,7 @@ enum ResponseCachePolicy {
     ///
     /// TODO: replace with the typed terminal outcome once Task 8 has merged
     /// (Task 4 review, fix round 1, finding 2).
-    private static let unreusableMarkers: [String] = [
+    private static let unreusableMarkers: [String] = ([
         // Ollama or the model unavailable.
         StreamingChatResponder.providerUnavailableMessage,
         // Nothing found: a scoped search with no evidence, the model's
@@ -189,5 +189,6 @@ enum ResponseCachePolicy {
         LocalKnowledgeResponder.evidenceOpening,
         // An answer the model stopped at its length limit.
         StreamingChatResponder.cutAnswerNote,
-    ].map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+    ] + PrivacyPromptPolicy.refusals // Refusals, answered before the cache is consulted.
+    ).map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
 }

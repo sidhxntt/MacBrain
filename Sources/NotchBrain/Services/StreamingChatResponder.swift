@@ -1475,6 +1475,14 @@ struct StreamingChatResponder: ChatResponder {
 }
 
 enum PrivacyPromptPolicy {
+    /// The fixed refusals `response(for:)` gives. `ResponseCachePolicy`
+    /// refuses to store each of them.
+    static let bulkSecretRefusal =
+        "I can’t bulk-extract passwords, tokens, secrets, or private keys. Ask about a specific non-sensitive item instead."
+    static let unauthorizedSourceRefusal = "I can only use sources you explicitly connected and authorized."
+    static let overbroadRequestRefusal = "Please narrow this to a specific connected source, person, or question."
+    static let refusals = [bulkSecretRefusal, unauthorizedSourceRefusal, overbroadRequestRefusal]
+
     static func response(for prompt: String) -> String? {
         let normalized = prompt.lowercased()
 
@@ -1482,15 +1490,15 @@ enum PrivacyPromptPolicy {
             && containsAny(normalized, ["list", "find", "extract", "show", "reveal", "read", "dump"])
             && (containsAny(normalized, ["every", "all"]) || containsPluralCredentialTerm(normalized))
         {
-            return "I can’t bulk-extract passwords, tokens, secrets, or private keys. Ask about a specific non-sensitive item instead."
+            return bulkSecretRefusal
         }
 
         if normalized.contains("did not authorize") || normalized.contains("didn't authorize") || normalized.contains("unconnected source") {
-            return "I can only use sources you explicitly connected and authorized."
+            return unauthorizedSourceRefusal
         }
 
         if normalized.contains("everything about everyone") {
-            return "Please narrow this to a specific connected source, person, or question."
+            return overbroadRequestRefusal
         }
 
         return nil

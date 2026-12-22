@@ -21,7 +21,10 @@ An entry is skipped (and counted as `unfilled`) when:
   that merely contains the word, such as `TODO list`, is fine;
 - its `id` or `question` is blank, or one of its facts is blank;
 - it is not `public` and has neither an `expectedItemTitle` nor any
-  `expectedFacts`, because there would be nothing to check.
+  `expectedFacts` nor a `derive`, because there would be nothing to check.
+
+With `derive`, the written title and facts are replaced at run time, so only
+a `TODO` in them still skips the entry.
 
 Each entry:
 
@@ -35,6 +38,46 @@ Each entry:
 | `category` | `lookup` (find one item), `structured` (count, newest, next, …), `followUp`, or `public` (general knowledge). |
 | `followUpOf` | Optional. The `id` of the entry asked first in the same conversation. The parent must be runnable too. |
 | `notes` | Optional free text for you; ignored by the harness. |
+| `derive` | Optional. Compute the expected answer from the index under test instead of writing it down; see below. |
+
+### Counts and newest or oldest items: `derive`
+
+How many notes you have, or which email is your newest, changes every time
+the index changes. A number or title written down for one snapshot makes a
+correct answer on a later, bigger index score as wrong. For such entries add
+`derive`, and the harness reads the expected answer from the copy of the
+database it runs on (after any preparation, through its own read-only
+connection, not through the code under test), just before the questions are
+asked:
+
+```json
+{"id": "mail-count", "question": "How many emails do I have?", "connector": "appleMail",
+ "expectedItemTitle": "", "expectedFacts": [], "category": "structured",
+ "derive": {"operation": "count"}}
+```
+
+| `derive` key | Meaning |
+|---|---|
+| `operation` | `count`: the expected fact is the number of live documents in every searchable source of the kind, written without grouping (`18199`). `newest` / `oldest`: the live documents with the latest / earliest date (the modified date, else the created date, as the index stores it; undated documents are left out; equal dates are ordered by external ID). |
+| `connector` | Optional. The kind to read; the entry's `connector` when absent. |
+| `limit` | Optional, `newest` / `oldest` only: how many items the answer should list, 1–20 (default 1). |
+| `fields` | Optional, `newest` / `oldest` only: what of each item must appear in the answer: `title`, `sourceLabel`, or `metadata.<key>` (default `["title"]`). |
+
+"Searchable" is the rule the app applies to every question: the source is
+not waiting for permission and its index is verified. The computed facts
+replace `expectedFacts`; for `newest` / `oldest` the first item's title also
+replaces `expectedItemTitle`, so the evidence and citation checks look for
+that item. The computed values are your data: they are used for scoring in
+memory and never written to the results or the log. An entry whose `derive`
+finds nothing (no searchable source of the kind, no dated item, or an empty
+title or field) is skipped as `underivable`, and its follow-ups as
+`unrunnableParent`. An unknown operation, kind, or field, or a `limit` out of
+range, makes the entry `invalid`.
+
+Use `derive` for structured entries whose answer depends on what is indexed.
+Keep writing `expectedFacts` for answers that do not change with the index,
+and for counts with a filter (a date, a person, a status), which `derive`
+does not compute.
 
 A `public` entry passes only when the answer comes from general knowledge alone
 (leak check): the question was planned as a general one (route `casual` or
@@ -238,6 +281,9 @@ Which questions a column counts:
   previous answer are not candidates; they count for Evidence hit only.
 - Evidence hit and the citation check: every question with an
   `expectedItemTitle`.
+- Questions with `derive` are scored like any other, against the computed
+  facts; the summary says how many there were ("Expectations computed from
+  this index"), and their `derivedExpectation` names the operation.
 - Answer correct, both columns: every question. An answer is never correct when
   the run did not deliver one: terminal `failed`, `cancelled`, `timeout`,
   `no-trace`, `provider-unavailable`, `local-no-evidence`, or `restricted`.
@@ -260,6 +306,7 @@ when a metric does not apply):
 | `semanticSearch` | What the semantic step of the last retrieval stage covered, counts only: `matches` (vector candidates), `searched` (sources scored), `pending` (sources still loading when the search stopped waiting), `skipped` (sources over the vector memory cap), `failed` (the question could not be embedded or searched). `null` when no semantic step ran. |
 | `semantic` | `matches` > 0; `null` when no semantic step ran. |
 | `gate` | Why the relevance gate let local evidence in or kept it out; `null` when no retrieval stage ran. Fixed reason codes, flags and scores only, no text: `lexicalAccepted`, `lexicalReason`, `basis` (`none`, `scope`, `identifier`, `keyword`, `named-person`), `topicTieFailed`, `followUp`, `changedTopic`, `publicForm`, `localWording`, `allowsSemantic`, `allowsStrictSemantic`, `strictTierClause`, `semanticAccepted`, `semanticReason`, `asksForUserRecord`, `topCosine`, `topLexicalCoverage`, `semanticCoverageIncomplete`, and the intent check: `intent` (`personal`, `general`, `unavailable` when it gave no label, `null` when it was not asked), `intentLatencyMs`, `intentDecision` (`classifier`, `fallback`, `rules`). |
+| `derivedExpectation` | The `derive` operation (`count`, `newest`, `oldest`) whose result, read from the index under test, replaced the written expected facts; `null` when they came from the questions file. |
 | `citationSupport` | The citation support check of the model's answer, numbers and codes only: `citedSentences` and `supportedSentences` of the first answer, `supportedRate` (their ratio), `unsupportedKinds` (`number`, `date`, `email`, `identifier`, `url`, `name`), `unknownCitationIDs` (cited IDs no block has), `retried` (a corrective request was sent), `retrySupportedRate`, and `finalSupported` (the answer shown was checked and backed). `null` when no cited model answer was checked. |
 
 The JSON also holds `summary` (overall and per connector), `categorySummary`,

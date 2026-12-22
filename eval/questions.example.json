@@ -18,6 +18,16 @@
     "followUpOf": "example-notes-owner"
   },
   {
+    "id": "example-notes-count",
+    "question": "How many notes do I have?",
+    "connector": "appleNotes",
+    "expectedItemTitle": "",
+    "expectedFacts": [],
+    "category": "structured",
+    "derive": {"operation": "count"},
+    "notes": "The expected number is read from the index under test, so it stays right as the index grows."
+  },
+  {
     "id": "example-public",
     "question": "What is Kubernetes?",
     "connector": "",

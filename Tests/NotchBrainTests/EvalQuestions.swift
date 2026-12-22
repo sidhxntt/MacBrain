@@ -21,6 +21,11 @@ struct EvalQuestion: Codable, Equatable, Sendable {
     let category: Category
     let followUpOf: String?
     let notes: String?
+    /// Computes the expected facts (and, for newest and oldest, the expected
+    /// item) from the database under test instead of taking them from the
+    /// file, so a count or a newest item written for one snapshot still
+    /// scores correctly on a later one. See `EvalDerivedExpectation`.
+    let derive: EvalDerivedExpectation?
 
     init(
         id: String,
@@ -30,7 +35,8 @@ struct EvalQuestion: Codable, Equatable, Sendable {
         expectedFacts: [String],
         category: Category,
         followUpOf: String? = nil,
-        notes: String? = nil
+        notes: String? = nil,
+        derive: EvalDerivedExpectation? = nil
     ) {
         self.id = id
         self.question = question
@@ -40,6 +46,31 @@ struct EvalQuestion: Codable, Equatable, Sendable {
         self.category = category
         self.followUpOf = followUpOf
         self.notes = notes
+        self.derive = derive
+    }
+
+    /// The same entry with the expectations `derive` computed: `facts`
+    /// replace `expectedFacts`, and `itemTitle`, when given, replaces
+    /// `expectedItemTitle`. `derive` is kept so the score says where the
+    /// expectation came from.
+    func resolved(facts: [String], itemTitle: String?) -> EvalQuestion {
+        EvalQuestion(
+            id: id,
+            question: question,
+            connector: connector,
+            expectedItemTitle: itemTitle ?? expectedItemTitle,
+            expectedFacts: facts,
+            category: category,
+            followUpOf: followUpOf,
+            notes: notes,
+            derive: derive
+        )
+    }
+
+    /// The connector kind `derive` reads: its own, else the entry's.
+    var deriveConnector: String {
+        let own = derive?.connector?.trimmed ?? ""
+        return own.isEmpty ? connector : own
     }
 
     static let placeholder = "TODO"
@@ -52,11 +83,15 @@ struct EvalQuestion: Codable, Equatable, Sendable {
 
     /// True when a field is exactly the `TODO` placeholder, a required field
     /// is blank, or a non-public entry has nothing to check (no expected
-    /// title and no expected facts). `notes` is free text and ignored.
+    /// title, no expected facts and no `derive`). `notes` is free text and
+    /// ignored. With `derive`, the written title and facts are replaced at
+    /// run time, so only their `TODO` placeholders still count.
     var isUnfilled: Bool {
         let fields = [id, question, connector, expectedItemTitle] + expectedFacts + [followUpOf ?? ""]
+            + (derive?.placeholderFields ?? [])
         if fields.contains(where: { $0.trimmed == Self.placeholder }) { return true }
         if id.trimmed.isEmpty || question.trimmed.isEmpty { return true }
+        if derive != nil { return false }
         if expectedFacts.contains(where: { $0.trimmed.isEmpty }) { return true }
         return category != .public && expectedItemTitle.trimmed.isEmpty && expectedFacts.isEmpty
     }
@@ -72,6 +107,10 @@ struct EvalQuestionPlan: Equatable, Sendable {
         case invalid
         /// `followUpOf` names an entry that is missing, skipped, or circular.
         case unrunnableParent
+        /// `derive` could not compute an expectation from the database under
+        /// test (no searchable source of the kind, no dated item, or an
+        /// empty value).
+        case underivable
     }
 
     struct Conversation: Equatable, Sendable {
@@ -96,7 +135,10 @@ struct EvalQuestionPlan: Equatable, Sendable {
         try JSONDecoder().decode([EvalQuestion].self, from: data)
     }
 
-    init(questions: [EvalQuestion]) {
+    /// - Parameter underivable: IDs whose `derive` found nothing in the
+    ///   database under test; they are skipped as `underivable`, and their
+    ///   follow-ups as `unrunnableParent`.
+    init(questions: [EvalQuestion], underivable: Set<String> = []) {
         var skipped = [String: SkipReason]()
         var seenIDs = Set<String>()
         var candidates = [EvalQuestion]()
@@ -106,8 +148,11 @@ struct EvalQuestionPlan: Equatable, Sendable {
             if question.isUnfilled {
                 skipped[key] = skipped[key] ?? .unfilled
             } else if !seenIDs.insert(question.id).inserted
-                        || (!question.connector.isEmpty && !knownConnectors.contains(question.connector)) {
+                        || (!question.connector.isEmpty && !knownConnectors.contains(question.connector))
+                        || question.derive.map({ !$0.isValid(connector: question.deriveConnector) }) == true {
                 skipped[key] = .invalid
+            } else if underivable.contains(question.id) {
+                skipped[key] = .underivable
             } else {
                 candidates.append(question)
             }

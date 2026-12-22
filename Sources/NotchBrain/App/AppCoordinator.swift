@@ -47,7 +47,8 @@ final class AppCoordinator {
                 upstream: streamingResponder,
                 cache: responseCache,
                 sourceRevisionProvider: self.sourceLibrary.repository,
-                selectedModel: { configuredInferenceStore.selectedChatModel }
+                selectedModel: { configuredInferenceStore.selectedChatModel },
+                selectedEmbeddingModel: { configuredInferenceStore.selectedEmbeddingModel }
             ),
             sessionRepository: sessionRepository,
             contextSafeguards: contextSafeguards

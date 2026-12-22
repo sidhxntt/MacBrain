@@ -47,10 +47,12 @@ final class EvalPreparationTests: XCTestCase {
     }
 
     func testCacheKeyChangesWithTheIndexIdentifierChunkerSchemaStepsAndSource() {
+        let snapshot = URL(fileURLWithPath: "/tmp/eval/snapshots/pre-upgrade", isDirectory: true)
         let key = EvalPreparedCacheKey.current(
             embeddingModel: Self.embeddingModel,
             steps: [.rechunk, .embed],
-            sourceFingerprint: "db:1:2"
+            sourceFingerprint: "db:1:2",
+            dataDirectory: snapshot
         )
         XCTAssertEqual(key.schemaVersion, NotchBrainDatabase.currentSchemaVersion)
         XCTAssertEqual(key.chunkerVersion, DocumentChunker.version)
@@ -65,31 +67,39 @@ final class EvalPreparationTests: XCTestCase {
             EvalPreparedCacheKey.current(
                 embeddingModel: Self.embeddingModel,
                 steps: [.rechunk, .embed],
-                sourceFingerprint: "db:1:2"
+                sourceFingerprint: "db:1:2",
+                dataDirectory: URL(fileURLWithPath: "/tmp/eval/snapshots/./pre-upgrade/", isDirectory: true)
             ).digest,
-            "The key is stable."
+            "The key is stable, and the path is standardized."
         )
+        XCTAssertTrue(key.material.contains("data=\(EvalPaths.standardized(snapshot))"))
 
-        let variants = [
+        var variants = [
             // Another embedding model, prefix, dimension, header or format
             // is another identifier.
-            EvalPreparedCacheKey.current(embeddingModel: "other-embed", steps: [.rechunk, .embed], sourceFingerprint: "db:1:2"),
+            EvalPreparedCacheKey.current(embeddingModel: "other-embed", steps: [.rechunk, .embed], sourceFingerprint: "db:1:2", dataDirectory: snapshot),
             EvalPreparedCacheKey(
                 schemaVersion: key.schemaVersion, chunkerVersion: key.chunkerVersion,
                 indexIdentifier: key.indexIdentifier + "|format:f32le-unit-v2",
-                steps: key.steps, sourceFingerprint: key.sourceFingerprint
+                steps: key.steps, sourceFingerprint: key.sourceFingerprint, dataDirectory: key.dataDirectory
             ),
             EvalPreparedCacheKey(
                 schemaVersion: key.schemaVersion, chunkerVersion: key.chunkerVersion + 1,
-                indexIdentifier: key.indexIdentifier, steps: key.steps, sourceFingerprint: key.sourceFingerprint
+                indexIdentifier: key.indexIdentifier, steps: key.steps, sourceFingerprint: key.sourceFingerprint,
+                dataDirectory: key.dataDirectory
             ),
             EvalPreparedCacheKey(
                 schemaVersion: key.schemaVersion + 1, chunkerVersion: key.chunkerVersion,
-                indexIdentifier: key.indexIdentifier, steps: key.steps, sourceFingerprint: key.sourceFingerprint
+                indexIdentifier: key.indexIdentifier, steps: key.steps, sourceFingerprint: key.sourceFingerprint,
+                dataDirectory: key.dataDirectory
             ),
-            EvalPreparedCacheKey.current(embeddingModel: Self.embeddingModel, steps: [.rechunk], sourceFingerprint: "db:1:2"),
-            EvalPreparedCacheKey.current(embeddingModel: Self.embeddingModel, steps: [.rechunk, .embed], sourceFingerprint: "db:1:3"),
+            EvalPreparedCacheKey.current(embeddingModel: Self.embeddingModel, steps: [.rechunk], sourceFingerprint: "db:1:2", dataDirectory: snapshot),
+            EvalPreparedCacheKey.current(embeddingModel: Self.embeddingModel, steps: [.rechunk, .embed], sourceFingerprint: "db:1:3", dataDirectory: snapshot),
         ]
+        variants.append(EvalPreparedCacheKey.current(
+            embeddingModel: Self.embeddingModel, steps: [.rechunk, .embed], sourceFingerprint: "db:1:2",
+            dataDirectory: URL(fileURLWithPath: "/tmp/elsewhere/pre-upgrade", isDirectory: true)
+        ))
         for variant in variants {
             XCTAssertNotEqual(variant.digest, key.digest, variant.material)
         }
@@ -99,17 +109,16 @@ final class EvalPreparationTests: XCTestCase {
 
     func testRechunkSplitsAnOutdatedDocumentAgainFromItsStoredText() async throws {
         let fixture = try await outdatedDataDirectory()
-        let database = try NotchBrainDatabase(url: fixture.databaseURL)
-        try await database.migrate()
+        let (database, repository) = try await openStore(fixture)
         let outdatedBefore = try await database.sourceIDsWithOutdatedChunks()
         XCTAssertEqual(outdatedBefore, [fixture.notesSourceID])
         XCTAssertEqual(try chunkStarts(of: fixture.longDocumentID, in: fixture.databaseURL), fixture.legacyStarts)
 
-        let outcome = try await preparer(database: database, databaseURL: fixture.databaseURL).rechunk()
+        let outcome = try await preparer(database: database, repository: repository, databaseURL: fixture.databaseURL).rechunk()
 
         XCTAssertEqual(outcome.sources, 1)
         XCTAssertEqual(outcome.documents, 1)
-        XCTAssertEqual(outcome.unverifiedSources, 0)
+        XCTAssertEqual(outcome.skippedByStatusSources, 0)
         let expected = DocumentChunker().chunks(for: fixture.longDocument)
         XCTAssertGreaterThan(expected.count, 1)
         let starts = try chunkStarts(of: fixture.longDocumentID, in: fixture.databaseURL)
@@ -127,14 +136,13 @@ final class EvalPreparationTests: XCTestCase {
         let tail = try await database.searchChunks(matching: "TAILMARKER88")
         XCTAssertEqual(tail.count, 1)
 
-        let again = try await preparer(database: database, databaseURL: fixture.databaseURL).rechunk()
+        let again = try await preparer(database: database, repository: repository, databaseURL: fixture.databaseURL).rechunk()
         XCTAssertEqual(again, EvalRechunkOutcome(), "Nothing is outdated any more.")
     }
 
     func testEmbedWithAStubModelReachesFullCoverage() async throws {
         let fixture = try await outdatedDataDirectory()
-        let database = try NotchBrainDatabase(url: fixture.databaseURL)
-        try await database.migrate()
+        let (database, repository) = try await openStore(fixture)
         let identifier = EmbeddingIndex.currentIdentifier(embeddingModel: Self.embeddingModel)
         let before = EvalConnectorCoverage.total(
             try await EvalIndexPreparer.coverage(database: database, indexIdentifier: identifier)
@@ -145,6 +153,7 @@ final class EvalPreparationTests: XCTestCase {
 
         let outcome = try await preparer(
             database: database,
+            repository: repository,
             databaseURL: fixture.databaseURL,
             provider: ScriptedEvalProvider(answers: [:], embeddingModels: [Self.embeddingModel]),
             log: { lines.append($0) }
@@ -153,7 +162,7 @@ final class EvalPreparationTests: XCTestCase {
         XCTAssertEqual(outcome.stopReason, .complete)
         XCTAssertEqual(outcome.embeddedChunks, before.liveChunks)
         let coverage = try await EvalIndexPreparer.coverage(database: database, indexIdentifier: identifier)
-        XCTAssertEqual(coverage.map(\.connector), ["appleMail", "appleNotes"])
+        XCTAssertEqual(coverage.map(\.connector), ["appleMail", "appleNotes", "messages"])
         for row in coverage {
             XCTAssertEqual(row.embeddedChunks, row.liveChunks, row.connector)
             XCTAssertEqual(row.pendingChunks, 0)
@@ -164,12 +173,12 @@ final class EvalPreparationTests: XCTestCase {
 
     func testEmbedStopsWhenTheBudgetRunsOut() async throws {
         let fixture = try await outdatedDataDirectory()
-        let database = try NotchBrainDatabase(url: fixture.databaseURL)
-        try await database.migrate()
+        let (database, repository) = try await openStore(fixture)
         let identifier = EmbeddingIndex.currentIdentifier(embeddingModel: Self.embeddingModel)
 
         let outcome = try await preparer(
             database: database,
+            repository: repository,
             databaseURL: fixture.databaseURL,
             provider: ScriptedEvalProvider(
                 answers: [:],
@@ -189,13 +198,13 @@ final class EvalPreparationTests: XCTestCase {
 
     func testEmbedStopsAsStalledWhenTheBackfillCannotProgressWithinTheBudget() async throws {
         let fixture = try await outdatedDataDirectory()
-        let database = try NotchBrainDatabase(url: fixture.databaseURL)
-        try await database.migrate()
+        let (database, repository) = try await openStore(fixture)
 
         // The model is missing: the backfill fails the job at once and
         // leaves embedding alone for its 240 s cooldown, past the budget.
         let outcome = try await preparer(
             database: database,
+            repository: repository,
             databaseURL: fixture.databaseURL,
             provider: MissingEmbeddingModelProvider(),
             options: EvalPreparationOptions(steps: [.embed], budget: .seconds(20))
@@ -204,6 +213,182 @@ final class EvalPreparationTests: XCTestCase {
         XCTAssertEqual(outcome.stopReason, .stalled)
         XCTAssertEqual(outcome.embeddedChunks, 0)
         XCTAssertLessThan(outcome.elapsedSeconds, 20, "A stalled backfill does not wait out the budget.")
+    }
+
+    func testRechunkLeavesSourcesTheAppWouldNotResyncAndCountsThem() async throws {
+        let fixture = try await outdatedDataDirectory()
+        do {
+            let database = try NotchBrainDatabase(url: fixture.databaseURL)
+            let stored = try await database.connectorRecord(id: fixture.notesSourceID)
+            var record = try XCTUnwrap(stored)
+            record.status = .paused
+            try await database.save(connectorRecord: record)
+        }
+        let (database, repository) = try await openStore(fixture)
+
+        let outcome = try await preparer(database: database, repository: repository, databaseURL: fixture.databaseURL).rechunk()
+
+        XCTAssertEqual(outcome.sources, 0)
+        XCTAssertEqual(outcome.skippedByStatusSources, 1, "A paused source is not re-synced by the app after an upgrade.")
+        XCTAssertEqual(try chunkStarts(of: fixture.longDocumentID, in: fixture.databaseURL), fixture.legacyStarts)
+    }
+
+    func testRechunkGoesThroughTheRepositorySoItsVerifiedHealthFollows() async throws {
+        let fixture = try await outdatedDataDirectory()
+        let (database, repository) = try await openStore(fixture)
+        let before = await repository.verifiedIndexHealth(for: fixture.notesSourceID)
+
+        let outcome = try await preparer(database: database, repository: repository, databaseURL: fixture.databaseURL).rechunk()
+
+        let after = await repository.verifiedIndexHealth(for: fixture.notesSourceID)
+        XCTAssertNotNil(before)
+        XCTAssertEqual(after?.chunkCount, outcome.chunksAfter)
+        let stored = try await database.verifiedIndexHealth(sourceID: fixture.notesSourceID)
+        // Dates lose sub-second precision in SQLite; compare what the commit decides.
+        XCTAssertEqual(after?.chunkCount, stored?.chunkCount, "The repository's cache matches the committed health.")
+        XCTAssertEqual(after?.documentCount, stored?.documentCount)
+        XCTAssertEqual(after?.contentRevision, stored?.contentRevision)
+        XCTAssertNotEqual(after?.contentRevision, nil)
+    }
+
+    func testEmbedStopsOnAnIdentifierMismatchInsteadOfRunningOutTheBudget() async throws {
+        let fixture = try await outdatedDataDirectory()
+        let (database, repository) = try await openStore(fixture)
+        let lines = LogLines()
+        // nomic-embed-text is configured for 768 dimensions; a model that
+        // answers with 2 makes the backfill store under `dim:native-2`.
+        let preparer = EvalIndexPreparer(
+            database: database,
+            repository: repository,
+            databaseURL: fixture.databaseURL,
+            provider: ScriptedEvalProvider(answers: [:], embeddingModels: ["nomic-embed-text"]),
+            embeddingModel: "nomic-embed-text",
+            options: EvalPreparationOptions(steps: [.embed], budget: .seconds(60)),
+            log: { lines.append($0) }
+        )
+
+        let outcome = try await preparer.embed()
+
+        XCTAssertEqual(outcome.stopReason, .identifierMismatch)
+        XCTAssertEqual(outcome.embeddedChunks, 0)
+        XCTAssertLessThan(outcome.elapsedSeconds, 60)
+        let current = EmbeddingIndex.currentIdentifier(embeddingModel: "nomic-embed-text")
+        let learned = EmbeddingIndex.identifier(embeddingModel: "nomic-embed-text", outputDimension: 2)
+        XCTAssertTrue(lines.all.contains { $0.contains("no vectors under the current identifier \(current)") && $0.contains(learned) })
+    }
+
+    // MARK: Cache guards
+
+    func testPreparedCacheIsRefusedWhereItCouldTouchTheDataDirectory() throws {
+        let root = try temporaryDirectory("guards")
+        let snapshots = root.appendingPathComponent("snapshots", isDirectory: true)
+        let snapshot = snapshots.appendingPathComponent("pre-upgrade", isDirectory: true)
+        let live = root.appendingPathComponent("MacBrain", isDirectory: true)
+        for directory in [snapshot, live] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        func refusal(_ data: URL, _ cacheRoot: URL) -> String? {
+            RealDataEvalRunner.preparedCacheRefusal(dataDirectory: data, cacheRoot: cacheRoot, liveDataDirectory: live)
+        }
+
+        XCTAssertNil(refusal(snapshot, snapshots), "A snapshot next to its prepared copies is the normal layout.")
+        XCTAssertNil(refusal(snapshot, root.appendingPathComponent("elsewhere")))
+        XCTAssertNotNil(refusal(live, snapshots), "The live data directory is never cached.")
+        XCTAssertNotNil(refusal(URL(fileURLWithPath: live.path + "/"), snapshots))
+        XCTAssertNotNil(refusal(snapshot, snapshot), "The cache root is the data directory.")
+        XCTAssertNotNil(refusal(snapshot, snapshot.appendingPathComponent("cache")), "The cache root is inside the data directory.")
+        XCTAssertNotNil(refusal(snapshots, snapshots))
+        XCTAssertNotNil(
+            refusal(snapshots.appendingPathComponent("pre-upgrade-prepared-0123456789ab"), snapshots),
+            "The data directory is a prepared copy that storing or pruning would replace."
+        )
+        XCTAssertNotNil(refusal(snapshots.appendingPathComponent("pre-upgrade-prepared-0123456789ab/inner"), snapshots))
+    }
+
+    func testLiveDataDirectoryRunsWithoutTheCache() async throws {
+        let fixture = try await outdatedDataDirectory()
+        let workspace = try temporaryDirectory("live")
+        let lines = LogLines()
+        var configuration = try preparedConfiguration(fixture: fixture, workspace: workspace)
+        configuration.liveDataDirectory = fixture.directory
+        configuration.log = { lines.append($0) }
+
+        let result = try await RealDataEvalRunner(
+            configuration: configuration,
+            provider: ScriptedEvalProvider(answers: [:], embeddingModels: [Self.embeddingModel])
+        ).run()
+
+        XCTAssertNil(result.report.preparation.cacheKey)
+        XCTAssertEqual(result.report.preparation.embed?.stopReason, .complete, "The steps still run on the copy.")
+        XCTAssertTrue(lines.all.contains { $0.contains("prepared cache not used: the data directory is the app's live data directory") })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: workspace.appendingPathComponent("snapshots").path))
+    }
+
+    func testStoringAPreparedCopyKeepsOnlyTheNewestTwoOfThatSnapshot() throws {
+        let root = try temporaryDirectory("prune")
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        func entry(_ name: String, preparedAt: Date?) throws {
+            let directory = root.appendingPathComponent(name, isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            guard let preparedAt else { return }
+            let key = EvalPreparedCacheKey.current(
+                embeddingModel: Self.embeddingModel, steps: [.rechunk], sourceFingerprint: name,
+                dataDirectory: root
+            )
+            try encoder.encode(EvalPreparedCache.Manifest(
+                key: key, digest: key.digest, preparedAt: preparedAt, coverage: [], complete: true, stopReason: nil
+            )).write(to: directory.appendingPathComponent(EvalPreparedCache.manifestFileName))
+        }
+        try entry("snap-prepared-aaaaaaaaaaa1", preparedAt: Date(timeIntervalSince1970: 1_000))
+        try entry("snap-prepared-aaaaaaaaaaa2", preparedAt: Date(timeIntervalSince1970: 3_000))
+        try entry("snap-prepared-aaaaaaaaaaa3", preparedAt: Date(timeIntervalSince1970: 2_000))
+        try entry("snap", preparedAt: nil)
+        try entry("other-prepared-aaaaaaaaaaa0", preparedAt: Date(timeIntervalSince1970: 1))
+        try entry("snap-prepared-notahexdigest", preparedAt: nil)
+
+        let removed = EvalPreparedCache.prune(root: root, snapshotName: "snap", keeping: 2)
+
+        XCTAssertEqual(removed, 1)
+        XCTAssertEqual(
+            Set(try FileManager.default.contentsOfDirectory(atPath: root.path)),
+            ["snap-prepared-aaaaaaaaaaa2", "snap-prepared-aaaaaaaaaaa3", "snap", "other-prepared-aaaaaaaaaaa0", "snap-prepared-notahexdigest"],
+            "Only the oldest prepared copy of this snapshot goes; the snapshot and other names stay."
+        )
+    }
+
+    func testReusingAnIncompletePreparedCacheSaysSoAndContinues() async throws {
+        let fixture = try await outdatedDataDirectory()
+        let workspace = try temporaryDirectory("incomplete")
+        let lines = LogLines()
+        var configuration = try preparedConfiguration(fixture: fixture, workspace: workspace)
+        configuration.preparation = EvalPreparationOptions(steps: [.embed], budget: .milliseconds(300), usesCache: true)
+        configuration.log = { lines.append($0) }
+
+        let first = try await RealDataEvalRunner(
+            configuration: configuration,
+            provider: ScriptedEvalProvider(answers: [:], embeddingDelay: .seconds(2), embeddingModels: [Self.embeddingModel])
+        ).run()
+        XCTAssertEqual(first.report.preparation.embed?.stopReason, .budget)
+        XCTAssertTrue(lines.all.contains { $0.hasPrefix("prepare: coverage incomplete (") && $0.hasSuffix("stopReason budget") })
+        XCTAssertTrue(try String(contentsOf: first.markdownURL, encoding: .utf8).contains("- Coverage incomplete ("))
+
+        configuration.preparation = EvalPreparationOptions(steps: [.embed], usesCache: true)
+        let second = try await RealDataEvalRunner(
+            configuration: configuration,
+            provider: ScriptedEvalProvider(answers: [:], embeddingModels: [Self.embeddingModel])
+        ).run()
+
+        let reused = try XCTUnwrap(second.report.preparation.reusedCache)
+        XCTAssertFalse(reused.complete)
+        XCTAssertEqual(reused.stopReason, "budget")
+        XCTAssertTrue(lines.all.contains { $0.contains("coverage incomplete (\(reused.coveragePercent)%) — stopReason budget") && $0.hasPrefix("prepare: prepared cache") })
+        XCTAssertTrue(
+            try String(contentsOf: second.markdownURL, encoding: .utf8)
+                .contains("- Reused prepared cache was incomplete: coverage incomplete (\(reused.coveragePercent)%) — stopReason budget")
+        )
+        XCTAssertEqual(second.report.preparation.embed?.stopReason, .complete, "The second run finishes what the first left.")
+        XCTAssertGreaterThan(second.report.preparation.embed?.embeddedChunks ?? 0, 0)
     }
 
     // MARK: End to end
@@ -257,14 +442,26 @@ final class EvalPreparationTests: XCTestCase {
         let key = EvalPreparedCacheKey.current(
             embeddingModel: Self.embeddingModel,
             steps: [.rechunk, .embed],
-            sourceFingerprint: EvalPreparedCacheKey.sourceFingerprint(of: fixture.directory)
+            sourceFingerprint: EvalPreparedCacheKey.sourceFingerprint(of: fixture.directory),
+            dataDirectory: fixture.directory
         )
         XCTAssertEqual(preparation.cacheKey, key.digest)
         XCTAssertEqual(preparation.indexIdentifier, key.indexIdentifier)
         XCTAssertEqual(preparation.rechunk?.documents, 1)
         XCTAssertEqual(preparation.embed?.stopReason, .complete)
-        XCTAssertEqual(preparation.coverage.map(\.connector), ["appleMail", "appleNotes"])
+        XCTAssertEqual(preparation.coverage.map(\.connector), ["appleMail", "appleNotes", "messages"])
         XCTAssertTrue(preparation.coverage.allSatisfy { $0.embeddedChunks == $0.liveChunks && $0.liveChunks > 0 })
+        // Mail and Messages are rebuilt by their connectors on relaunch; the
+        // counts show how many of their documents are still in the old shape.
+        let coverageByKind = Dictionary(uniqueKeysWithValues: preparation.coverage.map { ($0.connector, $0) })
+        XCTAssertEqual(coverageByKind["appleMail"]?.rebuiltByConnectorOnRelaunch, true)
+        XCTAssertEqual(coverageByKind["appleMail"]?.legacyShapeDocuments, 1, "Only mail-row-77 has the old shape.")
+        XCTAssertEqual(coverageByKind["messages"]?.rebuiltByConnectorOnRelaunch, true)
+        XCTAssertEqual(coverageByKind["messages"]?.legacyShapeDocuments, 1, "The per-message document.")
+        XCTAssertEqual(coverageByKind["appleNotes"]?.rebuiltByConnectorOnRelaunch, false)
+        XCTAssertNil(coverageByKind["appleNotes"]?.legacyShapeDocuments)
+        XCTAssertNil(preparation.reusedCache)
+        XCTAssertTrue(lines.all.contains { $0.contains("appleMail, messages are rebuilt by their connector on relaunch") })
 
         let scores = Dictionary(uniqueKeysWithValues: first.report.questions.map { ($0.id, $0) })
         let owner = try XCTUnwrap(scores["notes-owner"])
@@ -285,13 +482,24 @@ final class EvalPreparationTests: XCTestCase {
         XCTAssertTrue(markdown.contains("| Fallback | Leak failures | Semantic |"))
         XCTAssertTrue(markdown.contains("- Prepared cache: \(key.digest) (created)"))
         XCTAssertTrue(markdown.contains("| appleNotes | 1 |"))
+        XCTAssertTrue(markdown.contains("- Rebuilt by connector on relaunch: appleMail, messages."))
+        XCTAssertTrue(markdown.contains("| Coverage | Rebuilt on relaunch | Legacy-shape documents |"))
+        XCTAssertTrue(markdown.contains("| yes | 1 |"))
+        XCTAssertTrue(markdown.contains("| no | – |"))
+        XCTAssertFalse(markdown.contains("Coverage incomplete"))
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
         let recorded = try XCTUnwrap(object["preparation"] as? [String: Any])
         XCTAssertEqual(recorded["cacheKey"] as? String, key.digest)
         XCTAssertEqual(recorded["steps"] as? [String], ["rechunk", "embed"])
-        XCTAssertNotNil(recorded["coverage"] as? [[String: Any]])
+        let recordedCoverage = try XCTUnwrap(recorded["coverage"] as? [[String: Any]])
+        XCTAssertEqual(
+            recordedCoverage.map { $0["rebuiltByConnectorOnRelaunch"] as? Bool },
+            [true, false, true]
+        )
+        XCTAssertTrue(recorded["reusedCache"] is NSNull)
         for content in [
             "Quartz decision", "Planning", "Nila Quill", "AUDITNOTES417", "NOTESQUARTZ417",
+            "Old shape mail", "mail-row-77", "HARBOR316",
             "TAILMARKER88", "orchestrates", "Kubernetes?",
         ] {
             XCTAssertFalse((markdown + json).contains(content), "Results must not contain document or answer text.")
@@ -323,6 +531,7 @@ final class EvalPreparationTests: XCTestCase {
         let embeddedBefore = provider.embeddedInputCount
         let second = try await RealDataEvalRunner(configuration: configuration, provider: provider).run()
         XCTAssertTrue(second.report.preparation.cacheReused)
+        XCTAssertEqual(second.report.preparation.reusedCache?.complete, true)
         XCTAssertEqual(second.report.preparation.cacheKey, key.digest)
         XCTAssertEqual(second.report.preparation.rechunk, EvalRechunkOutcome())
         XCTAssertEqual(second.report.preparation.embed?.embeddedChunks, 0)
@@ -479,7 +688,7 @@ final class EvalPreparationTests: XCTestCase {
             )
             try await repository.bootstrap()
             var sourceIDs = [SourceConnectorKind: UUID]()
-            for kind in [SourceConnectorKind.appleNotes, .appleMail] {
+            for kind in [SourceConnectorKind.appleNotes, .appleMail, .messages] {
                 let fixture = ConnectorAdversarialMatrix.fixture(for: kind)
                 let record = ConnectorRecord(
                     kind: kind,
@@ -491,6 +700,19 @@ final class EvalPreparationTests: XCTestCase {
                 var documents = [
                     fixture.document(connectorID: record.id, marker: fixture.currentMarker, rootDirectory: directory),
                 ]
+                if kind == .appleMail {
+                    // A message of the old index without a Message-ID header.
+                    documents.append(ConnectorDocument(
+                        connectorID: record.id,
+                        externalID: "mail-row-77",
+                        title: "Old shape mail",
+                        text: "An older mail document kept as the previous index stored it.",
+                        sourceLabel: "Apple Mail",
+                        createdAt: Date(timeIntervalSince1970: 2_200_000_000),
+                        modifiedAt: Date(timeIntervalSince1970: 2_200_000_000),
+                        metadata: [:]
+                    ))
+                }
                 if kind == .appleNotes {
                     let paragraphs = (1...40).map { "Paragraph \($0) records one decision from the planning review." }
                     documents.append(ConnectorDocument(
@@ -560,8 +782,51 @@ final class EvalPreparationTests: XCTestCase {
         )
     }
 
+    /// A prepared, cached run over the fixture with one lookup question.
+    private func preparedConfiguration(
+        fixture: OutdatedDataDirectory,
+        workspace: URL
+    ) throws -> RealDataEvalConfiguration {
+        let questionsFile = workspace.appendingPathComponent("questions.local.json")
+        try JSONEncoder().encode([
+            EvalQuestion(
+                id: "notes-owner",
+                question: "Use my Apple Notes only. Who is the decision owner for AUDITNOTES417?",
+                connector: "appleNotes", expectedItemTitle: "quartz",
+                expectedFacts: ["Nila Quill"], category: .lookup
+            ),
+        ]).write(to: questionsFile)
+        var configuration = RealDataEvalConfiguration(
+            dataDirectory: fixture.directory,
+            questionsFile: questionsFile,
+            resultsDirectory: workspace.appendingPathComponent("results", isDirectory: true),
+            chatModel: "qwen3:8b",
+            embeddingModel: Self.embeddingModel,
+            revision: "test123",
+            questionTimeout: .seconds(20),
+            workRoot: workspace
+        )
+        configuration.preparation = EvalPreparationOptions(steps: [.rechunk, .embed], usesCache: true)
+        configuration.preparedCacheRoot = workspace.appendingPathComponent("snapshots", isDirectory: true)
+        configuration.log = { _ in }
+        return configuration
+    }
+
+    /// The fixture's database and a bootstrapped repository on it, as the
+    /// runner opens its working copy.
+    private func openStore(_ fixture: OutdatedDataDirectory) async throws -> (NotchBrainDatabase, LocalSourceRepository) {
+        let database = try NotchBrainDatabase(url: fixture.databaseURL)
+        let repository = LocalSourceRepository(
+            fileURL: fixture.directory.appendingPathComponent("local-sources.json"),
+            database: database
+        )
+        try await repository.bootstrap()
+        return (database, repository)
+    }
+
     private func preparer(
         database: NotchBrainDatabase,
+        repository: LocalSourceRepository,
         databaseURL: URL,
         provider: any InferenceProvider = ScriptedEvalProvider(answers: [:], embeddingModels: [EvalPreparationTests.embeddingModel]),
         options: EvalPreparationOptions = EvalPreparationOptions(steps: [.rechunk, .embed]),
@@ -569,6 +834,7 @@ final class EvalPreparationTests: XCTestCase {
     ) -> EvalIndexPreparer {
         EvalIndexPreparer(
             database: database,
+            repository: repository,
             databaseURL: databaseURL,
             provider: provider,
             embeddingModel: Self.embeddingModel,

@@ -109,32 +109,78 @@ It sets `NOTCHBRAIN_EVAL_PREPARE=rechunk,embed` and
 `make eval-prepared NOTCHBRAIN_EVAL_PREPARE=rechunk`). The steps only ever run
 on the temporary copy; the data directory is never written to.
 
-- `rechunk`: every verified source that holds documents split by an older
-  chunker is committed again through the same database commit the app makes
-  after a file scan that found nothing new. That re-chunks the documents from
-  the text already stored in the database, in one verified transaction; no
-  connector (Mail, Notes, files, …) is read. A source whose index is not
-  verified is left as it is and counted.
+- `rechunk`: every source the app re-syncs after an upgrade — it holds
+  documents split by an older chunker and its status is ready or failed — is
+  committed again through the same repository commit the app makes after a
+  file scan that found nothing new. That re-chunks the documents from the
+  text already stored in the database, in one verified transaction; no
+  connector (Mail, Notes, files, …) is read. Paused and other sources are
+  left as they are and counted, as the app leaves them.
 - `embed`: runs the app's embedding backfill (the same batches, retries and
   set-aside rules as the app, current index identifier, Ollama at
   `127.0.0.1`) until every live chunk has a vector, the budget
   (`NOTCHBRAIN_EVAL_PREPARE_BUDGET_MIN`, default 30 minutes) runs out, or the
-  backfill stops making progress. It needs the embedding model installed
+  backfill stops making progress (`stalled`), or no vector exists under the
+  current index identifier while vectors exist under another one
+  (`identifierMismatch`, e.g. the model returned an unexpected output size;
+  both identifiers are logged). It needs the embedding model installed
   (`NOTCHBRAIN_LIVE_EMBEDDING_MODEL`); otherwise the eval skips. Progress is
   printed as counts every 30 seconds, and the final coverage per connector
   kind is printed and written to the results.
 
+**Limit: Mail and Messages are not what the app builds after relaunch.** On
+relaunch the app re-syncs every source with outdated chunks through its
+connector. File-backed connectors whose scan finds nothing new take the
+commit `rechunk` reproduces, so their prepared numbers match. Apple Mail and
+Messages instead rebuild their sources into new document shapes (Mail: full
+message bodies; Messages: one document per conversation day instead of one
+per message; both with connector state format 2), with new external IDs and
+in batches over several syncs. `rechunk` cannot do that without reading
+Mail and Messages, so for those two it re-chunks the old documents already
+in the snapshot. Their hit rates, answers and coverage therefore describe the
+old documents, re-chunked and re-embedded, not the post-relaunch index. The
+results mark them:
+
+- each coverage row has `rebuiltByConnectorOnRelaunch` (the "Rebuilt on
+  relaunch" column) and, for those kinds, `legacyShapeDocuments`: how many
+  live documents are still in the shape the connector replaces (Mail
+  documents with a `mail-row-*` ID, i.e. messages without a Message-ID
+  header — old Mail documents with a header ID cannot be told apart by ID;
+  Messages documents not keyed `messages:<chat>:<day>:<part>`);
+- the preparation section names the kinds and says the same in one line, and
+  so does the test log.
+
+The kinds come from a short explicit table (`EvalConnectorRebuild.kinds` in
+`Tests/NotchBrainTests/EvalPreparation.swift`). Any connector that is not
+file-backed and changes how it builds documents belongs in it. Mail and
+Messages can only be measured as the user gets them on a data directory the
+new build has synced: snapshot `Application Support/MacBrain` after the new
+build has relaunched and finished syncing those sources, and run the eval on
+that snapshot.
+
 With the cache on, the prepared copy is kept in
 `eval/snapshots/<data dir name>-prepared-<key>/` (`macbrain.sqlite`,
 `local-sources.json`, and `prepared.json` holding the key and the coverage it
-reached — counts only). The key is a short hash of the schema version, the
-`DocumentChunker` version, the embedding index identifier (model, prefixes,
-dimensions, header, storage format), the steps, and the size and modification
-time of the data directory's files. A build that changes any of them, or a
-new snapshot in the same directory, gets a new key, so a stale prepared copy
-is never reused. A later run with the same key starts from the cache and only
-does what is left — an `embed` that ran out of budget continues where it
-stopped — and updates the cache. Like the snapshot, the cache is your personal
+reached and the `embed` stop reason — counts only). The key is a short hash
+of the schema version, the `DocumentChunker` version, the embedding index
+identifier (model, prefixes, dimensions, header, storage format), the steps,
+the data directory's standardized path, and the size and modification time of
+its files. A build that changes any of them, or a new snapshot in the same
+directory, gets a new key, so a stale prepared copy is never reused. A later
+run with the same key starts from the cache and only does what is left — an
+`embed` that ran out of budget continues where it stopped — and updates the
+cache. Reusing a copy that was incomplete prints `coverage incomplete (n%) —
+stopReason <reason>` in the log and in the preparation section. When a new
+copy is stored, older `<name>-prepared-*` copies of the same snapshot name are
+removed, keeping the newest two.
+
+The cache is not used (one log line says why, and the eval still runs on a
+prepared copy) when the data directory is the app's live
+`Application Support/MacBrain` — every run would add a full copy of the live
+index — when the cache directory is the data directory or inside it, or when
+the data directory is itself a prepared copy (or inside one) in the cache
+directory. A snapshot next to its prepared copies (`eval/snapshots/<name>`
+with the default `eval/snapshots`) is the intended layout. Like the snapshot, the cache is your personal
 data: it is gitignored and readable by you only; delete the
 `*-prepared-*` directories whenever you like. When comparing commits from
 several worktrees, point `NOTCHBRAIN_EVAL_PREPARED_CACHE_DIR` at one shared
@@ -208,9 +254,10 @@ The JSON also holds `summary` (overall and per connector), `categorySummary`,
 | `steps` | The preparation steps that ran, `[]` for none. |
 | `cacheKey`, `cacheReused` | The prepared-cache key (`null` without the cache) and whether this run started from it. |
 | `schemaVersion`, `chunkerVersion`, `indexIdentifier` | The index format the copy was measured in. |
-| `rechunk` | `sources`, `documents`, `chunksBefore`, `chunksAfter`, `unverifiedSources`; `null` when the step did not run. |
-| `embed` | `embeddedChunks` (this run), `elapsedSeconds`, `budgetSeconds`, `stopReason` (`complete`, `budget`, `stalled`); `null` when the step did not run. |
-| `coverage` | Per connector kind: `sources`, `embeddedChunks`, `liveChunks`, `setAsideChunks` (chunks the model could not embed), under `indexIdentifier`. Counted on every run, prepared or not. |
+| `rechunk` | `sources`, `documents`, `chunksBefore`, `chunksAfter`, `skippedByStatusSources` (outdated sources neither ready nor failed); `null` when the step did not run. |
+| `embed` | `embeddedChunks` (this run), `elapsedSeconds`, `budgetSeconds`, `stopReason` (`complete`, `budget`, `stalled`, `identifierMismatch`); `null` when the step did not run. |
+| `coverage` | Per connector kind: `sources`, `embeddedChunks`, `liveChunks`, `setAsideChunks` (chunks the model could not embed), under `indexIdentifier`; `rebuiltByConnectorOnRelaunch` and `legacyShapeDocuments` (see the Mail and Messages limit above; `null` for other kinds). Counted on every run, prepared or not. |
+| `reusedCache` | When this run started from a prepared copy: `embeddedChunks`, `liveChunks`, `complete`, `stopReason` as that copy was stored; otherwise `null`. |
 
 The `.md` file ends with the same information as an "Index preparation"
 section, which is also printed to the test log.

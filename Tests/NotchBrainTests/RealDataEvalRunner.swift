@@ -29,6 +29,14 @@ struct RealDataEvalConfiguration: Sendable {
     var preparedCacheRoot: URL?
     /// Receives the counts-only preparation progress lines.
     var log: @Sendable (String) -> Void = EvalProgressLog.write
+    /// The app's own data directory. A prepared cache of it would be one more
+    /// full copy of the live index per run (its files change constantly), so
+    /// the cache is off when `dataDirectory` is this directory.
+    var liveDataDirectory: URL = FileManager.default
+        .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("MacBrain", isDirectory: true)
+    /// Prepared copies of one snapshot name kept when a new one is stored.
+    var preparedCacheEntriesKept = 2
 }
 
 struct RealDataEvalResult: Sendable {
@@ -59,6 +67,9 @@ struct RealDataEvalRunner {
         let reusesCache = cache?.isUsable == true
         if let cache, reusesCache {
             configuration.log("prepare: starting from prepared cache \(cache.key.digest)")
+            if let state = cache.manifest?.state, !state.complete {
+                configuration.log("prepare: prepared cache \(cache.key.digest) \(state.incompleteLine)")
+            }
             try copyDataDirectory(from: cache.directory, to: workDirectory)
         } else {
             try copyDataDirectory(from: configuration.dataDirectory, to: workDirectory)
@@ -77,6 +88,7 @@ struct RealDataEvalRunner {
         try await checkProvider()
         let preparation = try await prepare(
             database: database,
+            repository: repository,
             databaseURL: databaseURL,
             workDirectory: workDirectory,
             cache: cache,
@@ -160,33 +172,69 @@ struct RealDataEvalRunner {
     }
 
     /// The prepared cache this run may use: only when preparation steps are
-    /// requested with the cache on, and never the data directory itself.
+    /// requested with the cache on, and only where writing and pruning it can
+    /// never touch the data directory (`preparedCacheRefusal`).
     private func preparedCache() -> EvalPreparedCache? {
         let options = configuration.preparation
         guard options.usesCache, !options.isEmpty, let root = configuration.preparedCacheRoot else {
             return nil
         }
-        let cache = EvalPreparedCache(
+        if let refusal = Self.preparedCacheRefusal(
+            dataDirectory: configuration.dataDirectory,
+            cacheRoot: root,
+            liveDataDirectory: configuration.liveDataDirectory
+        ) {
+            configuration.log("prepare: prepared cache not used: \(refusal)")
+            return nil
+        }
+        return EvalPreparedCache(
             key: .current(
                 embeddingModel: configuration.embeddingModel,
                 steps: options.steps,
-                sourceFingerprint: EvalPreparedCacheKey.sourceFingerprint(of: configuration.dataDirectory)
+                sourceFingerprint: EvalPreparedCacheKey.sourceFingerprint(of: configuration.dataDirectory),
+                dataDirectory: configuration.dataDirectory
             ),
             root: root,
             snapshotName: configuration.dataDirectory.lastPathComponent
         )
-        let dataPath = configuration.dataDirectory.standardizedFileURL.resolvingSymlinksInPath().path
-        guard cache.directory.standardizedFileURL.resolvingSymlinksInPath().path != dataPath else {
-            configuration.log("prepare: the data directory is the prepared cache itself; the cache is not used")
-            return nil
+    }
+
+    /// Why the prepared cache must not be used for this data directory, or
+    /// `nil` when it may:
+    /// - the data directory is the app's live one (a copy per run would pile up);
+    /// - the cache root is the data directory or inside it (cache writes
+    ///   would land in the snapshot);
+    /// - the data directory is a prepared copy, or inside one, under the
+    ///   cache root (storing or pruning would replace or delete it).
+    /// A snapshot that merely sits next to its prepared copies
+    /// (`eval/snapshots/<name>` with root `eval/snapshots`) is fine.
+    static func preparedCacheRefusal(
+        dataDirectory: URL,
+        cacheRoot: URL,
+        liveDataDirectory: URL
+    ) -> String? {
+        let data = EvalPaths.standardized(dataDirectory)
+        let root = EvalPaths.standardized(cacheRoot)
+        if data == EvalPaths.standardized(liveDataDirectory) {
+            return "the data directory is the app's live data directory; snapshot it into eval/snapshots/<name>/ to cache"
         }
-        return cache
+        if EvalPaths.isSameOrInside(root, data) {
+            return "the cache directory is the data directory or inside it"
+        }
+        if EvalPaths.isSameOrInside(data, root), data != root {
+            let firstComponent = data.dropFirst(root.count).split(separator: "/").first.map(String.init) ?? ""
+            if firstComponent.contains("-prepared-") || firstComponent.hasPrefix(".") {
+                return "the data directory is a prepared copy, or inside one, in the cache directory"
+            }
+        }
+        return nil
     }
 
     /// Runs the requested steps on the working copy, stores it in the cache
     /// when that is on and the steps changed something, and counts coverage.
     private func prepare(
         database: NotchBrainDatabase,
+        repository: LocalSourceRepository,
         databaseURL: URL,
         workDirectory: URL,
         cache: EvalPreparedCache?,
@@ -198,12 +246,16 @@ struct RealDataEvalRunner {
         report.steps = options.steps
         report.cacheKey = cache?.key.digest
         report.cacheReused = reusesCache
+        if reusesCache {
+            report.reusedCache = cache?.manifest?.state
+        }
 
         if options.steps.contains(.embed) {
             try await checkEmbeddingModel()
         }
         let preparer = EvalIndexPreparer(
             database: database,
+            repository: repository,
             databaseURL: databaseURL,
             provider: provider,
             embeddingModel: configuration.embeddingModel,
@@ -216,20 +268,44 @@ struct RealDataEvalRunner {
             case .embed: report.embed = try await preparer.embed()
             }
         }
-        report.coverage = try await EvalIndexPreparer.coverage(database: database, indexIdentifier: identifier)
+        report.coverage = try await EvalIndexPreparer.coverage(
+            database: database,
+            indexIdentifier: identifier,
+            databaseURL: databaseURL
+        )
+        let total = EvalConnectorCoverage.total(report.coverage)
+        if options.steps.contains(.embed), total.pendingChunks > 0 {
+            configuration.log(
+                "prepare: coverage incomplete (\(total.coveragePercent)%) — stopReason \(report.embed?.stopReason.rawValue ?? "none")"
+            )
+        }
+        let rebuilt = report.coverage.filter(\.rebuiltByConnectorOnRelaunch).map(\.connector)
+        if !options.isEmpty, !rebuilt.isEmpty {
+            configuration.log(
+                "prepare: \(rebuilt.joined(separator: ", ")) are rebuilt by their connector on relaunch; their numbers describe the re-chunked old documents"
+            )
+        }
 
         let changed = (report.rechunk?.sources ?? 0) > 0 || (report.embed?.embeddedChunks ?? 0) > 0
         if let cache, !reusesCache || changed {
-            let total = EvalConnectorCoverage.total(report.coverage)
             // The questions still run on the prepared copy if the cache
             // cannot be written; the next run then prepares again.
             do {
                 try cache.store(
                     workDirectory: workDirectory,
                     coverage: report.coverage,
-                    complete: total.pendingChunks == 0
+                    complete: total.pendingChunks == 0,
+                    stopReason: report.embed?.stopReason.rawValue
                 )
                 configuration.log("prepare: stored prepared cache \(cache.key.digest)")
+                let removed = EvalPreparedCache.prune(
+                    root: cache.directory.deletingLastPathComponent(),
+                    snapshotName: configuration.dataDirectory.lastPathComponent,
+                    keeping: configuration.preparedCacheEntriesKept
+                )
+                if removed > 0 {
+                    configuration.log("prepare: removed \(removed) older prepared copies of this snapshot")
+                }
             } catch {
                 configuration.log("prepare: could not store prepared cache \(cache.key.digest): \(error)")
             }

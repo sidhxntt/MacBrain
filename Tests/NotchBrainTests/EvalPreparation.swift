@@ -94,26 +94,32 @@ struct EvalPreparationOptions: Equatable, Sendable {
 /// Names a prepared copy. It holds everything that decides what preparing
 /// produces, so a change to any of them never reuses a stale copy: the schema
 /// version, the chunker version, the embedding index identifier (model,
-/// prefixes, dimensions, header, storage format), the steps, and the source
-/// snapshot's files (size and modification time; never their contents).
+/// prefixes, dimensions, header, storage format), the steps, the snapshot's
+/// standardized path, and its files (size and modification time; never their
+/// contents).
 struct EvalPreparedCacheKey: Codable, Equatable, Sendable {
     let schemaVersion: Int
     let chunkerVersion: Int
     let indexIdentifier: String
     let steps: [EvalPreparationStep]
     let sourceFingerprint: String
+    /// Standardized path of the data directory, so two snapshots with the
+    /// same name in different places never share a prepared copy.
+    let dataDirectory: String
 
     static func current(
         embeddingModel: String,
         steps: [EvalPreparationStep],
-        sourceFingerprint: String
+        sourceFingerprint: String,
+        dataDirectory: URL
     ) -> EvalPreparedCacheKey {
         EvalPreparedCacheKey(
             schemaVersion: NotchBrainDatabase.currentSchemaVersion,
             chunkerVersion: DocumentChunker.version,
             indexIdentifier: EmbeddingIndex.currentIdentifier(embeddingModel: embeddingModel),
             steps: steps,
-            sourceFingerprint: sourceFingerprint
+            sourceFingerprint: sourceFingerprint,
+            dataDirectory: EvalPaths.standardized(dataDirectory)
         )
     }
 
@@ -124,6 +130,7 @@ struct EvalPreparedCacheKey: Codable, Equatable, Sendable {
             "embedding=\(indexIdentifier)",
             "steps=\(steps.map(\.rawValue).joined(separator: ","))",
             "source=\(sourceFingerprint)",
+            "data=\(dataDirectory)",
         ].joined(separator: "\n")
     }
 
@@ -138,9 +145,14 @@ struct EvalPreparedCacheKey: Codable, Equatable, Sendable {
 
     /// `<snapshot name>-prepared-<digest>`.
     func directoryName(snapshotName: String) -> String {
+        Self.directoryPrefix(snapshotName: snapshotName) + digest
+    }
+
+    /// `<snapshot name>-prepared-`: every prepared copy of one snapshot name.
+    static func directoryPrefix(snapshotName: String) -> String {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
         let name = String(snapshotName.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" })
-        return "\(name.isEmpty ? "data" : name)-prepared-\(digest)"
+        return "\(name.isEmpty ? "data" : name)-prepared-"
     }
 
     /// Sizes and modification times of the files a snapshot is made of. The
@@ -163,6 +175,52 @@ struct EvalPreparedCacheKey: Codable, Equatable, Sendable {
     }
 }
 
+enum EvalPaths {
+    /// Absolute, `.`/`..` and symlinks resolved, no trailing slash.
+    static func standardized(_ url: URL) -> String {
+        url.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    /// True when `path` is `ancestor` or lies inside it.
+    static func isSameOrInside(_ path: String, _ ancestor: String) -> Bool {
+        path == ancestor || path.hasPrefix(ancestor.hasSuffix("/") ? ancestor : ancestor + "/")
+    }
+}
+
+/// Connector kinds whose connector, on the app's next sync, rebuilds a
+/// source into document shapes an older snapshot does not have (new
+/// documents and external IDs, not just new chunks). After an upgrade the
+/// app re-syncs every source with outdated chunks, so these sources are
+/// rebuilt by their connector, while `rechunk` re-splits the old documents
+/// already stored. Their eval numbers therefore describe the re-chunked old
+/// documents, not the index the app has after relaunch.
+///
+/// Only file-backed connectors whose fingerprints list every present
+/// document take the unchanged-scan commit that `rechunk` reproduces. Add a
+/// kind here whenever a connector that is not file-backed changes how it
+/// builds documents; `legacyShapePredicate` counts the documents still in
+/// the old shape (a SQL condition on `documents`, identifiers only).
+enum EvalConnectorRebuild {
+    struct Entry: Sendable {
+        let change: String
+        let legacyShapePredicate: String
+    }
+
+    static let kinds: [String: Entry] = [
+        SourceConnectorKind.appleMail.rawValue: Entry(
+            change: "full message bodies; connector state format 2 with a legacy backfill",
+            // Documents of the old index whose message had no Message-ID header.
+            legacyShapePredicate: "d.external_id LIKE 'mail-row-%'"
+        ),
+        SourceConnectorKind.messages.rawValue: Entry(
+            change: "one document per conversation day instead of per message; connector state format 2",
+            // Conversation-day documents are `messages:<chat>:<day>:<part>`;
+            // the old index had one document per message, keyed by its GUID.
+            legacyShapePredicate: "d.external_id NOT LIKE 'messages:%'"
+        ),
+    ]
+}
+
 /// Embedding coverage of one connector kind, counts only.
 struct EvalConnectorCoverage: Codable, Equatable, Sendable {
     let connector: String
@@ -171,6 +229,13 @@ struct EvalConnectorCoverage: Codable, Equatable, Sendable {
     let liveChunks: Int
     /// Chunks the model could not embed on their own (set aside by the backfill).
     let setAsideChunks: Int
+    /// The kind is in `EvalConnectorRebuild.kinds`: its connector rebuilds it
+    /// into new document shapes on relaunch, so its numbers do not describe
+    /// the post-relaunch index.
+    var rebuiltByConnectorOnRelaunch = false
+    /// Live documents still in the shape the connector replaces on relaunch;
+    /// `nil` for kinds not in `EvalConnectorRebuild.kinds`.
+    var legacyShapeDocuments: Int? = nil
 
     var pendingChunks: Int { max(0, liveChunks - embeddedChunks - setAsideChunks) }
 
@@ -186,7 +251,8 @@ struct EvalConnectorCoverage: Codable, Equatable, Sendable {
                 sources: values.count,
                 embeddedChunks: values.reduce(0) { $0 + $1.embeddedChunkCount },
                 liveChunks: values.reduce(0) { $0 + $1.liveChunkCount },
-                setAsideChunks: values.reduce(0) { $0 + min($1.skippedChunkCount, $1.missingChunkCount) }
+                setAsideChunks: values.reduce(0) { $0 + min($1.skippedChunkCount, $1.missingChunkCount) },
+                rebuiltByConnectorOnRelaunch: EvalConnectorRebuild.kinds[kind] != nil
             )
         }
     }
@@ -197,8 +263,16 @@ struct EvalConnectorCoverage: Codable, Equatable, Sendable {
             sources: rows.reduce(0) { $0 + $1.sources },
             embeddedChunks: rows.reduce(0) { $0 + $1.embeddedChunks },
             liveChunks: rows.reduce(0) { $0 + $1.liveChunks },
-            setAsideChunks: rows.reduce(0) { $0 + $1.setAsideChunks }
+            setAsideChunks: rows.reduce(0) { $0 + $1.setAsideChunks },
+            rebuiltByConnectorOnRelaunch: rows.contains(where: \.rebuiltByConnectorOnRelaunch),
+            legacyShapeDocuments: rows.contains { $0.legacyShapeDocuments != nil }
+                ? rows.reduce(0) { $0 + ($1.legacyShapeDocuments ?? 0) }
+                : nil
         )
+    }
+
+    var coveragePercent: Int {
+        liveChunks == 0 ? 100 : Int((Double(embeddedChunks) / Double(liveChunks) * 100).rounded(.down))
     }
 }
 
@@ -209,9 +283,10 @@ struct EvalRechunkOutcome: Codable, Equatable, Sendable {
     var documents = 0
     var chunksBefore = 0
     var chunksAfter = 0
-    /// Sources with outdated documents left as they are because their index
-    /// is not verified (the app would not re-chunk them before a sync either).
-    var unverifiedSources = 0
+    /// Sources with outdated documents left as they are because their status
+    /// is neither ready nor failed (paused, needs authorization, …): the app
+    /// does not re-sync those after an upgrade either.
+    var skippedByStatusSources = 0
 }
 
 struct EvalEmbedOutcome: Codable, Equatable, Sendable {
@@ -222,6 +297,10 @@ struct EvalEmbedOutcome: Codable, Equatable, Sendable {
         case budget
         /// The backfill made no progress and has nothing scheduled within the budget.
         case stalled
+        /// No vector exists under the current identifier while vectors exist
+        /// under another one (for example, the model returned an unexpected
+        /// output size), so coverage under the current identifier cannot grow.
+        case identifierMismatch
     }
 
     var embeddedChunks = 0
@@ -245,6 +324,9 @@ struct EvalPreparationReport: Codable, Equatable, Sendable {
     var embed: EvalEmbedOutcome?
     /// Per connector kind, sorted by name.
     var coverage: [EvalConnectorCoverage] = []
+    /// What the reused prepared cache had reached when it was stored; `nil`
+    /// when no cache was reused.
+    var reusedCache: EvalCacheState?
 
     init(indexIdentifier: String) {
         self.indexIdentifier = indexIdentifier
@@ -252,7 +334,7 @@ struct EvalPreparationReport: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case steps, cacheKey, cacheReused, schemaVersion, chunkerVersion, indexIdentifier
-        case rechunk, embed, coverage
+        case rechunk, embed, coverage, reusedCache
     }
 
     /// Writes every key; what did not run is an explicit `null`.
@@ -267,6 +349,25 @@ struct EvalPreparationReport: Codable, Equatable, Sendable {
         try container.encode(rechunk, forKey: .rechunk)
         try container.encode(embed, forKey: .embed)
         try container.encode(coverage, forKey: .coverage)
+        try container.encode(reusedCache, forKey: .reusedCache)
+    }
+}
+
+/// How far a stored prepared copy got, counts only.
+struct EvalCacheState: Codable, Equatable, Sendable {
+    let embeddedChunks: Int
+    let liveChunks: Int
+    let complete: Bool
+    /// The `embed` stop reason of the run that stored it; `nil` without `embed`.
+    let stopReason: String?
+
+    var coveragePercent: Int {
+        liveChunks == 0 ? 100 : Int((Double(embeddedChunks) / Double(liveChunks) * 100).rounded(.down))
+    }
+
+    /// `coverage incomplete (n%) — stopReason <reason>`.
+    var incompleteLine: String {
+        "coverage incomplete (\(coveragePercent)%) — stopReason \(stopReason ?? "none")"
     }
 }
 
@@ -274,6 +375,9 @@ struct EvalPreparationReport: Codable, Equatable, Sendable {
 /// copy's database and never sees the snapshot it was made from.
 struct EvalIndexPreparer {
     let database: NotchBrainDatabase
+    /// The working copy's repository: re-chunk commits go through it, as the
+    /// app's do, so its verified-health cache and sources file follow.
+    let repository: LocalSourceRepository
     /// The working copy's database file, for the read-only identifier query
     /// the database actor has no call for.
     let databaseURL: URL
@@ -283,38 +387,43 @@ struct EvalIndexPreparer {
     /// Receives counts-only progress lines.
     var log: @Sendable (String) -> Void = EvalProgressLog.write
 
-    /// Re-chunks every verified source that holds documents split by an older
-    /// chunker. Each source goes through the commit the app makes after a
-    /// file scan that found nothing new (`commitReconciledSourceGeneration`
-    /// with no changed documents and every stored document present), which
-    /// re-chunks from the stored text inside one verified transaction; no
-    /// connector is read.
+    /// Re-chunks the sources the app re-syncs after an upgrade: those that
+    /// hold documents split by an older chunker and whose status is ready or
+    /// failed (`SourceLibraryStore.refreshSourcesWithOutdatedChunks`). Each
+    /// goes through the repository commit the app makes after a file scan
+    /// that found nothing new (`commitReconciledSourceGeneration` with no
+    /// changed documents and every stored document present), which re-chunks
+    /// from the stored text inside one verified transaction; no connector is
+    /// read. Kinds in `EvalConnectorRebuild.kinds` are re-chunked the same
+    /// way, but the app's connector would rebuild them instead.
     func rechunk() async throws -> EvalRechunkOutcome {
         var outcome = EvalRechunkOutcome()
-        let sourceIDs = try await database.sourceIDsWithOutdatedChunks()
-            .sorted { $0.uuidString < $1.uuidString }
-        log("prepare rechunk: sources with outdated chunks \(sourceIDs.count), chunker version \(DocumentChunker.version)")
-        for (index, sourceID) in sourceIDs.enumerated() {
-            guard let record = try await database.connectorRecord(id: sourceID),
-                  let health = try await database.verifiedIndexHealth(sourceID: sourceID) else {
-                outcome.unverifiedSources += 1
-                log("prepare rechunk: source \(index + 1)/\(sourceIDs.count) not verified, left as is")
+        let outdated = await repository.sourceIDsWithOutdatedChunks()
+        let records = await repository.allRecords()
+            .filter { outdated.contains($0.id) }
+            .sorted { $0.id.uuidString < $1.id.uuidString }
+        log("prepare rechunk: sources with outdated chunks \(records.count), chunker version \(DocumentChunker.version)")
+        for (index, record) in records.enumerated() {
+            guard record.status == .ready || record.status == .failed else {
+                outcome.skippedByStatusSources += 1
+                log("prepare rechunk: source \(index + 1)/\(records.count) \(record.kind.rawValue) is \(record.status.rawValue), left as is")
                 continue
             }
-            let outdatedDocuments = try await database.outdatedChunkDocumentCount(sourceID: sourceID)
-            let externalIDs = try EvalIndexQueries.liveExternalIDs(sourceID: sourceID, in: databaseURL)
-            let committed = try await database.commitReconciledSourceGeneration(
+            let chunksBefore = try await database.indexHealth(sourceID: record.id)?.chunkCount ?? 0
+            let outdatedDocuments = try await database.outdatedChunkDocumentCount(sourceID: record.id)
+            let externalIDs = try EvalIndexQueries.liveExternalIDs(sourceID: record.id, in: databaseURL)
+            let committed = try await repository.commitReconciledSourceGeneration(
                 record: record,
                 changedDocuments: [],
-                presentExternalIDs: externalIDs,
-                health: health
+                presentExternalIDs: externalIDs
             )
             outcome.sources += 1
             outcome.documents += outdatedDocuments
-            outcome.chunksBefore += health.chunkCount
+            outcome.chunksBefore += chunksBefore
             outcome.chunksAfter += committed.chunkCount
             log(
-                "prepare rechunk: source \(index + 1)/\(sourceIDs.count) \(record.kind.rawValue): documents \(outdatedDocuments), chunks \(health.chunkCount) -> \(committed.chunkCount)"
+                "prepare rechunk: source \(index + 1)/\(records.count) \(record.kind.rawValue): documents \(outdatedDocuments), chunks \(chunksBefore) -> \(committed.chunkCount)"
+                    + (EvalConnectorRebuild.kinds[record.kind.rawValue] != nil ? " (rebuilt by its connector on relaunch)" : "")
             )
         }
         return outcome
@@ -380,6 +489,15 @@ struct EvalIndexPreparer {
             }
             // Progress is a chunk embedded or set aside by the backfill.
             guard current.pendingChunks == pendingBefore else { continue }
+            if current.embeddedChunks == 0 {
+                let others = try EvalIndexQueries.vectorCountsByIdentifier(excluding: identifier, in: databaseURL)
+                if !others.isEmpty {
+                    let listed = others.keys.sorted().map { "\($0) (\(others[$0] ?? 0))" }.joined(separator: ", ")
+                    log("prepare embed: no vectors under the current identifier \(identifier); vectors exist under \(listed)")
+                    outcome.stopReason = .identifierMismatch
+                    break
+                }
+            }
             // No progress: wait for the backfill's own retry time if it
             // falls inside the budget, otherwise stop.
             guard let retryAt else {
@@ -402,18 +520,32 @@ struct EvalIndexPreparer {
         return outcome
     }
 
-    /// Coverage under `identifier`, per connector kind.
+    /// Coverage under `identifier`, per connector kind. With `databaseURL`,
+    /// kinds in `EvalConnectorRebuild.kinds` also get their legacy-shape
+    /// document count.
     static func coverage(
         database: NotchBrainDatabase,
-        indexIdentifier identifier: String
+        indexIdentifier identifier: String,
+        databaseURL: URL? = nil
     ) async throws -> [EvalConnectorCoverage] {
         let kinds = Dictionary(
             uniqueKeysWithValues: try await database.allConnectorRecords().map { ($0.id, $0.kind.rawValue) }
         )
-        return EvalConnectorCoverage.rows(
+        var rows = EvalConnectorCoverage.rows(
             try await database.embeddingCoverage(indexIdentifier: identifier),
             kinds: kinds
         )
+        if let databaseURL {
+            for index in rows.indices {
+                guard let entry = EvalConnectorRebuild.kinds[rows[index].connector] else { continue }
+                rows[index].legacyShapeDocuments = try EvalIndexQueries.documentCount(
+                    kind: rows[index].connector,
+                    matching: entry.legacyShapePredicate,
+                    in: databaseURL
+                )
+            }
+        }
+        return rows
     }
 
     private func totals(identifier: String) async throws -> EvalConnectorCoverage {
@@ -441,6 +573,65 @@ enum EvalProgressLog {
 enum EvalIndexQueries {
     struct QueryError: Error, CustomStringConvertible {
         let description: String
+    }
+
+    /// Live vectors per index identifier other than `identifier`.
+    static func vectorCountsByIdentifier(excluding identifier: String, in databaseURL: URL) throws -> [String: Int] {
+        var counts = [String: Int]()
+        try rows(
+            "SELECT index_identifier, COUNT(*) FROM embeddings WHERE index_identifier != ? GROUP BY index_identifier",
+            bindings: [identifier],
+            in: databaseURL
+        ) { statement in
+            let name = sqlite3_column_text(statement, 0).map { String(cString: $0) } ?? ""
+            counts[name] = Int(sqlite3_column_int64(statement, 1))
+        }
+        return counts
+    }
+
+    /// Live documents of one connector kind that satisfy `predicate` (a
+    /// condition on `documents d`, from `EvalConnectorRebuild`).
+    static func documentCount(kind: String, matching predicate: String, in databaseURL: URL) throws -> Int {
+        var count = 0
+        try rows(
+            "SELECT COUNT(*) FROM documents d JOIN sources s ON s.id = d.source_id WHERE s.kind = ? AND d.is_deleted = 0 AND (\(predicate))",
+            bindings: [kind],
+            in: databaseURL
+        ) { statement in
+            count = Int(sqlite3_column_int64(statement, 0))
+        }
+        return count
+    }
+
+    private static func rows(
+        _ sql: String,
+        bindings: [String],
+        in databaseURL: URL,
+        _ body: (OpaquePointer) -> Void
+    ) throws {
+        var handle: OpaquePointer?
+        defer { sqlite3_close(handle) }
+        guard sqlite3_open_v2(databaseURL.path, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+            throw QueryError(description: "The eval copy could not be opened for reading.")
+        }
+        sqlite3_busy_timeout(handle, 5_000)
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(handle, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw QueryError(description: "The eval copy could not be queried.")
+        }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for (index, value) in bindings.enumerated() {
+            sqlite3_bind_text(statement, Int32(index + 1), value, -1, transient)
+        }
+        while true {
+            let code = sqlite3_step(statement)
+            if code == SQLITE_DONE { return }
+            guard code == SQLITE_ROW else {
+                throw QueryError(description: "The eval copy could not be read (code \(code)).")
+            }
+            body(statement)
+        }
     }
 
     /// External IDs of a source's live documents.
@@ -490,6 +681,18 @@ struct EvalPreparedCache {
         let preparedAt: Date
         let coverage: [EvalConnectorCoverage]
         let complete: Bool
+        /// The `embed` stop reason of the run that stored this copy.
+        let stopReason: String?
+
+        var state: EvalCacheState {
+            let total = EvalConnectorCoverage.total(coverage)
+            return EvalCacheState(
+                embeddedChunks: total.embeddedChunks,
+                liveChunks: total.liveChunks,
+                complete: complete,
+                stopReason: stopReason
+            )
+        }
     }
 
     let key: EvalPreparedCacheKey
@@ -523,7 +726,8 @@ struct EvalPreparedCache {
     func store(
         workDirectory: URL,
         coverage: [EvalConnectorCoverage],
-        complete: Bool
+        complete: Bool,
+        stopReason: String?
     ) throws {
         let fileManager = FileManager.default
         let root = directory.deletingLastPathComponent()
@@ -557,7 +761,8 @@ struct EvalPreparedCache {
                 digest: key.digest,
                 preparedAt: .now,
                 coverage: coverage,
-                complete: complete
+                complete: complete,
+                stopReason: stopReason
             )).write(to: staging.appendingPathComponent(Self.manifestFileName))
 
             var retired: URL?
@@ -575,5 +780,37 @@ struct EvalPreparedCache {
             try? fileManager.removeItem(at: staging)
             throw error
         }
+    }
+
+    /// Removes older prepared copies of the same snapshot name, keeping the
+    /// newest `keeping` (by when they were prepared). Returns how many were
+    /// removed. Only `<name>-prepared-<12 hex>` directories are considered.
+    @discardableResult
+    static func prune(
+        root: URL,
+        snapshotName: String,
+        keeping: Int = 2
+    ) -> Int {
+        let fileManager = FileManager.default
+        let prefix = EvalPreparedCacheKey.directoryPrefix(snapshotName: snapshotName)
+        let names = (try? fileManager.contentsOfDirectory(atPath: root.path)) ?? []
+        let entries: [(url: URL, preparedAt: Date)] = names.compactMap { name in
+            guard name.hasPrefix(prefix) else { return nil }
+            let digest = name.dropFirst(prefix.count)
+            guard digest.count == 12, digest.allSatisfy(\.isHexDigit) else { return nil }
+            let url = root.appendingPathComponent(name, isDirectory: true)
+            let manifest = try? Data(contentsOf: url.appendingPathComponent(manifestFileName))
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let preparedAt = manifest.flatMap { try? decoder.decode(Manifest.self, from: $0) }?.preparedAt
+                ?? ((try? fileManager.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date)
+                ?? .distantPast
+            return (url, preparedAt)
+        }
+        let stale = entries.sorted { $0.preparedAt > $1.preparedAt }.dropFirst(max(0, keeping))
+        for entry in stale {
+            try? fileManager.removeItem(at: entry.url)
+        }
+        return stale.count
     }
 }

@@ -178,12 +178,15 @@ enum EvalReportRenderer {
         if let key = preparation.cacheKey {
             lines.append("- Prepared cache: \(key) (\(preparation.cacheReused ? "reused" : "created"))")
         }
+        if let reused = preparation.reusedCache, !reused.complete {
+            lines.append("- Reused prepared cache was incomplete: \(reused.incompleteLine)")
+        }
         lines.append(
             "- Index format: schema \(preparation.schemaVersion), chunker \(preparation.chunkerVersion), embedding `\(preparation.indexIdentifier)`"
         )
         if let rechunk = preparation.rechunk {
             lines.append(
-                "- Rechunk: \(rechunk.sources) sources, \(rechunk.documents) documents, chunks \(rechunk.chunksBefore) -> \(rechunk.chunksAfter), unverified sources left as is \(rechunk.unverifiedSources)"
+                "- Rechunk: \(rechunk.sources) sources, \(rechunk.documents) documents, chunks \(rechunk.chunksBefore) -> \(rechunk.chunksAfter), sources left as is (not ready or failed) \(rechunk.skippedByStatusSources)"
             )
         }
         if let embed = preparation.embed {
@@ -191,16 +194,30 @@ enum EvalReportRenderer {
                 "- Embed: \(embed.embeddedChunks) chunks in \(embed.elapsedSeconds) s of a \(embed.budgetSeconds) s budget, stopped: \(embed.stopReason.rawValue)"
             )
         }
+        let total = EvalConnectorCoverage.total(preparation.coverage)
+        if preparation.steps.contains(.embed), !preparation.coverage.isEmpty, total.pendingChunks > 0 {
+            lines.append(
+                "- Coverage incomplete (\(total.coveragePercent)%) — stopReason \(preparation.embed?.stopReason.rawValue ?? "none")"
+            )
+        }
+        let rebuilt = preparation.coverage.filter(\.rebuiltByConnectorOnRelaunch).map(\.connector)
+        if !rebuilt.isEmpty {
+            lines.append(
+                "- Rebuilt by connector on relaunch: \(rebuilt.joined(separator: ", ")). The app re-syncs these into new document shapes; "
+                    + "the numbers here describe their old documents re-chunked, not the post-relaunch index."
+            )
+        }
         lines += [
             "",
-            "| Connector | Sources | Embedded | Live chunks | Set aside | Coverage |",
-            "|---|---:|---:|---:|---:|---:|",
+            "| Connector | Sources | Embedded | Live chunks | Set aside | Coverage | Rebuilt on relaunch | Legacy-shape documents |",
+            "|---|---:|---:|---:|---:|---:|---|---:|",
         ]
-        let rows = preparation.coverage + (preparation.coverage.isEmpty ? [] : [EvalConnectorCoverage.total(preparation.coverage)])
+        let rows = preparation.coverage + (preparation.coverage.isEmpty ? [] : [total])
         for row in rows {
             lines.append(
                 "| \(row.connector) | \(row.sources) | \(row.embeddedChunks) | \(row.liveChunks) | \(row.setAsideChunks) | "
-                    + "\(EvalRatio(hits: row.embeddedChunks, total: row.liveChunks).rendered) |"
+                    + "\(EvalRatio(hits: row.embeddedChunks, total: row.liveChunks).rendered) | "
+                    + "\(row.rebuiltByConnectorOnRelaunch ? "yes" : "no") | \(row.legacyShapeDocuments.map(String.init) ?? "–") |"
             )
         }
         return lines.joined(separator: "\n")

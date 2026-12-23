@@ -206,7 +206,11 @@ final class BulkEvidenceShareTests: XCTestCase {
         )
         let (mentionsKeyword, holdsAnswer) = (chunks[0], chunks[1])
 
-        let result = try await fixture.retriever(.init(bulkEvidenceShare: 1)).search("boathouse deposit")
+        // Federation off: the mails' own vector list (it differs from the
+        // global one only by which of the tied 0.50 mails it keeps) would
+        // count the mails twice and push the note out of the six before
+        // its chunks are compared. This test is about that comparison.
+        let result = try await fixture.retriever(.init(federatedRetrievalEnabled: false, bulkEvidenceShare: 1)).search("boathouse deposit")
 
         let fused = result.rankedCandidates.map(\.chunkID)
         let keywordPlace = try XCTUnwrap(fused.firstIndex(of: mentionsKeyword.id))
@@ -215,6 +219,12 @@ final class BulkEvidenceShareTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(answerPlace, 6, "The answer chunk alone would not reach the six.")
         let noteEvidence = result.evidence.filter { $0.sourceTitle == "Weekend" }.map(\.chunkID)
         XCTAssertEqual(noteEvidence, [holdsAnswer.id], "The chunk that holds the answer takes the note's place.")
+
+        let standard = try await fixture.retriever().search("boathouse deposit")
+        XCTAssertEqual(
+            standard.evidence.filter { $0.sourceTitle == "Weekend" }.first?.chunkID, holdsAnswer.id,
+            "With federation and the bulk share, the answer chunk still leads the note."
+        )
     }
 
     /// Within a document, a chunk holding most of the question's words

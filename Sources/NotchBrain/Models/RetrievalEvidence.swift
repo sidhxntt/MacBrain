@@ -384,6 +384,24 @@ struct RetrievalConfiguration: Sendable, Equatable {
     /// Graph expansion adds chunks that share any entity with a candidate,
     /// unordered (handoff 6.6). Off until the eval shows it helps.
     var graphExpansionEnabled: Bool
+    /// Federated candidate generation: when the sources in scope are of more
+    /// than one connector kind, each kind also gets its own meaning-based
+    /// list of `candidateLimit`, and each small kind its own keyword list,
+    /// fused beside the global lists. Over a large index the global lists
+    /// fill with long mail and folder chunks, and a note, reminder or
+    /// message that ranks first within its own kind falls out of both.
+    var federatedRetrievalEnabled: Bool
+    /// A connector kind gets its own keyword list when it holds at most this
+    /// share of the chunks in scope. A larger kind already fills the global
+    /// keyword list, and ranking it again on its own would cost as much as
+    /// the global search and only count its chunks twice.
+    var federatedKeywordKindShare: Double
+    /// Kinds get their own keyword lists smallest first, only while their
+    /// chunks together hold at most this share of the scope. The pass that
+    /// ranks them scores every match in those kinds, so this bounds its
+    /// cost even when no kind dominates and every kind is under
+    /// `federatedKeywordKindShare`.
+    var federatedKeywordTotalShare: Double
     /// Source kinds (`StoredSource.kind`) whose chunks count as bulk
     /// (`SourceConnectorKind.holdsBulkArchive`).
     var bulkSourceKinds: Set<String>
@@ -418,6 +436,9 @@ struct RetrievalConfiguration: Sendable, Equatable {
         confidentLexicalCoverage: Double = 0.6,
         nearDuplicateContainment: Double = 0.8,
         graphExpansionEnabled: Bool = false,
+        federatedRetrievalEnabled: Bool = true,
+        federatedKeywordKindShare: Double = 0.10,
+        federatedKeywordTotalShare: Double = 0.25,
         bulkSourceKinds: Set<String> = Set(SourceConnectorKind.allCases.filter(\.holdsBulkArchive).map(\.rawValue)),
         bulkEvidenceShare: Double = 0.5
     ) {
@@ -433,6 +454,9 @@ struct RetrievalConfiguration: Sendable, Equatable {
         self.confidentLexicalCoverage = confidentLexicalCoverage
         self.nearDuplicateContainment = nearDuplicateContainment
         self.graphExpansionEnabled = graphExpansionEnabled
+        self.federatedRetrievalEnabled = federatedRetrievalEnabled
+        self.federatedKeywordKindShare = federatedKeywordKindShare
+        self.federatedKeywordTotalShare = federatedKeywordTotalShare
         self.bulkSourceKinds = bulkSourceKinds
         self.bulkEvidenceShare = bulkEvidenceShare
     }

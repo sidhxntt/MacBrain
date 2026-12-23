@@ -450,6 +450,9 @@ struct VectorChunkMatch: Equatable, Sendable {
 struct VectorSearchResult: Equatable, Sendable {
     /// Best first.
     var matches: [VectorChunkMatch] = []
+    /// The closest chunks of each group of sources the search was asked to
+    /// keep apart (connector kinds), best first. Empty when not grouped.
+    var groupMatches: [String: [VectorChunkMatch]] = [:]
     var searchedSourceIDs: Set<UUID> = []
     var pendingSourceIDs: Set<UUID> = []
     var skippedSourceIDs: Set<UUID> = []

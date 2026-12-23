@@ -122,13 +122,17 @@ struct EvalQuestionScore: Codable, Equatable, Sendable {
     /// How many of the model answer's cited sentences their blocks back,
     /// counts only. `nil` when no cited model answer was checked.
     var citationSupport: EvalCitationSupport? = nil
+    /// The `derive` operation (`count`, `newest`, `oldest`) whose result,
+    /// read from the database under test, replaced the written expected
+    /// facts; `nil` when they came from the questions file.
+    var derivedExpectation: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, category, connector, route, terminal, candidateCount, evidenceCount
         case latencyMilliseconds = "latencyMs"
         case expectedRank, hitAt6, hitAt16, evidenceHit, citationHit, factsMatched, leaked
         case fallback, answerCorrect, answerCorrectModel
-        case semanticSearch, semantic, gate, citationSupport
+        case semanticSearch, semantic, gate, citationSupport, derivedExpectation
     }
 
     /// Writes every key; a metric that does not apply is an explicit `null`.
@@ -156,6 +160,7 @@ struct EvalQuestionScore: Codable, Equatable, Sendable {
         try container.encode(semantic, forKey: .semantic)
         try container.encode(gate, forKey: .gate)
         try container.encode(citationSupport, forKey: .citationSupport)
+        try container.encode(derivedExpectation, forKey: .derivedExpectation)
     }
 }
 
@@ -444,7 +449,8 @@ enum EvalScoring {
             // match means vector search contributed a candidate.
             semantic: trace?.semanticSearch.map { $0.matchCount > 0 },
             gate: trace?.gate.map(EvalGateReason.init),
-            citationSupport: trace?.citationSupport.map(EvalCitationSupport.init)
+            citationSupport: trace?.citationSupport.map(EvalCitationSupport.init),
+            derivedExpectation: question.derive?.operation
         )
     }
 

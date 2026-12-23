@@ -603,7 +603,9 @@ enum EvalIndexQueries {
         return count
     }
 
-    private static func rows(
+    /// Runs `sql` with text `bindings` on its own read-only connection and
+    /// calls `body` for every row.
+    static func rows(
         _ sql: String,
         bindings: [String],
         in databaseURL: URL,

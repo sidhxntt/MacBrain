@@ -246,6 +246,7 @@ enum EvalReportRenderer {
         - Embedding model: \(report.embeddingModel)
         - Questions run: \(report.questions.count)
         - Questions skipped: \(report.skipped.count)\(skippedDetail.isEmpty ? "" : " (\(skippedDetail))")
+        - Expectations computed from this index: \(derivedLine(report))
 
         hit@6, hit@16 and MRR count only questions with an `expectedItemTitle` for which retrieval ran; evidence hit and the citation check count every question with an `expectedItemTitle`. "Answer correct (model)" counts a raw-evidence fallback as wrong. "Semantic" counts questions where vector search contributed at least one candidate, out of those for which a semantic step ran. "Citation supported" counts model answers whose every cited sentence its blocks backed the first time, out of those checked. Per-question metrics are in the sibling `.json`.
 
@@ -254,6 +255,15 @@ enum EvalReportRenderer {
         \(preparationSection(report))
 
         """
+    }
+
+    /// "3 (count 2, newest 1)", or "0": how many questions scored against
+    /// facts `derive` read from the database under test.
+    static func derivedLine(_ report: EvalRunReport) -> String {
+        let operations = report.questions.compactMap(\.derivedExpectation)
+        let byOperation = Dictionary(grouping: operations, by: \.self).mapValues(\.count)
+        let detail = byOperation.keys.sorted().map { "\($0) \(byOperation[$0] ?? 0)" }.joined(separator: ", ")
+        return detail.isEmpty ? "0" : "\(operations.count) (\(detail))"
     }
 
     static func json(_ report: EvalRunReport) throws -> Data {

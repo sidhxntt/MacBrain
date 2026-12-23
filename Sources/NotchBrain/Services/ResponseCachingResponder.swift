@@ -45,7 +45,10 @@ struct ResponseCacheKey: Sendable, Hashable {
     ///    their sources (Task 11).
     /// 7: bulk sources leave evidence slots to competitive small sources and
     ///    each document leads with its strongest chunk (scale fix S3).
-    static let pipelineVersion = 7
+    /// 8: candidates are federated by connector kind, dated records keep the
+    ///    fused top, Messages days are windowed, recurring bulk mails are
+    ///    collapsed (scale fixes S1, S4, S5, S6).
+    static let pipelineVersion = 8
 
     let value: String
     let model: String

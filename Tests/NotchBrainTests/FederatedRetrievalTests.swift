@@ -254,6 +254,77 @@ struct FederatedRetrievalTests {
         #expect(Set(scoped.groupMatches.keys) == ["appleMail"])
     }
 
+    @Test("A vector pass with change counters read beforehand equals one that reads them, and still drops what was deleted since")
+    func vectorPassWithPrefetchedCountersKeepsLivenessAndScope() async throws {
+        let corpus = try await BulkCorpus.make(mailCount: 3_000, folderCount: 1_000)
+        defer { corpus.remove() }
+        let kinds: [UUID: String] = [
+            corpus.mail.id: "appleMail", corpus.folder.id: "folder",
+            corpus.notes.id: "appleNotes", corpus.reminders.id: "reminders",
+        ]
+        let query = EmbeddingQuery(vector: Self.queryVector, indexIdentifier: Self.identifier)
+        let revisions = try await corpus.database.embeddingRevisionsByIdentifier()
+        #expect(Set(revisions[Self.identifier].map { Array($0.keys) } ?? []) == Set(kinds.keys))
+
+        let reading = try await corpus.database.nearestChunkMatches(
+            to: query, limit: 16, groups: kinds, groupLimit: 16
+        )
+        let prefetched = try await corpus.database.nearestChunkMatches(
+            to: query, revisions: revisions, limit: 16, groups: kinds, groupLimit: 16
+        )
+        #expect(prefetched.matches == reading.matches)
+        #expect(prefetched.groupMatches == reading.groupMatches)
+        #expect(prefetched.groupMatches["appleNotes"]?.map(\.chunk.id) == [corpus.note.id])
+        #expect(prefetched.searchedSourceIDs == Set(kinds.keys))
+
+        // The scope holds with counters read before.
+        let scoped = try await corpus.database.nearestChunkMatches(
+            to: query, revisions: revisions, limit: 16, sourceIDs: [corpus.notes.id, corpus.reminders.id],
+            groups: kinds, groupLimit: 16
+        )
+        #expect(Set(scoped.matches.map(\.chunk.id)) == [corpus.note.id, corpus.reminder.id])
+        #expect(Set(scoped.groupMatches.keys) == ["appleNotes", "reminders"])
+
+        // The note is deleted and the reminders source removed after the
+        // counters were read: the stale counters never bring them back.
+        try await corpus.database.replaceSourceDocuments(sourceID: corpus.notes.id, documents: [])
+        try await corpus.database.remove(sourceID: corpus.reminders.id)
+        let stale = try await corpus.database.nearestChunkMatches(
+            to: query, revisions: revisions, limit: 16, groups: kinds, groupLimit: 16
+        )
+        let returned = Set(stale.matches.map(\.chunk.id)).union(stale.groupMatches.values.flatMap { $0.map(\.chunk.id) })
+        #expect(!returned.contains(corpus.note.id))
+        #expect(!returned.contains(corpus.reminder.id))
+        #expect(stale.groupMatches["appleNotes"] == nil)
+        #expect(stale.groupMatches["reminders"] == nil)
+        // The global list held only bulk chunks, and still does.
+        #expect(stale.matches == reading.matches)
+
+        // And the whole search, which hands those counters over, finds
+        // neither.
+        let result = try await corpus.retriever(federated: true).search("When was the quarterly budget review moved?", limit: 6)
+        #expect(!result.rankedCandidates.contains { $0.chunkID == corpus.note.id || $0.chunkID == corpus.reminder.id })
+        #expect(result.rankedCandidates.allSatisfy { [corpus.mail.id, corpus.folder.id].contains($0.sourceID) })
+    }
+
+    @Test("The hybrid search with its vector pass beside the keyword lists ranks as the vector search alone does")
+    func hybridSearchKeepsTheVectorListsOfTheDatabase() async throws {
+        let corpus = try await BulkCorpus.make(mailCount: 3_000, folderCount: 1_000)
+        defer { corpus.remove() }
+        let question = "When was the quarterly budget review moved?"
+        let retriever = corpus.retriever(federated: true)
+        let keyword = try await retriever.searchLexical(question, limit: 6)
+        // The cited follow-up call: the keyword stage already ran.
+        let handedOver = try await retriever.search(question, limit: 6, keywordMatches: keyword.keywordMatches)
+        let fresh = try await retriever.search(question, limit: 6)
+        #expect(handedOver.rankedCandidates == fresh.rankedCandidates)
+        #expect(handedOver.evidence.map(\.chunkID) == fresh.evidence.map(\.chunkID))
+        let vector = try await corpus.database.nearestChunkMatches(to: Self.queryVector, indexIdentifier: Self.identifier, limit: 16)
+        #expect(handedOver.topCosine == vector.matches.first.map { Double($0.cosineSimilarity) })
+        #expect(handedOver.semanticCoverageIncomplete == false)
+        #expect(handedOver.evidence.contains { $0.chunkID == corpus.note.id })
+    }
+
     // MARK: Through the responder
 
     @Test("Over thousands of bulk mails, a personal question reads the note; general questions read nothing local")

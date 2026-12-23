@@ -311,6 +311,12 @@ actor EmbeddingVectorIndex {
     /// waited for until `Configuration.loadPatience` has passed or the caller
     /// is cancelled, then the search returns what it has; the reads go on for
     /// the next search.
+    ///
+    /// `revisions`, when given, are the source's change counters for
+    /// `indexIdentifier` read by the caller a moment before (a search that
+    /// read them while its question was embedded); otherwise they are read
+    /// from `source` first. A source cached at a later revision is current
+    /// for the search either way.
     func nearest(
         to query: [Float],
         indexIdentifier: String,
@@ -318,6 +324,7 @@ actor EmbeddingVectorIndex {
         limit: Int,
         groups: [UUID: String] = [:],
         groupLimit: Int = 0,
+        revisions knownRevisions: [UUID: EmbeddingRevision]? = nil,
         from source: any EmbeddingVectorSource
     ) async throws -> SearchResult {
         guard limit > 0, !query.isEmpty, sourceIDs?.isEmpty != true else { return SearchResult() }
@@ -335,7 +342,12 @@ actor EmbeddingVectorIndex {
         guard !Task.isCancelled else { return SearchResult() }
         let deadline = ContinuousClock.now.advanced(by: configuration.loadPatience)
 
-        let revisions = try await source.embeddingRevisions(indexIdentifier: indexIdentifier)
+        let revisions: [UUID: EmbeddingRevision]
+        if let knownRevisions {
+            revisions = knownRevisions
+        } else {
+            revisions = try await source.embeddingRevisions(indexIdentifier: indexIdentifier)
+        }
         // A source with no counters has no vectors under this identifier any
         // more (removed, or its vectors were all replaced).
         for key in segments.keys where key.indexIdentifier == indexIdentifier && revisions[key.sourceID] == nil {

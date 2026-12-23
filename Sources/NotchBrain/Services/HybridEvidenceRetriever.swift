@@ -60,8 +60,17 @@ actor HybridEvidenceRetriever {
         // Meaning-based search starts at once: the question's embedding is a
         // round trip to the model, and while it is in flight (and while the
         // vector pass scores) the keyword lists below read the database.
-        async let semanticSearch = semanticSearch(question: query, limit: candidateLimit, sourceIDs: sourceIDs)
+        // What the vector pass needs from the database is read first and
+        // handed to it, so that once the question is embedded it scores
+        // beside the keyword lists instead of queueing behind them.
+        let (prefetched, prefetch) = AsyncStream.makeStream(of: SemanticPrefetch.self, bufferingPolicy: .bufferingNewest(1))
+        async let semanticSearch = semanticSearch(question: query, limit: candidateLimit, sourceIDs: sourceIDs, prefetched: prefetched)
         let federation = await federationScope(in: sourceIDs)
+        prefetch.yield(SemanticPrefetch(
+            federation: federation,
+            revisions: provider == nil ? nil : try? await database.embeddingRevisionsByIdentifier()
+        ))
+        prefetch.finish()
         let lexical: [LexicalChunkMatch]
         let focus: [LexicalChunkMatch]
         if let keywordMatches, keywordMatches.query == query, keywordMatches.focusQuery == focusQuery {
@@ -198,23 +207,41 @@ actor HybridEvidenceRetriever {
     /// The meaning-based search, or a failed one when there is no provider
     /// or the question cannot be embedded. It runs beside the keyword work
     /// of `search`, off this actor. Each kind's own nearest chunks come from
-    /// the same pass; the kinds are read while the question is embedded
-    /// (the keyword side reads them too, and one of the two reads is
-    /// normally answered from the database's cache).
-    private nonisolated func semanticSearch(question: String, limit: Int, sourceIDs: Set<UUID>?) async -> VectorSearchResult {
+    /// the same pass. The kinds and the vector change counters come from
+    /// `search` (`prefetched`), read while the question is embedded; the
+    /// pass then needs the database only to check its hits.
+    private nonisolated func semanticSearch(
+        question: String,
+        limit: Int,
+        sourceIDs: Set<UUID>?,
+        prefetched: AsyncStream<SemanticPrefetch>
+    ) async -> VectorSearchResult {
         guard let provider else { return VectorSearchResult(failed: true) }
         // The question is embedded as typed (the punctuation-free form is
         // for keyword search) with the model's query prefix, and compared
         // only with vectors stored under the matching index identifier.
         async let embedded = EmbeddingQuery.prepare(question: question, embeddingModel: embeddingModel, using: provider)
-        let federation = await federationScope(in: sourceIDs)
+        var iterator = prefetched.makeAsyncIterator()
+        let prefetch = await iterator.next() ?? SemanticPrefetch()
+        let groups = prefetch.federation.kindOfSource
         do {
+            let query = try await embedded
+            if let revisions = prefetch.revisions {
+                return try await database.nearestChunkMatches(
+                    to: query,
+                    revisions: revisions,
+                    limit: limit,
+                    sourceIDs: sourceIDs,
+                    groups: groups,
+                    groupLimit: groups.isEmpty ? 0 : limit
+                )
+            }
             return try await database.nearestChunkMatches(
-                to: embedded,
+                to: query,
                 limit: limit,
                 sourceIDs: sourceIDs,
-                groups: federation.kindOfSource,
-                groupLimit: federation.kindOfSource.isEmpty ? 0 : limit
+                groups: groups,
+                groupLimit: groups.isEmpty ? 0 : limit
             )
         } catch {
             return VectorSearchResult(failed: true)
@@ -667,6 +694,15 @@ actor HybridEvidenceRetriever {
         let shared = candidate.reduce(0) { $0 + (other.contains($1) ? 1 : 0) }
         return Double(shared) / Double(candidate.count) >= threshold
     }
+}
+
+/// What `HybridEvidenceRetriever.search` reads for its vector pass before
+/// the keyword lists: the federation, and the vector change counters of
+/// every index identifier (`nil` when they could not be read, and the pass
+/// reads them itself).
+private struct SemanticPrefetch: Sendable {
+    var federation = Federation()
+    var revisions: [String: [UUID: EmbeddingRevision]]?
 }
 
 /// How one search is federated by connector kind; empty when it is not.

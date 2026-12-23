@@ -1147,12 +1147,16 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
     /// One pass of `searchLexicalChunks(matching:limit:groups:)` for one
     /// match expression.
     ///
-    /// Rows are scored and ranked within their group inside SQLite, so only
-    /// the best `limit` of each group are read. When few rows match at all
-    /// (fewer than a quarter of the groups' chunks), each match is tied to
-    /// its chunk on its own; otherwise the groups' search rows are resolved
-    /// once, through covering indexes, and the matches are filtered by them.
-    /// Each costs about the same at that ratio.
+    /// Only matches in the groups' sources are scored, and they are ranked
+    /// within their group inside SQLite, so at most `limit` rows of each
+    /// group reach Swift. How a match is tied to its group depends on how
+    /// many rows match in the whole index, counted up to the bound
+    /// max(64, a quarter of the groups' live chunks): at or under it, each
+    /// match is joined to its chunk on its own; over it, the groups' search
+    /// rows are resolved once, through covering indexes, into a table the
+    /// matches are joined against. At the bound the two cost about the same.
+    /// The kept rows' chunks and column matches are then read in one query
+    /// each for all groups.
     private func groupedLexicalChunkMatches(
         terms: [String],
         requiringAllTerms: Bool,
@@ -1568,6 +1572,74 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
             logger.notice("Vector search failed in the vector index; keyword results stand alone")
             return VectorSearchResult(failed: true)
         }
+        return try vectorSearchResult(search, limit: limit, groupLimit: groupLimit, sourceIDs: sourceIDs)
+    }
+
+    /// The change counters of every source under every vector index
+    /// identifier, for `nearestChunkMatches(to:revisions:limit:sourceIDs:groups:groupLimit:)`.
+    /// The table holds one small row per source and identifier.
+    func embeddingRevisionsByIdentifier() throws -> [String: [UUID: EmbeddingRevision]] {
+        try ensureMigrated()
+        var revisions: [String: [UUID: EmbeddingRevision]] = [:]
+        for row in try connection.rows(
+            "SELECT index_identifier, source_id, revision, removals, rewrites FROM embedding_revisions"
+        ) {
+            revisions[try row.text("index_identifier"), default: [:]][try row.uuid("source_id")] = EmbeddingRevision(
+                revision: try row.integer("revision"),
+                removals: try row.integer("removals"),
+                rewrites: try row.integer("rewrites")
+            )
+        }
+        return revisions
+    }
+
+    /// Vector search, as `nearestChunkMatches(to:limit:sourceIDs:groups:groupLimit:)`,
+    /// with change counters read beforehand (`embeddingRevisionsByIdentifier`,
+    /// typically while the question was embedded).
+    ///
+    /// It does not start on this actor: the scoring runs in
+    /// `EmbeddingVectorIndex` at once, beside whatever this actor is doing
+    /// (a search's keyword lists), and only the check of the hits, that
+    /// their chunks are live and inside `sourceIDs`, runs here. A source
+    /// whose vectors changed since the counters were read is searched as it
+    /// was then, or as a later search left it cached.
+    nonisolated func nearestChunkMatches(
+        to query: EmbeddingQuery,
+        revisions: [String: [UUID: EmbeddingRevision]],
+        limit: Int,
+        sourceIDs: Set<UUID>? = nil,
+        groups: [UUID: String] = [:],
+        groupLimit: Int = 0
+    ) async throws -> VectorSearchResult {
+        guard limit > 0, !query.vector.isEmpty, sourceIDs?.isEmpty != true else { return VectorSearchResult() }
+        let search: EmbeddingVectorIndex.SearchResult
+        do {
+            search = try await vectorIndex.nearest(
+                to: query.vector,
+                indexIdentifier: query.indexIdentifier,
+                sourceIDs: sourceIDs,
+                limit: limit + max(limit, 8),
+                groups: groups,
+                groupLimit: groupLimit > 0 ? groupLimit + max(groupLimit, 8) : 0,
+                revisions: revisions[query.indexIdentifier] ?? [:],
+                from: self
+            )
+        } catch {
+            logger.notice("Vector search failed in the vector index; keyword results stand alone")
+            return VectorSearchResult(failed: true)
+        }
+        return try await vectorSearchResult(search, limit: limit, groupLimit: groupLimit, sourceIDs: sourceIDs)
+    }
+
+    /// The hits of one vector search whose chunks are live and inside
+    /// `sourceIDs`, best first.
+    private func vectorSearchResult(
+        _ search: EmbeddingVectorIndex.SearchResult,
+        limit: Int,
+        groupLimit: Int,
+        sourceIDs: Set<UUID>?
+    ) throws -> VectorSearchResult {
+        try ensureMigrated()
         // The chunk rows decide what is still live and still inside the
         // requested sources.
         var hitIDs = Set(search.hits.map(\.chunkID))

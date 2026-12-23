@@ -57,6 +57,10 @@ actor HybridEvidenceRetriever {
         let normalized = query.normalizedRetrievalQuery
         guard !normalized.isEmpty, sourceIDs?.isEmpty != true else { return .empty }
         let candidateLimit = max(limit, configuration.candidateLimit)
+        // Meaning-based search starts at once: the question's embedding is a
+        // round trip to the model, and while it is in flight (and while the
+        // vector pass scores) the keyword lists below read the database.
+        async let semanticSearch = semanticSearch(question: query, limit: candidateLimit, sourceIDs: sourceIDs)
         let federation = await federationScope(in: sourceIDs)
         let lexical: [LexicalChunkMatch]
         let focus: [LexicalChunkMatch]
@@ -82,28 +86,11 @@ actor HybridEvidenceRetriever {
             limit: candidateLimit,
             groups: federation.keywordKinds
         )) ?? [:]
-        let semanticSearch: VectorSearchResult
-        do {
-            guard let provider else { throw LexicalOnlySearchError() }
-            // The question is embedded as typed (the punctuation-free form is
-            // for keyword search) with the model's query prefix, and compared
-            // only with vectors stored under the matching index identifier.
-            let query = try await EmbeddingQuery.prepare(question: query, embeddingModel: embeddingModel, using: provider)
-            // Each kind's own nearest chunks come from the same pass.
-            semanticSearch = try await database.nearestChunkMatches(
-                to: query,
-                limit: candidateLimit,
-                sourceIDs: sourceIDs,
-                groups: federation.kindOfSource,
-                groupLimit: federation.kindOfSource.isEmpty ? 0 : candidateLimit
-            )
-        } catch {
-            semanticSearch = VectorSearchResult(failed: true)
-        }
+        let semanticSearchResult = await semanticSearch
 
         var fusion = Fusion(rankConstant: configuration.fusionRankConstant)
-        try await add(lexical, weight: 1, to: &fusion)
-        try await add(focus, weight: Self.focusListWeight, to: &fusion, recordsSignals: false)
+        add(lexical, weight: 1, to: &fusion)
+        add(focus, weight: Self.focusListWeight, to: &fusion, recordsSignals: false)
         // A kind's own list counts only when it holds a chunk the global
         // list missed. When the global list already holds all of it (always
         // so on a small index), adding it again would only move weight
@@ -111,17 +98,17 @@ actor HybridEvidenceRetriever {
         let lexicalIDs = Set(lexical.map(\.chunk.id))
         for kind in lexicalByKind.keys.sorted() {
             guard let matches = lexicalByKind[kind], matches.contains(where: { !lexicalIDs.contains($0.chunk.id) }) else { continue }
-            try await add(matches, weight: 1, to: &fusion)
+            add(matches, weight: 1, to: &fusion)
         }
         // Nearest neighbours always exist; the plainly unrelated ones are
         // not candidates.
-        let semantic = semanticCandidates(semanticSearch.matches)
-        try await add(semantic, to: &fusion)
+        let semantic = semanticCandidates(semanticSearchResult.matches)
+        add(semantic, to: &fusion)
         let semanticIDs = Set(semantic.map(\.chunk.id))
-        for kind in semanticSearch.groupMatches.keys.sorted() {
-            let matches = semanticCandidates(semanticSearch.groupMatches[kind] ?? [])
+        for kind in semanticSearchResult.groupMatches.keys.sorted() {
+            let matches = semanticCandidates(semanticSearchResult.groupMatches[kind] ?? [])
             guard matches.contains(where: { !semanticIDs.contains($0.chunk.id) }) else { continue }
-            try await add(matches, to: &fusion)
+            add(matches, to: &fusion)
         }
         if configuration.graphExpansionEnabled {
             let graph = try await database.graphRelatedChunks(
@@ -130,16 +117,16 @@ actor HybridEvidenceRetriever {
                 sourceIDs: sourceIDs
             )
             for (rank, chunk) in graph.enumerated() {
-                try await fusion.add(chunk, rank: rank, weight: Self.graphListWeight, database: database) { _ in }
+                fusion.add(chunk, rank: rank, weight: Self.graphListWeight) { _ in }
             }
         }
 
-        var result = makeResult(from: fusion, limit: limit, documentsFirst: configuration.federatedRetrievalEnabled)
-        result.semanticSearch = semanticSearch.summary
-        result.topCosine = semanticSearch.matches.first.map { Double($0.cosineSimilarity) }
+        var result = try await makeResult(from: fusion, limit: limit, documentsFirst: configuration.federatedRetrievalEnabled)
+        result.semanticSearch = semanticSearchResult.summary
+        result.topCosine = semanticSearchResult.matches.first.map { Double($0.cosineSimilarity) }
         // A source over the vector memory cap is a configured state, not
         // "not indexed yet"; only a failed search or sources still loading are.
-        result.semanticCoverageIncomplete = semanticSearch.failed || !semanticSearch.pendingSourceIDs.isEmpty
+        result.semanticCoverageIncomplete = semanticSearchResult.failed || !semanticSearchResult.pendingSourceIDs.isEmpty
         if reportsCoverage, !result.semanticCoverageIncomplete,
            (result.topCosine ?? -1) < configuration.semanticAcceptanceThreshold {
             do {
@@ -175,9 +162,9 @@ actor HybridEvidenceRetriever {
         )
         let focus = try await focusMatches(focusQuery, limit: candidateLimit, sourceIDs: sourceIDs)
         var fusion = Fusion(rankConstant: configuration.fusionRankConstant)
-        try await add(lexical, weight: 1, to: &fusion)
-        try await add(focus, weight: Self.focusListWeight, to: &fusion, recordsSignals: false)
-        var result = makeResult(from: fusion, limit: limit)
+        add(lexical, weight: 1, to: &fusion)
+        add(focus, weight: Self.focusListWeight, to: &fusion, recordsSignals: false)
+        var result = try await makeResult(from: fusion, limit: limit)
         result.keywordMatches = KeywordMatches(query: query, focusQuery: focusQuery, matches: lexical, focus: focus)
         return result
     }
@@ -193,28 +180,58 @@ actor HybridEvidenceRetriever {
         let requested = Array(
             chunkIDs.filter { seen.insert($0).inserted }.prefix(configuration.candidateLimit)
         )
-        var candidates = [Candidate]()
+        var candidates = [(candidate: Candidate, document: StoredDocument, source: StoredSource)]()
         for chunk in try await database.chunks(ids: requested) where sourceIDs.contains(chunk.sourceID) {
             guard let document = try await database.document(id: chunk.documentID), !document.isDeleted,
                   let source = try await database.source(id: chunk.sourceID) else { continue }
-            candidates.append(Candidate(chunk: chunk, document: document, source: source, order: candidates.count))
+            candidates.append((Candidate(chunk: chunk, order: candidates.count), document, source))
         }
         return EvidenceSearchResult(
-            evidence: candidates.enumerated().map { index, candidate in
-                makeEvidence(candidate, citationID: "S\(index + 1)")
+            evidence: candidates.enumerated().map { index, item in
+                makeEvidence(item.candidate, document: item.document, source: item.source, citationID: "S\(index + 1)")
             },
             isLowConfidence: false,
-            rankedCandidates: candidates.map(traceItem)
+            rankedCandidates: candidates.map { traceItem($0.candidate, documentTitle: $0.document.title, source: $0.source) }
         )
+    }
+
+    /// The meaning-based search, or a failed one when there is no provider
+    /// or the question cannot be embedded. It runs beside the keyword work
+    /// of `search`, off this actor. Each kind's own nearest chunks come from
+    /// the same pass; the kinds are read while the question is embedded
+    /// (the keyword side reads them too, and one of the two reads is
+    /// normally answered from the database's cache).
+    private nonisolated func semanticSearch(question: String, limit: Int, sourceIDs: Set<UUID>?) async -> VectorSearchResult {
+        guard let provider else { return VectorSearchResult(failed: true) }
+        // The question is embedded as typed (the punctuation-free form is
+        // for keyword search) with the model's query prefix, and compared
+        // only with vectors stored under the matching index identifier.
+        async let embedded = EmbeddingQuery.prepare(question: question, embeddingModel: embeddingModel, using: provider)
+        let federation = await federationScope(in: sourceIDs)
+        do {
+            return try await database.nearestChunkMatches(
+                to: embedded,
+                limit: limit,
+                sourceIDs: sourceIDs,
+                groups: federation.kindOfSource,
+                groupLimit: federation.kindOfSource.isEmpty ? 0 : limit
+            )
+        } catch {
+            return VectorSearchResult(failed: true)
+        }
     }
 
     /// The connector kinds of the sources in scope, when there is more than
     /// one kind with indexed chunks: every source's kind, for the vector
     /// lists, and the sources of each kind small enough for its own keyword
-    /// list (`RetrievalConfiguration.federatedKeywordKindShare`). Sizes are
-    /// only a cost and weight heuristic; the scope is applied by the searches
+    /// list (`RetrievalConfiguration.federatedKeywordKindShare`). Kinds get
+    /// keyword lists smallest first, and only while their chunks together
+    /// stay within `federatedKeywordTotalShare` of the scope: the keyword
+    /// pass scores every match of those kinds, so however the index is
+    /// split it costs a fraction of the global search. Sizes are only a
+    /// cost and weight heuristic; the scope is applied by the searches
     /// themselves.
-    private func federationScope(in sourceIDs: Set<UUID>?) async -> Federation {
+    nonisolated func federationScope(in sourceIDs: Set<UUID>?) async -> Federation {
         // Sizes that cannot be read leave the search as it was, unfederated.
         guard configuration.federatedRetrievalEnabled,
               let sizes = try? await database.sourceSizes().filter({ sourceIDs?.contains($0.key) ?? true })
@@ -230,9 +247,15 @@ actor HybridEvidenceRetriever {
         var federation = Federation()
         for (kind, sources) in sourcesByKind {
             for sourceID in sources { federation.kindOfSource[sourceID] = kind }
-            if Double(chunksByKind[kind] ?? 0) <= configuration.federatedKeywordKindShare * total {
-                federation.keywordKinds[kind] = sources
-            }
+        }
+        var keywordChunks = 0
+        for (kind, count) in chunksByKind.sorted(by: { $0.value != $1.value ? $0.value < $1.value : $0.key < $1.key }) {
+            // Sorted smallest first, so no later kind fits either.
+            guard Double(count) <= configuration.federatedKeywordKindShare * total,
+                  Double(keywordChunks + count) <= configuration.federatedKeywordTotalShare * total
+            else { break }
+            keywordChunks += count
+            federation.keywordKinds[kind] = sourcesByKind[kind]
         }
         return federation
     }
@@ -242,10 +265,10 @@ actor HybridEvidenceRetriever {
     }
 
     /// Adds one vector list, best first; equal cosines share a rank.
-    private func add(_ matches: [VectorChunkMatch], to fusion: inout Fusion) async throws {
+    private func add(_ matches: [VectorChunkMatch], to fusion: inout Fusion) {
         for (match, rank) in zip(matches, Self.sharedRanks(matches.map { Double($0.cosineSimilarity) })) {
             let cosine = Double(match.cosineSimilarity)
-            try await fusion.add(match.chunk, rank: rank, weight: 1, database: database) {
+            fusion.add(match.chunk, rank: rank, weight: 1) {
                 $0.cosineSimilarity = max($0.cosineSimilarity ?? -1, cosine)
             }
         }
@@ -278,9 +301,9 @@ actor HybridEvidenceRetriever {
         weight: Double,
         to fusion: inout Fusion,
         recordsSignals: Bool = true
-    ) async throws {
+    ) {
         for (match, rank) in zip(matches, Self.sharedRanks(matches.map(\.bm25))) {
-            try await fusion.add(match.chunk, rank: rank, weight: weight, database: database) { signals in
+            fusion.add(match.chunk, rank: rank, weight: weight) { signals in
                 guard recordsSignals else { return }
                 signals.lexicalScore = max(signals.lexicalScore ?? 0, match.bm25)
                 signals.lexicalScorer = match.scorer
@@ -307,8 +330,19 @@ actor HybridEvidenceRetriever {
     ///   that bring in more documents are not displaced by a document's
     ///   second chunk. The keyword stage, whose evidence the relevance gate
     ///   reads, keeps the plain fused order.
-    private func makeResult(from fusion: Fusion, limit: Int, documentsFirst: Bool = false) -> EvidenceSearchResult {
-        let ranked = fusion.ranked
+    ///
+    /// Documents are read here, not while the lists are fused: the titles
+    /// of every candidate for the trace in one read, and whole documents
+    /// only for the chunks chosen as evidence.
+    private func makeResult(from fusion: Fusion, limit: Int, documentsFirst: Bool = false) async throws -> EvidenceSearchResult {
+        let fused = fusion.ranked
+        let titles = try await database.documentTitles(ids: Array(Set(fused.map(\.chunk.documentID))))
+        var sources = [UUID: StoredSource]()
+        for sourceID in Set(fused.map(\.chunk.sourceID)) {
+            sources[sourceID] = try await database.source(id: sourceID)
+        }
+        // A chunk whose document or source is gone is no candidate.
+        let ranked = fused.filter { titles[$0.chunk.documentID] != nil && sources[$0.chunk.sourceID] != nil }
         var selected = [(rank: Int, candidate: Candidate)]()
         var represented = [(documentID: UUID, shingles: Set<Int>)]()
         func consider(_ candidate: Candidate, rank: Int, perDocument: Int) {
@@ -347,10 +381,14 @@ actor HybridEvidenceRetriever {
                 consider(candidate, rank: rank, perDocument: perDocument)
             }
         }
-        let chosen = selected.sorted { $0.rank < $1.rank }.map(\.candidate)
+        let documents = try await database.storedDocuments(ids: selected.map(\.candidate.chunk.documentID))
+        let chosen = selected.sorted { $0.rank < $1.rank }.map(\.candidate).filter {
+            documents[$0.chunk.documentID] != nil
+        }
 
-        let evidence = chosen.enumerated().map { index, candidate in
-            makeEvidence(candidate, citationID: "S\(index + 1)")
+        let evidence = chosen.enumerated().compactMap { index, candidate -> RetrievalEvidence? in
+            guard let document = documents[candidate.chunk.documentID], let source = sources[candidate.chunk.sourceID] else { return nil }
+            return makeEvidence(candidate, document: document, source: source, citationID: "S\(index + 1)")
         }
         // Confidence comes from the raw scores, never from fused rank: the
         // first candidate is always ranked first.
@@ -363,7 +401,10 @@ actor HybridEvidenceRetriever {
         return EvidenceSearchResult(
             evidence: evidence,
             isLowConfidence: evidence.isEmpty || !isConfident,
-            rankedCandidates: ranked.map(traceItem)
+            rankedCandidates: ranked.compactMap { candidate in
+                guard let title = titles[candidate.chunk.documentID], let source = sources[candidate.chunk.sourceID] else { return nil }
+                return traceItem(candidate, documentTitle: title, source: source)
+            }
         )
     }
 
@@ -373,36 +414,36 @@ actor HybridEvidenceRetriever {
         chunk.text.prefix(max(1, configuration.contextCharacterBudget))
     }
 
-    private func makeEvidence(_ candidate: Candidate, citationID: String) -> RetrievalEvidence {
+    private func makeEvidence(_ candidate: Candidate, document: StoredDocument, source: StoredSource, citationID: String) -> RetrievalEvidence {
         let excerpt = excerpt(of: candidate.chunk)
         let location = CitationSourceLocation.resolve(
-            sourceType: candidate.source.kind,
-            externalID: candidate.document.externalID,
-            metadata: candidate.document.metadata
+            sourceType: source.kind,
+            externalID: document.externalID,
+            metadata: document.metadata
         )
         return RetrievalEvidence(
             citationID: citationID, chunkID: candidate.chunk.id,
-            sourceTitle: candidate.document.title, sourceType: candidate.source.kind,
+            sourceTitle: document.title, sourceType: source.kind,
             sourcePath: location.reference,
-            sourceDate: candidate.document.modifiedAt ?? candidate.document.createdAt,
+            sourceDate: document.modifiedAt ?? document.createdAt,
             excerpt: excerpt.trimmingCharacters(in: .whitespacesAndNewlines),
             startOffset: candidate.chunk.startOffset,
             endOffset: candidate.chunk.startOffset + excerpt.utf16.count,
             pageNumber: candidate.chunk.pageNumber,
             score: candidate.score,
             sourceURL: location.url,
-            metadata: candidate.document.metadata,
+            metadata: document.metadata,
             signals: candidate.signals
         )
     }
 
-    private func traceItem(_ candidate: Candidate) -> RetrievalTraceItem {
+    private func traceItem(_ candidate: Candidate, documentTitle: String, source: StoredSource) -> RetrievalTraceItem {
         RetrievalTraceItem(
             chunkID: candidate.chunk.id,
-            documentID: candidate.document.id,
-            sourceID: candidate.source.id,
-            connectorKind: candidate.source.kind,
-            documentTitle: candidate.document.title
+            documentID: candidate.chunk.documentID,
+            sourceID: source.id,
+            connectorKind: source.kind,
+            documentTitle: documentTitle
         )
     }
 
@@ -453,20 +494,18 @@ actor HybridEvidenceRetriever {
     }
 }
 
-private struct LexicalOnlySearchError: Error {}
-
 /// How one search is federated by connector kind; empty when it is not.
-private struct Federation {
+struct Federation: Equatable, Sendable {
     /// The kind of every source in scope that has chunks.
     var kindOfSource: [UUID: String] = [:]
     /// The sources of each kind that gets its own keyword list.
     var keywordKinds: [String: Set<UUID>] = [:]
 }
 
+/// A fused chunk. Its document and source are read once fusion is done
+/// (`HybridEvidenceRetriever.makeResult`).
 private struct Candidate: Sendable {
     let chunk: StoredChunk
-    let document: StoredDocument
-    let source: StoredSource
     /// First-seen order, the last tie-breaker.
     let order: Int
     var score: Double = 0
@@ -477,9 +516,6 @@ private struct Candidate: Sendable {
 private struct Fusion {
     let rankConstant: Double
     private var candidates = [UUID: Candidate]()
-    /// Sources already read in this search: a search has many candidates
-    /// and few sources.
-    private var sources = [UUID: StoredSource]()
 
     init(rankConstant: Double) {
         self.rankConstant = rankConstant
@@ -508,9 +544,8 @@ private struct Fusion {
         _ chunk: StoredChunk,
         rank: Int,
         weight: Double,
-        database: NotchBrainDatabase,
         signals update: (inout RetrievalSignals) -> Void
-    ) async throws {
+    ) {
         let contribution = weight / (rankConstant + Double(rank + 1))
         if var existing = candidates[chunk.id] {
             existing.score += contribution
@@ -518,12 +553,7 @@ private struct Fusion {
             candidates[chunk.id] = existing
             return
         }
-        if sources[chunk.sourceID] == nil {
-            sources[chunk.sourceID] = try await database.source(id: chunk.sourceID)
-        }
-        guard let source = sources[chunk.sourceID],
-              let document = try await database.document(id: chunk.documentID) else { return }
-        var candidate = Candidate(chunk: chunk, document: document, source: source, order: candidates.count)
+        var candidate = Candidate(chunk: chunk, order: candidates.count)
         candidate.score = contribution
         update(&candidate.signals)
         candidates[chunk.id] = candidate

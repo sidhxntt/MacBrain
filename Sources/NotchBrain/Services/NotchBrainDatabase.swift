@@ -735,6 +735,50 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
         return try StoredDocument(row: row)
     }
 
+    /// The titles of the documents with these IDs, deleted or not, as
+    /// `document(id:)` would give them, without reading their text.
+    func documentTitles(ids: [UUID]) throws -> [UUID: String] {
+        try ensureMigrated()
+        var titles: [UUID: String] = [:]
+        var start = 0
+        while start < ids.count {
+            let batch = Array(ids[start..<min(start + Self.idBatchSize, ids.count)])
+            start += batch.count
+            for row in try connection.rows(
+                "SELECT id, title FROM documents WHERE id IN (\(Array(repeating: "?", count: batch.count).joined(separator: ",")))",
+                batch.map { .text($0.uuidString) }
+            ) {
+                titles[try row.uuid("id")] = try row.text("title")
+            }
+        }
+        return titles
+    }
+
+    /// The documents with these IDs, deleted or not, as `document(id:)`
+    /// would give them, in one read per batch of IDs.
+    func storedDocuments(ids: [UUID]) throws -> [UUID: StoredDocument] {
+        try ensureMigrated()
+        var documents: [UUID: StoredDocument] = [:]
+        let ids = Array(Set(ids))
+        var start = 0
+        while start < ids.count {
+            let batch = Array(ids[start..<min(start + Self.idBatchSize, ids.count)])
+            start += batch.count
+            for row in try connection.rows(
+                """
+                SELECT id, source_id, external_id, title, text, source_label, content_hash,
+                       created_at, modified_at, is_deleted, metadata
+                FROM documents WHERE id IN (\(Array(repeating: "?", count: batch.count).joined(separator: ",")))
+                """,
+                batch.map { .text($0.uuidString) }
+            ) {
+                let document = try StoredDocument(row: row)
+                documents[document.id] = document
+            }
+        }
+        return documents
+    }
+
     func documents(sourceID: UUID) throws -> [StoredDocument] {
         try ensureMigrated()
         return try connection.rows(
@@ -1102,6 +1146,13 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
 
     /// One pass of `searchLexicalChunks(matching:limit:groups:)` for one
     /// match expression.
+    ///
+    /// Rows are scored and ranked within their group inside SQLite, so only
+    /// the best `limit` of each group are read. When few rows match at all
+    /// (fewer than a quarter of the groups' chunks), each match is tied to
+    /// its chunk on its own; otherwise the groups' search rows are resolved
+    /// once, through covering indexes, and the matches are filtered by them.
+    /// Each costs about the same at that ratio.
     private func groupedLexicalChunkMatches(
         terms: [String],
         requiringAllTerms: Bool,
@@ -1113,50 +1164,112 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
         for (name, sourceIDs) in groups {
             for sourceID in sourceIDs { groupOfSource[sourceID] = name }
         }
-        let sourceBindings = groupOfSource.keys.sorted { $0.uuidString < $1.uuidString }.map { SQLiteValue.text($0.uuidString) }
-        guard !sourceBindings.isEmpty else { return [:] }
+        let orderedSources = groupOfSource.keys.sorted { $0.uuidString < $1.uuidString }
+        guard !orderedSources.isEmpty else { return [:] }
+        let sourceBindings = orderedSources.map { SQLiteValue.text($0.uuidString) }
+        let placeholders = Array(repeating: "?", count: sourceBindings.count).joined(separator: ",")
         let score = connection.hasLexicalRankFunction
             ? LexicalRankFunction.scoreExpression
             : LexicalRankFunction.builtInScoreExpression
-        let placeholders = Array(repeating: "?", count: sourceBindings.count).joined(separator: ",")
-        // The permitted search rows are resolved once, as in
-        // `rankedSearchRows`, so only their matches are scored; each scored
-        // row is then tied to its source to be ranked within its group.
-        var rowsByGroup: [String: [(rowID: Int, score: Double)]] = [:]
-        for row in try connection.rows(
-            """
-            SELECT s.search_rowid AS search_rowid, s.lexical_score AS lexical_score, c.source_id AS source_id
-            FROM (
-                SELECT rowid AS search_rowid, \(score) AS lexical_score
+        // Each group is a number in SQL.
+        let names = groups.keys.sorted()
+        let groupIndex = Dictionary(uniqueKeysWithValues: names.enumerated().map { ($1, $0) })
+        let groupCase = "CASE c.source_id " + Array(repeating: "WHEN ? THEN ?", count: orderedSources.count).joined(separator: " ") + " END"
+        let groupBindings = orderedSources.flatMap { sourceID -> [SQLiteValue] in
+            [.text(sourceID.uuidString), .integer(groupIndex[groupOfSource[sourceID] ?? ""] ?? -1)]
+        }
+
+        let sizes = try sourceSizes()
+        let groupChunks = orderedSources.reduce(0) { $0 + (sizes[$1]?.chunkCount ?? 0) }
+        let matchBound = max(64, groupChunks / 4)
+        let matchCount = try connection.integer(
+            "SELECT COUNT(*) FROM (SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT ?)",
+            [.text(expression), .integer(matchBound + 1)]
+        )
+        guard matchCount > 0 else { return [:] }
+        let permitted: String
+        let scored: String
+        let bindings: [SQLiteValue]
+        if matchCount <= matchBound {
+            permitted = ""
+            scored = """
+                SELECT chunks_fts.rowid AS search_rowid, \(score) AS lexical_score, \(groupCase) AS group_index
                 FROM chunks_fts
-                WHERE chunks_fts MATCH ? AND +rowid IN (
-                    SELECT f.id
+                CROSS JOIN chunks_fts_content f ON f.id = chunks_fts.rowid
+                CROSS JOIN chunks c ON c.id = f.c0
+                WHERE chunks_fts MATCH ? AND c.source_id IN (\(placeholders)) AND c.is_deleted = 0
+                """
+            bindings = groupBindings + [.text(expression)] + sourceBindings
+        } else {
+            permitted = """
+                WITH permitted(search_rowid, group_index) AS MATERIALIZED (
+                    SELECT f.id, \(groupCase)
                     FROM chunks c
                     CROSS JOIN chunks_fts_content f ON f.c0 = c.id
-                    WHERE c.source_id IN (\(placeholders))
+                    WHERE c.source_id IN (\(placeholders)) AND c.is_deleted = 0
                 )
-            ) s
-            CROSS JOIN chunks_fts_content f ON f.id = s.search_rowid
-            CROSS JOIN chunks c ON c.id = f.c0
-            WHERE c.is_deleted = 0
+
+                """
+            scored = """
+                SELECT chunks_fts.rowid AS search_rowid, \(score) AS lexical_score, p.group_index AS group_index
+                FROM chunks_fts
+                CROSS JOIN permitted p ON p.search_rowid = chunks_fts.rowid
+                WHERE chunks_fts MATCH ?
+                """
+            bindings = groupBindings + sourceBindings + [.text(expression)]
+        }
+        // Ranked as `rankedSearchRows` ranks: score, then search row.
+        var rowsByGroup: [String: [(rowID: Int, score: Double)]] = [:]
+        for row in try connection.rows(
+            permitted + """
+            SELECT search_rowid, lexical_score, group_index
+            FROM (
+                SELECT search_rowid, lexical_score, group_index,
+                       ROW_NUMBER() OVER (PARTITION BY group_index ORDER BY lexical_score DESC, search_rowid) AS group_rank
+                FROM (\(scored))
+            )
+            WHERE group_rank <= ?
             """,
-            [.text(expression)] + sourceBindings
+            bindings + [.integer(limit)]
         ) {
-            guard let name = groupOfSource[try row.uuid("source_id")] else { continue }
-            rowsByGroup[name, default: []].append((try row.integer("search_rowid"), try row.double("lexical_score")))
+            let index = try row.integer("group_index")
+            guard names.indices.contains(index) else { continue }
+            rowsByGroup[names[index], default: []].append((try row.integer("search_rowid"), try row.double("lexical_score")))
+        }
+        let rowIDs = rowsByGroup.values.flatMap { $0.map(\.rowID) }
+        guard !rowIDs.isEmpty else { return [:] }
+        // The chunks, and their column matches, of every group's rows in
+        // one read each. The `+` scans the matches once instead of probing
+        // the search index once per row.
+        let chunksByRowID = try permittedChunks(searchRowIDs: rowIDs, sourceBindings: sourceBindings)
+        var columnsByRowID: [Int: LexicalColumnMatches]?
+        if connection.hasLexicalRankFunction {
+            var columns: [Int: LexicalColumnMatches] = [:]
+            for row in try connection.rows(
+                """
+                SELECT rowid AS search_rowid, \(LexicalRankFunction.columnsExpression) AS lexical_columns
+                FROM chunks_fts
+                WHERE chunks_fts MATCH ? AND +rowid IN (\(Array(repeating: "?", count: rowIDs.count).joined(separator: ",")))
+                """,
+                [.text(expression)] + rowIDs.map(SQLiteValue.integer)
+            ) {
+                columns[try row.integer("search_rowid")] = LexicalRankFunction.columnMatches(
+                    packed: try row.integer("lexical_columns")
+                )
+            }
+            columnsByRowID = columns
         }
         var result: [String: [LexicalChunkMatch]] = [:]
         for (name, rows) in rowsByGroup {
-            let ranked = Array(rows.sorted { $0.score != $1.score ? $0.score > $1.score : $0.rowID < $1.rowID }.prefix(limit))
-            let bindings = (groups[name] ?? []).sorted { $0.uuidString < $1.uuidString }.map { SQLiteValue.text($0.uuidString) }
-            let chunksByRowID = try permittedChunks(searchRowIDs: ranked.map(\.rowID), sourceBindings: bindings)
+            let ranked = rows.sorted { $0.score != $1.score ? $0.score > $1.score : $0.rowID < $1.rowID }
             result[name] = try lexicalMatches(
                 ranked: ranked,
                 chunksByRowID: chunksByRowID,
                 expression: expression,
                 termCount: terms.count,
                 requiringAllTerms: requiringAllTerms,
-                limit: limit
+                limit: limit,
+                columnsByRowID: columnsByRowID
             )
         }
         return result
@@ -1245,14 +1358,16 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
     }
 
     /// Keyword matches of ranked search rows whose chunks were loaded (and
-    /// so permitted), best first, with each kept row's column matches.
+    /// so permitted), best first, with each kept row's column matches
+    /// (read here unless `knownColumns` holds them).
     private func lexicalMatches(
         ranked: [(rowID: Int, score: Double)],
         chunksByRowID: [Int: StoredChunk],
         expression: String,
         termCount: Int,
         requiringAllTerms: Bool,
-        limit: Int
+        limit: Int,
+        columnsByRowID knownColumns: [Int: LexicalColumnMatches]? = nil
     ) throws -> [LexicalChunkMatch] {
         var kept = Array(ranked.filter { chunksByRowID[$0.rowID] != nil }.prefix(limit))
         guard !kept.isEmpty else { return [] }
@@ -1276,8 +1391,8 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
                 : (tieOrder[first.rowID] ?? []).lexicographicallyPrecedes(tieOrder[second.rowID] ?? [])
         }
 
-        var columnsByRowID: [Int: LexicalColumnMatches] = [:]
-        if connection.hasLexicalRankFunction {
+        var columnsByRowID: [Int: LexicalColumnMatches] = knownColumns ?? [:]
+        if knownColumns == nil, connection.hasLexicalRankFunction {
             for row in try connection.rows(
                 """
                 SELECT rowid AS search_rowid, \(LexicalRankFunction.columnsExpression) AS lexical_columns

@@ -159,11 +159,71 @@ struct FederatedRetrievalTests {
                 #expect(fromPass.map(\.matchedAllTerms) == restricted.map(\.matchedAllTerms), "\(query) / \(kind)")
             }
         }
+        // A group of several sources is ranked as one restricted search of
+        // them all, whether few rows match (tied to their chunks one by one)
+        // or many (filtered by the groups' resolved rows).
+        let mixed: [String: Set<UUID>] = [
+            "bulk": [corpus.mail.id, corpus.folder.id], "small": [corpus.notes.id, corpus.reminders.id],
+        ]
+        for query in ["quarterly budget review moved", "budget review", "room thursday budget", "accountant spreadsheet"] {
+            let grouped = try await corpus.database.searchLexicalChunks(matching: query, limit: 16, groups: mixed)
+            for (name, sourceIDs) in mixed {
+                let restricted = try await corpus.database.searchLexicalChunks(matching: query, limit: 16, sourceIDs: sourceIDs)
+                #expect((grouped[name] ?? []).map(\.chunk.id) == restricted.map(\.chunk.id), "\(query) / \(name)")
+                #expect((grouped[name] ?? []).map(\.bm25) == restricted.map(\.bm25), "\(query) / \(name)")
+                #expect((grouped[name] ?? []).map(\.columns) == restricted.map(\.columns), "\(query) / \(name)")
+            }
+        }
         // A source outside every group is never ranked.
         let notesOnly = try await corpus.database.searchLexicalChunks(
             matching: "budget review", limit: 16, groups: ["appleNotes": [corpus.notes.id]]
         )
         #expect(notesOnly.values.flatMap { $0 }.allSatisfy { $0.chunk.sourceID == corpus.notes.id })
+    }
+
+    @Test("Kinds get keyword lists smallest first, only while together they hold at most a quarter of the scope")
+    func keywordKindsAreBoundedTogether() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("notchbrain-federated-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let database = try NotchBrainDatabase(url: directory.appendingPathComponent("retrieval.sqlite"))
+        // No kind but the folder holds more than 10% of the chunks, but the
+        // six small kinds together hold half of them.
+        let shape: [(SourceConnectorKind, Int)] = [
+            (.folder, 50), (.browserProfile, 5), (.appleNotes, 9), (.calendar, 9),
+            (.contacts, 9), (.messages, 9), (.reminders, 9),
+        ]
+        var sourceOfKind: [String: UUID] = [:]
+        for (kind, count) in shape {
+            let source = StoredSource(kind: kind.rawValue, displayName: kind.rawValue)
+            try await database.save(source: source)
+            try await database.replaceSourceDocuments(sourceID: source.id, documents: (0..<count).map { index in
+                StoredDocument(
+                    sourceID: source.id, externalID: "\(kind.rawValue)-\(index)", title: "Item \(index)",
+                    text: "Item \(index) of \(kind.rawValue).", sourceLabel: kind.rawValue
+                )
+            })
+            sourceOfKind[kind.rawValue] = source.id
+        }
+
+        let federation = await HybridEvidenceRetriever(database: database).federationScope(in: nil)
+        #expect(Set(federation.kindOfSource.values) == Set(shape.map(\.0.rawValue)))
+        // 5 + 9 + 9 = 23 of 100 chunks; one more kind would make 32.
+        #expect(Set(federation.keywordKinds.keys) == ["browserProfile", "appleNotes", "calendar"])
+        #expect(federation.keywordKinds["appleNotes"] == [sourceOfKind["appleNotes"]!])
+
+        let unbounded = await HybridEvidenceRetriever(
+            database: database, configuration: .init(federatedKeywordTotalShare: 1)
+        ).federationScope(in: nil)
+        #expect(Set(unbounded.keywordKinds.keys) == Set(shape.dropFirst().map(\.0.rawValue)))
+
+        // The shares are of the scope: without the folder, only the browser
+        // history (5 of 50) is at most 10% of what is left.
+        let withoutFolder = Set(sourceOfKind.filter { $0.key != "folder" }.values)
+        let scoped = await HybridEvidenceRetriever(database: database).federationScope(in: withoutFolder)
+        #expect(Set(scoped.keywordKinds.keys) == ["browserProfile"])
+        #expect(scoped.kindOfSource.count == 6)
     }
 
     @Test("Per-kind vector lists from one pass equal a restricted vector search of each kind")

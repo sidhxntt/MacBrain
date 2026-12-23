@@ -678,6 +678,12 @@ actor EmbeddingVectorIndex {
         group: String?,
         of bestByGroup: inout [String: TopMatches]
     ) {
+        // The group's matches are taken out while the segment is scored, so
+        // they are changed in place.
+        var groupMatches = group.flatMap { bestByGroup.removeValue(forKey: $0) }
+        defer {
+            if let group, let groupMatches { bestByGroup[group] = groupMatches }
+        }
         var rowOffset = 0
         for block in segment.blocks where !block.chunkIDs.isEmpty {
             if scratch.count < block.halves.count {
@@ -703,9 +709,10 @@ actor EmbeddingVectorIndex {
             let scores = scratch.withUnsafeBufferPointer { floats in
                 TopMatches.cosines(vectors: floats.baseAddress!, rowCount: block.chunkIDs.count, query: query)
             }
-            best.consider(scores, chunkIDs: block.chunkIDs, sourceID: sourceID, order: (rank, rowOffset))
-            if let group, bestByGroup[group] != nil {
-                bestByGroup[group]?.consider(scores, chunkIDs: block.chunkIDs, sourceID: sourceID, order: (rank, rowOffset))
+            if groupMatches != nil {
+                TopMatches.consider(scores, chunkIDs: block.chunkIDs, sourceID: sourceID, order: (rank, rowOffset), into: &best, and: &groupMatches!)
+            } else {
+                best.consider(scores, chunkIDs: block.chunkIDs, sourceID: sourceID, order: (rank, rowOffset))
             }
             rowOffset += block.chunkIDs.count
         }
@@ -788,6 +795,45 @@ private struct TopMatches {
                 }
             }
         }
+    }
+
+    /// Offers a block's scores to `best` and to `group` in one pass over
+    /// the rows, as `consider` offers them to each: a row below both
+    /// current worst kept scores is rejected with one comparison.
+    static func consider(
+        _ scores: [Float],
+        chunkIDs: [UUID],
+        sourceID: UUID,
+        order: (source: Int, firstRow: Int),
+        into best: inout TopMatches,
+        and group: inout TopMatches
+    ) {
+        let rowCount = min(chunkIDs.count, scores.count)
+        guard rowCount > 0 else { return }
+        scores.withUnsafeBufferPointer { scores in
+            var bestThreshold = best.threshold
+            var groupThreshold = group.threshold
+            var threshold = min(bestThreshold, groupThreshold)
+            for row in 0..<rowCount where scores[row] >= threshold {
+                let hit = VectorSearchHit(chunkID: chunkIDs[row], sourceID: sourceID, cosineSimilarity: scores[row])
+                let rowOrder = (order.source, order.firstRow + row)
+                if scores[row] >= bestThreshold {
+                    best.insert(hit, order: rowOrder)
+                    bestThreshold = best.threshold
+                }
+                if scores[row] >= groupThreshold {
+                    group.insert(hit, order: rowOrder)
+                    groupThreshold = group.threshold
+                }
+                threshold = min(bestThreshold, groupThreshold)
+            }
+        }
+    }
+
+    /// The worst kept score once `limit` are kept; until then every score
+    /// is kept.
+    private var threshold: Float {
+        hits.count == limit ? hits[limit - 1].cosineSimilarity : -Float.infinity
     }
 
     func sorted() -> [VectorSearchHit] {

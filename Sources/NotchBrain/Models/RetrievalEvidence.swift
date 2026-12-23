@@ -396,6 +396,12 @@ struct RetrievalConfiguration: Sendable, Equatable {
     /// keyword list, and ranking it again on its own would cost as much as
     /// the global search and only count its chunks twice.
     var federatedKeywordKindShare: Double
+    /// Kinds get their own keyword lists smallest first, only while their
+    /// chunks together hold at most this share of the scope. The pass that
+    /// ranks them scores every match in those kinds, so this bounds its
+    /// cost even when no kind dominates and every kind is under
+    /// `federatedKeywordKindShare`.
+    var federatedKeywordTotalShare: Double
 
     /// Chunks one document may contribute by default.
     static let standardMaximumEvidencePerDocument = 2
@@ -422,7 +428,8 @@ struct RetrievalConfiguration: Sendable, Equatable {
         nearDuplicateContainment: Double = 0.8,
         graphExpansionEnabled: Bool = false,
         federatedRetrievalEnabled: Bool = true,
-        federatedKeywordKindShare: Double = 0.10
+        federatedKeywordKindShare: Double = 0.10,
+        federatedKeywordTotalShare: Double = 0.25
     ) {
         self.candidateLimit = candidateLimit
         self.contextCharacterBudget = contextCharacterBudget
@@ -438,6 +445,7 @@ struct RetrievalConfiguration: Sendable, Equatable {
         self.graphExpansionEnabled = graphExpansionEnabled
         self.federatedRetrievalEnabled = federatedRetrievalEnabled
         self.federatedKeywordKindShare = federatedKeywordKindShare
+        self.federatedKeywordTotalShare = federatedKeywordTotalShare
     }
 
     static let standard = RetrievalConfiguration()

@@ -604,7 +604,7 @@ final class EvalScoringTests: XCTestCase {
             "id", "category", "connector", "route", "terminal", "candidateCount", "evidenceCount",
             "latencyMs", "expectedRank", "hitAt6", "hitAt16", "evidenceHit", "citationHit",
             "factsMatched", "leaked", "fallback", "answerCorrect", "answerCorrectModel",
-            "semanticSearch", "semantic", "gate", "citationSupport",
+            "semanticSearch", "semantic", "gate", "citationSupport", "derivedExpectation",
         ]
 
         XCTAssertEqual(questions.map { Set($0.keys) }, [expectedKeys, expectedKeys])

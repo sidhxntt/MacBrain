@@ -59,7 +59,7 @@ struct RealDataEvalRunner {
     let provider: any InferenceProvider
 
     func run() async throws -> RealDataEvalResult {
-        let plan = try loadPlan()
+        let questions = try loadQuestions()
         try checkDataDirectory()
 
         let cache = preparedCache()
@@ -97,6 +97,20 @@ struct RealDataEvalRunner {
             cache: cache,
             reusesCache: reusesCache
         )
+
+        // Counts and newest or oldest items are read from the copy the
+        // questions run on, after preparation, so they hold for this index.
+        let derived = try await EvalExpectationDeriver.resolve(
+            questions,
+            repository: repository,
+            databaseURL: databaseURL
+        )
+        let plan = EvalQuestionPlan(questions: derived.questions, underivable: derived.underivable)
+        guard plan.runnableCount > 0 else {
+            throw RealDataEvalSkip(
+                description: "No question could be run (\(plan.skipped.count) skipped)."
+            )
+        }
 
         let chatModel = configuration.chatModel
         let embeddingModel = configuration.embeddingModel
@@ -149,22 +163,23 @@ struct RealDataEvalRunner {
         return try write(report)
     }
 
-    private func loadPlan() throws -> EvalQuestionPlan {
+    /// The questions file, once it is known to hold a runnable entry. The
+    /// plan is built again after `derive` expectations are computed.
+    private func loadQuestions() throws -> [EvalQuestion] {
         let path = configuration.questionsFile.path
         guard FileManager.default.fileExists(atPath: path) else {
             throw RealDataEvalSkip(
                 description: "No questions file at \(path). See eval/README.md to create one."
             )
         }
-        let plan = EvalQuestionPlan(
-            questions: try EvalQuestionPlan.decode(Data(contentsOf: configuration.questionsFile))
-        )
+        let questions = try EvalQuestionPlan.decode(Data(contentsOf: configuration.questionsFile))
+        let plan = EvalQuestionPlan(questions: questions)
         guard plan.runnableCount > 0 else {
             throw RealDataEvalSkip(
                 description: "The questions file has no filled entries (\(plan.skipped.count) skipped). Replace the TODO fields first."
             )
         }
-        return plan
+        return questions
     }
 
     private func checkDataDirectory() throws {

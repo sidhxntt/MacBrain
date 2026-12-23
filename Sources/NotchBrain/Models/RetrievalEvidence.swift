@@ -402,6 +402,15 @@ struct RetrievalConfiguration: Sendable, Equatable {
     /// cost even when no kind dominates and every kind is under
     /// `federatedKeywordKindShare`.
     var federatedKeywordTotalShare: Double
+    /// Source kinds (`StoredSource.kind`) whose chunks count as bulk
+    /// (`SourceConnectorKind.holdsBulkArchive`).
+    var bulkSourceKinds: Set<String>
+    /// Share of the evidence slots bulk chunks keep while chunks of other
+    /// kinds that match the question in their own right
+    /// (`HybridEvidenceRetriever.isCompetitive`) are waiting for one: at 0.5,
+    /// 3 of 6. A slot no such chunk can take goes back to the next bulk
+    /// chunk, so a question answered by mail still gets every slot.
+    var bulkEvidenceShare: Double
 
     /// Chunks one document may contribute by default.
     static let standardMaximumEvidencePerDocument = 2
@@ -429,7 +438,9 @@ struct RetrievalConfiguration: Sendable, Equatable {
         graphExpansionEnabled: Bool = false,
         federatedRetrievalEnabled: Bool = true,
         federatedKeywordKindShare: Double = 0.10,
-        federatedKeywordTotalShare: Double = 0.25
+        federatedKeywordTotalShare: Double = 0.25,
+        bulkSourceKinds: Set<String> = Set(SourceConnectorKind.allCases.filter(\.holdsBulkArchive).map(\.rawValue)),
+        bulkEvidenceShare: Double = 0.5
     ) {
         self.candidateLimit = candidateLimit
         self.contextCharacterBudget = contextCharacterBudget
@@ -446,6 +457,8 @@ struct RetrievalConfiguration: Sendable, Equatable {
         self.federatedRetrievalEnabled = federatedRetrievalEnabled
         self.federatedKeywordKindShare = federatedKeywordKindShare
         self.federatedKeywordTotalShare = federatedKeywordTotalShare
+        self.bulkSourceKinds = bulkSourceKinds
+        self.bulkEvidenceShare = bulkEvidenceShare
     }
 
     static let standard = RetrievalConfiguration()

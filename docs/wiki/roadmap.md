@@ -15,7 +15,7 @@ Delivered on the `answer-accuracy` branch (plan: `docs/plans/2026-12-20-answer-a
 - Connectors: progress-based sync watchdog and backoff, calendar slicing, browser and Safari history with locked-database copies, full Mail bodies from `.emlx` including Trash, Messages `attributedBody`, folder size control.
 - Citation support check with one corrective retry, citation markers stripped from history, and a deterministic not-found reply that names the scope.
 
-Answer correct across batches on the same snapshot: baseline 28/55 (`BASELINE-7eab9bb`), follow-up fix 32/55 (`T2-c5d65a5`), prompt and budget fixes 36/55 (`T2T3-867f33b`), first integration 38/55 (`INTEG1-b8b3261`), prepared embeddings 39/55 (`INTEG2prep-1ee1f71`), typed queries 42/55 (`T10fix-38d25c3`), intent check 43/55 (`T8final-8c6a441`), final 43/55 (`FINALsnap-f56698e`, 4 answers now shown as excerpts by the citation support check). Leaks stayed at 0 in every merged batch. Full table: `docs/plans/2026-12-20-answer-accuracy-report.md`.
+Answer correct across batches on the same snapshot: baseline 28/55 (`BASELINE-7eab9bb`), follow-up fix 32/55 (`T2-c5d65a5`), prompt and budget fixes 36/55 (`T2T3-867f33b`), first integration 38/55 (`INTEG1-b8b3261`), prepared embeddings 39/55 (`INTEG2prep-1ee1f71`), typed queries 42/55 (`T10fix-38d25c3`), intent check 43/55 (`T8final-8c6a441`), final 43/55 (`FINALsnap-f56698e`, 4 answers now shown as excerpts by the citation support check). Leaks stayed at 0 in every merged batch. At full scale (`relaunch2-20261223`) the C5 merge scored 33/55 (`SCALEbase-b13e986`) and the final head 32/55 (`SCALEfix-4f55d4d`), within noise of each other. Full table: `docs/plans/2026-12-20-answer-accuracy-report.md`.
 
 ## MVP hardening work
 

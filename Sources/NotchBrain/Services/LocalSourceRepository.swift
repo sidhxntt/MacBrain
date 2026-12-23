@@ -1354,11 +1354,17 @@ actor LocalSourceRepository {
     /// (`RetrievalEvidence.ownDateKeys`),
     /// and a kind dated only by edits (notes) only when
     /// `includesEditDated`.
+    ///
+    /// - Parameter keepsEveryKind: Keep up to `limit` of every kind, newest
+    ///   first across kinds, instead of the `limit` newest overall: a
+    ///   question with a topic filters them by it, and on a full index the
+    ///   newest records of any week are Messages days and mail.
     func datedEvidence(
         in interval: DateInterval,
         limit: Int = PromptBudgetPolicy.standard.maximumEvidenceItems,
         sourceKinds: Set<SourceConnectorKind>? = nil,
-        includesEditDated: Bool = false
+        includesEditDated: Bool = false,
+        keepsEveryKind: Bool = false
     ) async -> EvidenceSearchResult {
         guard let database else { return .empty }
         var searched = Set<UUID>()
@@ -1378,16 +1384,31 @@ actor LocalSourceRepository {
             searched.formUnion(sourceIDs)
             chunkIDs += ids
         }
-        guard !chunkIDs.isEmpty,
-              let result = try? await HybridEvidenceRetriever(database: database).evidence(
-                  forChunkIDs: chunkIDs,
-                  sourceIDs: searched
-              ) else { return .empty }
-        // Newest first across kinds, then the budget.
+        guard !chunkIDs.isEmpty else { return .empty }
+        let retriever = HybridEvidenceRetriever(database: database)
+        let result: EvidenceSearchResult
+        if keepsEveryKind {
+            // One lookup reads at most `candidateLimit` chunks: in batches,
+            // so the kinds listed last are read too.
+            var loaded = [RetrievalEvidence]()
+            var start = 0
+            while start < chunkIDs.count {
+                let batch = Array(chunkIDs[start..<min(chunkIDs.count, start + RetrievalConfiguration.standard.candidateLimit)])
+                start += batch.count
+                guard let part = try? await retriever.evidence(forChunkIDs: batch, sourceIDs: searched) else { continue }
+                loaded += part.evidence
+            }
+            result = EvidenceSearchResult(evidence: loaded, isLowConfidence: loaded.isEmpty)
+        } else {
+            guard let all = try? await retriever.evidence(forChunkIDs: chunkIDs, sourceIDs: searched) else { return .empty }
+            result = all
+        }
+        // Newest first across kinds, then the budget (per kind only when
+        // `keepsEveryKind`).
         let sorted = result.evidence.enumerated().sorted { lhs, rhs in
             let left = lhs.element.documentDate ?? .distantPast, right = rhs.element.documentDate ?? .distantPast
             return left != right ? left > right : lhs.offset < rhs.offset
-        }.map(\.element).prefix(limit)
+        }.map(\.element).prefix(keepsEveryKind ? chunkIDs.count : limit)
         return result.replacing(evidence: sorted.enumerated().map { index, item in item.withCitationID("S\(index + 1)") })
     }
 

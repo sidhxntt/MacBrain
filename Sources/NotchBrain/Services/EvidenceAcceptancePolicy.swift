@@ -645,6 +645,94 @@ struct EvidenceAcceptancePolicy: Sendable {
         return accepted.replacing(evidence: ordered.enumerated().map { index, item in item.withCitationID("S\(index + 1)") })
     }
 
+    // MARK: Dated records against accepted evidence (scale fix RC2)
+
+    /// Records of one kind a question with a topic may put ahead of other
+    /// accepted evidence for its dates. Every Messages day and every mail
+    /// carries a date, so on a full index the records of a week are mostly
+    /// day transcripts and mail: uncapped, they took every slot from the
+    /// reminder the question asked about.
+    static let maximumPromotedDatedPerKind = 2
+
+    /// Accepted candidates at these fused ranks are never pushed out of the
+    /// evidence by a record put in front of them for its date.
+    static let protectedFusedRanks = 3
+
+    /// Dated records put ahead of the protected candidates: half the
+    /// evidence budget, so those candidates stay inside it.
+    static let maximumDatedAheadOfProtected = PromptBudgetPolicy.standard.maximumEvidenceItems / 2
+
+    /// The date is the whole question ("What did we discuss on 3 March?",
+    /// "my messages yesterday"): it names no topic besides its dates, the
+    /// words that ask for a record and the names of sources. Such a question
+    /// reads every record of its dates, first.
+    func isWholeDateQuestion(_ prompt: String) -> Bool {
+        let form = QuestionForm(prompt)
+        let sourceStems = Set(FollowUpResolver.sourceWords.map(Self.stem))
+        return topicWords(of: form).subtracting(sourceStems).isEmpty
+    }
+
+    /// Whether `item` matches the question's topic in its own right: it
+    /// shares a content word with it, or vector search found it at the
+    /// semantic candidate floor.
+    private func holdsTopic(
+        _ item: RetrievalEvidence,
+        topic: Set<String>,
+        configuration: RetrievalConfiguration = .standard
+    ) -> Bool {
+        if !distinctiveWords(in: Self.text(of: item)).isDisjoint(with: topic) { return true }
+        return (item.signals.cosineSimilarity ?? -1) >= configuration.semanticCandidateFloor
+    }
+
+    /// Of `items` (dated inside the question's range), those a question
+    /// with a topic may put ahead of other accepted evidence, in order: each
+    /// holds the topic (`holdsTopic`), at most
+    /// `maximumPromotedDatedPerKind` of one kind. For a question that is
+    /// only its date, every item, unchanged.
+    func promotableDated(_ items: [RetrievalEvidence], prompt: String) -> [RetrievalEvidence] {
+        guard !isWholeDateQuestion(prompt) else { return items }
+        let topic = topicWords(of: QuestionForm(prompt))
+        var perKind = [String: Int]()
+        return items.filter { item in
+            guard holdsTopic(item, topic: topic) else { return false }
+            let count = perKind[item.sourceType, default: 0]
+            guard count < Self.maximumPromotedDatedPerKind else { return false }
+            perKind[item.sourceType] = count + 1
+            return true
+        }
+    }
+
+    /// The dated records fetched for a question whose accepted evidence
+    /// holds none of its dates, as they may go in front of that evidence
+    /// (`insertingDated`): those that hold the topic (`keepingDated`), at
+    /// most `maximumPromotedDatedPerKind` of one kind unless the date is the
+    /// whole question.
+    func datedForInsertion(
+        _ candidates: EvidenceSearchResult,
+        in range: DatePhraseRange,
+        prompt: String
+    ) -> EvidenceSearchResult {
+        let dated = keepingDated(candidates, in: range, prompt: prompt)
+        guard !isWholeDateQuestion(prompt) else { return dated }
+        let kept = promotableDated(dated.evidence, prompt: prompt)
+        guard kept.count != dated.evidence.count else { return dated }
+        return dated.replacing(evidence: kept.enumerated().map { index, item in item.withCitationID("S\(index + 1)") })
+    }
+
+    /// `promoted` ahead of `protected` (at most
+    /// `maximumDatedAheadOfProtected` of them), then `protected`, then the
+    /// rest of `promoted`, then `rest`, each chunk once.
+    private static func ordering(
+        promoted: [RetrievalEvidence],
+        protected: [RetrievalEvidence],
+        rest: [[RetrievalEvidence]]
+    ) -> [RetrievalEvidence] {
+        let ahead = promoted.prefix(maximumDatedAheadOfProtected)
+        let groups = [Array(ahead), protected, Array(promoted.dropFirst(ahead.count))] + rest
+        var seen = Set<UUID>()
+        return groups.joined().filter { seen.insert($0.chunkID).inserted }
+    }
+
     private func isInRange(_ item: RetrievalEvidence, _ range: DatePhraseRange, form: QuestionForm) -> Bool {
         guard !item.isEditDated || Self.namesEditDatedRecords(form) else { return false }
         return item.documentDate.map(range.contains) ?? false
@@ -662,6 +750,15 @@ struct EvidenceAcceptancePolicy: Sendable {
     /// what meaning found dated in it holding the topic, then the other
     /// accepted chunks, then, when `keepsMeaningFound` (a scoped or
     /// personal question), everything else meaning found.
+    ///
+    /// Unless the date is the whole question (`isWholeDateQuestion`), the
+    /// dated chunks put first must hold the topic or have been found by
+    /// meaning (`promotableDated`), at most two of a kind, and at most
+    /// `maximumDatedAheadOfProtected` go ahead of the hybrid search's top
+    /// `protectedFusedRanks` candidates that are kept: the reminder the
+    /// fused ranking put second is not pushed out by six Messages days of
+    /// the same week. Then come the accepted chunks, then what meaning found
+    /// (dated or, when `keepsMeaningFound`, all of it).
     func enrichingWithinDates(
         _ hybrid: EvidenceSearchResult,
         accepted: EvidenceSearchResult,
@@ -674,14 +771,33 @@ struct EvidenceAcceptancePolicy: Sendable {
         // The hybrid copy of a chunk carries its meaning scores.
         let acceptedItems = accepted.evidence.map { ranked[$0.chunkID] ?? $0 }
         let datedFound = keepingDated(hybrid, in: range, prompt: prompt).evidence.compactMap { ranked[$0.chunkID] }
-        let groups = [
-            acceptedItems.filter { isInRange($0, range, form: form) },
-            datedFound,
-            acceptedItems,
-            keepsMeaningFound ? hybrid.evidence : [],
-        ]
-        var seen = Set<UUID>()
-        let ordered = groups.joined().filter { seen.insert($0.chunkID).inserted }
+        let ordered: [RetrievalEvidence]
+        if isWholeDateQuestion(prompt) {
+            let groups = [
+                acceptedItems.filter { isInRange($0, range, form: form) },
+                datedFound,
+                acceptedItems,
+                keepsMeaningFound ? hybrid.evidence : [],
+            ]
+            var seen = Set<UUID>()
+            ordered = groups.joined().filter { seen.insert($0.chunkID).inserted }
+        } else {
+            // A question with a topic: only dated records that hold it go
+            // first, a few of each kind, and the accepted candidates of the
+            // fused top ranks stay inside the evidence. The dated records
+            // over the cap keep their own rank, behind the accepted chunks.
+            let promoted = promotableDated(
+                acceptedItems.filter { isInRange($0, range, form: form) } + datedFound,
+                prompt: prompt
+            )
+            let eligible = Set((acceptedItems + datedFound + (keepsMeaningFound ? hybrid.evidence : [])).map(\.chunkID))
+            let protected = hybrid.evidence.prefix(Self.protectedFusedRanks).filter { eligible.contains($0.chunkID) }
+            ordered = Self.ordering(
+                promoted: promoted,
+                protected: Array(protected),
+                rest: [acceptedItems, keepsMeaningFound ? hybrid.evidence : datedFound]
+            )
+        }
         guard ordered.map(\.chunkID) != hybrid.evidence.map(\.chunkID) else { return hybrid }
         return hybrid.replacing(evidence: ordered.enumerated().map { index, item in item.withCitationID("S\(index + 1)") })
     }
@@ -691,12 +807,28 @@ struct EvidenceAcceptancePolicy: Sendable {
     /// order, then the rest. Keyword evidence the gate accepted is never
     /// dropped for a date ("When is the priority reminder due this week?"
     /// stays on the reminder it names, whatever its date).
+    ///
+    /// Unless the date is the whole question, only candidates that hold its
+    /// topic go first, at most two of a kind and at most
+    /// `maximumDatedAheadOfProtected` ahead of the top
+    /// `protectedFusedRanks` candidates (`enrichingWithinDates`).
     func puttingDatedFirst(_ result: EvidenceSearchResult, in range: DatePhraseRange, prompt: String) -> EvidenceSearchResult {
         let form = QuestionForm(prompt)
         let inRange = result.evidence.filter { isInRange($0, range, form: form) }
-        guard !inRange.isEmpty, inRange.count != result.evidence.count else { return result }
-        let ids = Set(inRange.map(\.chunkID))
-        let ordered = inRange + result.evidence.filter { !ids.contains($0.chunkID) }
+        guard !inRange.isEmpty, inRange.count != result.evidence.count || !isWholeDateQuestion(prompt) else { return result }
+        let ordered: [RetrievalEvidence]
+        if isWholeDateQuestion(prompt) {
+            let ids = Set(inRange.map(\.chunkID))
+            ordered = inRange + result.evidence.filter { !ids.contains($0.chunkID) }
+        } else {
+            // A question with a topic: only dated candidates that hold it go
+            // first, a few of each kind, never past the top-ranked ones.
+            ordered = Self.ordering(
+                promoted: promotableDated(inRange, prompt: prompt),
+                protected: Array(result.evidence.prefix(Self.protectedFusedRanks)),
+                rest: [result.evidence]
+            )
+        }
         guard ordered.map(\.chunkID) != result.evidence.map(\.chunkID) else { return result }
         return result.replacing(evidence: ordered.enumerated().map { index, item in item.withCitationID("S\(index + 1)") })
     }

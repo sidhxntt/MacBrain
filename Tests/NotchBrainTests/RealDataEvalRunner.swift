@@ -68,12 +68,18 @@ struct RealDataEvalRunner {
         let workDirectory = try EvalWorkDirectory.create(in: configuration.workRoot)
         defer { try? FileManager.default.removeItem(at: workDirectory) }
         let reusesCache = cache?.isUsable == true
+        let seed = reusesCache ? nil : cache?.seed(snapshotName: configuration.dataDirectory.lastPathComponent)
         if let cache, reusesCache {
             configuration.log("prepare: starting from prepared cache \(cache.key.digest)")
             if let state = cache.manifest?.state, !state.complete {
                 configuration.log("prepare: prepared cache \(cache.key.digest) \(state.incompleteLine)")
             }
             try copyDataDirectory(from: cache.directory, to: workDirectory)
+        } else if let seed {
+            // Only the chunker versions differ: rechunk re-splits the kinds
+            // whose rules changed, and embed fills in their new chunks.
+            configuration.log("prepare: starting from prepared cache \(seed.digest) made under another chunker version")
+            try copyDataDirectory(from: seed.directory, to: workDirectory)
         } else {
             try copyDataDirectory(from: configuration.dataDirectory, to: workDirectory)
         }
@@ -95,7 +101,8 @@ struct RealDataEvalRunner {
             databaseURL: databaseURL,
             workDirectory: workDirectory,
             cache: cache,
-            reusesCache: reusesCache
+            reusesCache: reusesCache,
+            seededFrom: seed?.digest
         )
 
         // Counts and newest or oldest items are read from the copy the
@@ -260,7 +267,8 @@ struct RealDataEvalRunner {
         databaseURL: URL,
         workDirectory: URL,
         cache: EvalPreparedCache?,
-        reusesCache: Bool
+        reusesCache: Bool,
+        seededFrom: String? = nil
     ) async throws -> EvalPreparationReport {
         let options = configuration.preparation
         let identifier = EmbeddingIndex.currentIdentifier(embeddingModel: configuration.embeddingModel)
@@ -268,6 +276,7 @@ struct RealDataEvalRunner {
         report.steps = options.steps
         report.cacheKey = cache?.key.digest
         report.cacheReused = reusesCache
+        report.cacheSeededFrom = seededFrom
         if reusesCache {
             report.reusedCache = cache?.manifest?.state
         }

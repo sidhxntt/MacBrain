@@ -559,13 +559,24 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
     }
 
     /// How many documents of a source were split by another `DocumentChunker`
-    /// version. Answered from `documents_chunker_version_index` alone.
+    /// version than the one for its kind. Answered from
+    /// `documents_chunker_version_index` alone.
     func outdatedChunkDocumentCount(sourceID: UUID) throws -> Int {
         try ensureMigrated()
         return try connection.integer(
             "SELECT COUNT(*) FROM documents WHERE source_id = ?1 AND (chunker_version < ?2 OR chunker_version > ?2)",
-            [.text(sourceID.uuidString), .integer(DocumentChunker.version)]
+            [.text(sourceID.uuidString), .integer(try chunker(forSourceID: sourceID).version)]
         )
+    }
+
+    /// How documents of a source are split: by the rules for its kind.
+    /// A source without a row (none can hold documents) gets the general rules.
+    private func chunker(forSourceID sourceID: UUID) throws -> DocumentChunker {
+        let kind = try connection.row(
+            "SELECT kind FROM sources WHERE id = ?",
+            [.text(sourceID.uuidString)]
+        ).map { try $0.text("kind") } ?? ""
+        return DocumentChunker.forSource(kind: kind)
     }
 
     func source(id: UUID) throws -> StoredSource? {
@@ -636,16 +647,19 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
             }
             try connection.execute("DELETE FROM chunks WHERE document_id = ?", [.text(document.id.uuidString)])
 
+            // The caller split the document; it is stored as current for its
+            // kind, as every other write does.
+            let chunkerVersion = try chunker(forSourceID: document.sourceID).version
             try connection.execute(
                 """
                 INSERT INTO documents(id, source_id, external_id, title, text, source_label, content_hash, created_at, modified_at, is_deleted, metadata, chunker_version)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \(DocumentChunker.version))
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET source_id = excluded.source_id, external_id = excluded.external_id, title = excluded.title,
                     text = excluded.text, source_label = excluded.source_label, content_hash = excluded.content_hash,
                     created_at = excluded.created_at, modified_at = excluded.modified_at, is_deleted = excluded.is_deleted, metadata = excluded.metadata,
                     chunker_version = excluded.chunker_version
                 """,
-                document.bindings
+                document.bindings + [.integer(chunkerVersion)]
             )
             if failurePoint == .afterDocument { throw NotchBrainDatabaseError.injectedFailure }
 
@@ -700,6 +714,7 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
                     || existing.metadata != document.metadata
             }
 
+            let chunker = try chunker(forSourceID: sourceID)
             for document in changed {
                 if let existing = existingByExternalID[document.externalID] {
                     let chunkIDs = try connection.rows("SELECT id FROM chunks WHERE document_id = ?", [.text(existing.id)])
@@ -713,9 +728,9 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
 
                 try connection.execute(
                     Self.insertDocumentSQL,
-                    document.bindings
+                    document.bindings + [.integer(chunker.version)]
                 )
-                for chunk in DocumentChunker().chunks(for: document) {
+                for chunk in chunker.chunks(for: document) {
                     try connection.execute(
                         "INSERT INTO chunks(id, document_id, source_id, text, start_offset, end_offset, page_number, line_start, line_end, is_deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
                         chunk.bindings
@@ -2507,6 +2522,10 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
 
     private func insertSourceDocuments(_ documents: [StoredDocument]) throws {
         guard !documents.isEmpty else { return }
+        var chunkers: [UUID: DocumentChunker] = [:]
+        for sourceID in Set(documents.map(\.sourceID)) {
+            chunkers[sourceID] = try chunker(forSourceID: sourceID)
+        }
         try connection.withPreparedStatement(
             Self.insertDocumentSQL
         ) { insertDocument in
@@ -2515,8 +2534,9 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
             ) { insertChunk in
                 try connection.withPreparedStatement(Self.insertSearchRowSQL) { insertFTS in
                     for document in documents {
-                        try insertDocument(document.bindings)
-                        for chunk in DocumentChunker().chunks(for: document) {
+                        let chunker = chunkers[document.sourceID] ?? DocumentChunker()
+                        try insertDocument(document.bindings + [.integer(chunker.version)])
+                        for chunk in chunker.chunks(for: document) {
                             try insertChunk(chunk.bindings)
                             try insertFTS(Self.searchRowBindings(for: chunk, document: document))
                         }
@@ -2588,12 +2608,13 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
             )
         }
 
+        let chunker = try chunker(forSourceID: sourceID)
         for document in changed {
             try connection.execute(
                 Self.insertDocumentSQL,
-                document.bindings
+                document.bindings + [.integer(chunker.version)]
             )
-            for chunk in DocumentChunker().chunks(for: document) {
+            for chunk in chunker.chunks(for: document) {
                 try connection.execute(
                     "INSERT INTO chunks(id, document_id, source_id, text, start_offset, end_offset, page_number, line_start, line_end, is_deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
                     chunk.bindings
@@ -2610,12 +2631,21 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
     /// They stay searchable on their old chunks until their next sync commits.
     func sourceIDsWithOutdatedChunks() throws -> Set<UUID> {
         try ensureMigrated()
-        return Set(try connection.rows(
-            // Answered from `documents_chunker_version_index` alone, so launch
-            // never reads document bodies to find out nothing is outdated.
-            "SELECT DISTINCT source_id FROM documents WHERE chunker_version != ?",
-            [.integer(DocumentChunker.version)]
-        ).map { try $0.uuid("source_id") })
+        var outdated = Set<UUID>()
+        // Each kind has its own current version, so a change to how one kind
+        // is split re-chunks that kind alone. One probe of
+        // `documents_chunker_version_index` per source, so launch never reads
+        // document bodies to find out nothing is outdated.
+        for source in try connection.rows("SELECT id, kind FROM sources") {
+            let sourceID = try source.text("id")
+            let current = DocumentChunker.version(forSourceKind: try source.text("kind"))
+            let isOutdated = try connection.row(
+                "SELECT 1 AS outdated FROM documents WHERE source_id = ?1 AND (chunker_version < ?2 OR chunker_version > ?2) LIMIT 1",
+                [.text(sourceID), .integer(current)]
+            ) != nil
+            if isOutdated, let id = UUID(uuidString: sourceID) { outdated.insert(id) }
+        }
+        return outdated
     }
 
     /// Re-chunks the documents of one source that a commit left untouched but
@@ -2623,13 +2653,13 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
     /// transaction, before its verification, so the source moves from one
     /// verified generation to the next without a gap.
     private func rechunkOutdatedDocuments(sourceID: UUID) throws {
-        let chunker = DocumentChunker()
+        let chunker = try chunker(forSourceID: sourceID)
         var checkedCount = 0
         var replacedCount = 0
         defer {
             if checkedCount > 0 {
                 logger.notice(
-                    "Rechunk for chunker version \(DocumentChunker.version, privacy: .public): documents \(checkedCount, privacy: .public), replaced \(replacedCount, privacy: .public)"
+                    "Rechunk for chunker version \(chunker.version, privacy: .public): documents \(checkedCount, privacy: .public), replaced \(replacedCount, privacy: .public)"
                 )
             }
         }
@@ -2647,7 +2677,7 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
                 WHERE source_id = ?1 AND (chunker_version < ?2 OR chunker_version > ?2)
                 LIMIT 500
                 """,
-                [.text(sourceID.uuidString), .integer(DocumentChunker.version)]
+                [.text(sourceID.uuidString), .integer(chunker.version)]
             ).map { try $0.uuid("id") }
             guard !documentIDs.isEmpty else { return }
             for id in documentIDs {
@@ -2683,7 +2713,7 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
                 }
                 try connection.execute(
                     "UPDATE documents SET chunker_version = ? WHERE id = ?",
-                    [.integer(DocumentChunker.version)] + documentID
+                    [.integer(chunker.version)] + documentID
                 )
             }
         }
@@ -2774,7 +2804,9 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
         )
     }
 
-    private static let insertDocumentSQL = "INSERT INTO documents(id, source_id, external_id, title, text, source_label, content_hash, created_at, modified_at, is_deleted, metadata, chunker_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \(DocumentChunker.version))"
+    /// Bound with `StoredDocument.bindings` and then the chunker version the
+    /// document's chunks are split by.
+    private static let insertDocumentSQL = "INSERT INTO documents(id, source_id, external_id, title, text, source_label, content_hash, created_at, modified_at, is_deleted, metadata, chunker_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 
     fileprivate static let insertSearchRowSQL = "INSERT INTO chunks_fts(chunk_id, title, body, meta) VALUES (?, ?, ?, ?)"
 

@@ -206,14 +206,27 @@ With the cache on, the prepared copy is kept in
 `eval/snapshots/<data dir name>-prepared-<key>/` (`macbrain.sqlite`,
 `local-sources.json`, and `prepared.json` holding the key and the coverage it
 reached and the `embed` stop reason — counts only). The key is a short hash
-of the schema version, the `DocumentChunker` version, the embedding index
+of the schema version, the `DocumentChunker` versions (the general one and
+the Messages one, `DocumentChunker.messagesVersion`), the embedding index
 identifier (model, prefixes, dimensions, header, storage format), the steps,
 the data directory's standardized path, and the size and modification time of
 its files. A build that changes any of them, or a new snapshot in the same
 directory, gets a new key, so a stale prepared copy is never reused. A later
 run with the same key starts from the cache and only does what is left — an
 `embed` that ran out of budget continues where it stopped — and updates the
-cache. Reusing a copy that was incomplete prints `coverage incomplete (n%) —
+cache.
+
+When a build changes only how documents are split (a chunker version), a run
+with `rechunk` starts from the newest prepared copy of the same snapshot whose
+key differs only in its chunker versions, instead of from the snapshot
+(`prepare: starting from prepared cache <digest> made under another chunker
+version`). Each kind has its own current version, so `rechunk` re-splits only
+the kinds whose rules changed, keeps every chunk that splits as before
+together with its vector, and `embed` embeds only the new chunks. For the
+Messages message windows this re-chunks the Messages documents alone
+(`prepare rechunk: source 1/1 messages: …`) and re-embeds only their new
+windows; Mail, folders and the other kinds keep their chunks and vectors. The
+new copy is stored under the new key. Reusing a copy that was incomplete prints `coverage incomplete (n%) —
 stopReason <reason>` in the log and in the preparation section. When a new
 copy is stored, older `<name>-prepared-*` copies of the same snapshot name are
 removed, keeping the newest two.
@@ -316,7 +329,8 @@ The JSON also holds `summary` (overall and per connector), `categorySummary`,
 |---|---|
 | `steps` | The preparation steps that ran, `[]` for none. |
 | `cacheKey`, `cacheReused` | The prepared-cache key (`null` without the cache) and whether this run started from it. |
-| `schemaVersion`, `chunkerVersion`, `indexIdentifier` | The index format the copy was measured in. |
+| `cacheSeededFrom` | The digest of the prepared copy made under another chunker version that this run started from (see above); `null` otherwise. |
+| `schemaVersion`, `chunkerVersion`, `messagesChunkerVersion`, `indexIdentifier` | The index format the copy was measured in. |
 | `rechunk` | `sources`, `documents`, `chunksBefore`, `chunksAfter`, `skippedByStatusSources` (outdated sources neither ready nor failed); `null` when the step did not run. |
 | `embed` | `embeddedChunks` (this run), `elapsedSeconds`, `budgetSeconds`, `stopReason` (`complete`, `budget`, `stalled`, `identifierMismatch`); `null` when the step did not run. |
 | `coverage` | Per connector kind: `sources`, `embeddedChunks`, `liveChunks`, `setAsideChunks` (chunks the model could not embed), under `indexIdentifier`; `rebuiltByConnectorOnRelaunch` and `legacyShapeDocuments` (see the Mail and Messages limit above; `null` for other kinds). Counted on every run, prepared or not. |

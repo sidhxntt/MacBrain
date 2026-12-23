@@ -794,6 +794,33 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
         return documents
     }
 
+    /// The documents with these IDs, deleted or not, without their text:
+    /// title, dates and metadata for ranking decisions made before any
+    /// document is read whole.
+    func documentHeaders(ids: [UUID]) throws -> [UUID: StoredDocument] {
+        try ensureMigrated()
+        var documents: [UUID: StoredDocument] = [:]
+        let ids = Array(Set(ids))
+        let decoder = JSONDecoder()
+        var start = 0
+        while start < ids.count {
+            let batch = Array(ids[start..<min(start + Self.idBatchSize, ids.count)])
+            start += batch.count
+            for row in try connection.rows(
+                """
+                SELECT id, source_id, external_id, title, source_label, content_hash,
+                       created_at, modified_at, is_deleted, metadata
+                FROM documents WHERE id IN (\(Array(repeating: "?", count: batch.count).joined(separator: ",")))
+                """,
+                batch.map { .text($0.uuidString) }
+            ) {
+                let document = try StoredDocument(candidateRow: row, decoder: decoder)
+                documents[document.id] = document
+            }
+        }
+        return documents
+    }
+
     func documents(sourceID: UUID) throws -> [StoredDocument] {
         try ensureMigrated()
         return try connection.rows(

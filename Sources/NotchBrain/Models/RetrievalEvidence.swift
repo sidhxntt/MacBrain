@@ -411,6 +411,13 @@ struct RetrievalConfiguration: Sendable, Equatable {
     /// 3 of 6. A slot no such chunk can take goes back to the next bulk
     /// chunk, so a question answered by mail still gets every slot.
     var bulkEvidenceShare: Double
+    /// Slots one recurring bulk document may hold: documents of a bulk kind
+    /// that share a normalised title and sender (a weekly digest, a
+    /// notification mail sent a hundred times) count as one, and only this
+    /// many of their strongest raw matches, newest first among equals,
+    /// take a slot (`HybridEvidenceRetriever.collapsingRecurringDocuments`).
+    /// Documents without a sender (files, pages) are never collapsed.
+    var maximumEvidencePerRecurringTitle: Int
 
     /// Chunks one document may contribute by default.
     static let standardMaximumEvidencePerDocument = 2
@@ -440,7 +447,8 @@ struct RetrievalConfiguration: Sendable, Equatable {
         federatedKeywordKindShare: Double = 0.10,
         federatedKeywordTotalShare: Double = 0.25,
         bulkSourceKinds: Set<String> = Set(SourceConnectorKind.allCases.filter(\.holdsBulkArchive).map(\.rawValue)),
-        bulkEvidenceShare: Double = 0.5
+        bulkEvidenceShare: Double = 0.5,
+        maximumEvidencePerRecurringTitle: Int = 2
     ) {
         self.candidateLimit = candidateLimit
         self.contextCharacterBudget = contextCharacterBudget
@@ -459,6 +467,7 @@ struct RetrievalConfiguration: Sendable, Equatable {
         self.federatedKeywordTotalShare = federatedKeywordTotalShare
         self.bulkSourceKinds = bulkSourceKinds
         self.bulkEvidenceShare = bulkEvidenceShare
+        self.maximumEvidencePerRecurringTitle = maximumEvidencePerRecurringTitle
     }
 
     static let standard = RetrievalConfiguration()

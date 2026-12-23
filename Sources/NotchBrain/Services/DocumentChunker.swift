@@ -5,18 +5,69 @@ import Foundation
 /// headings and top-level code blocks first, then blank-line paragraphs, then
 /// sentences or lines. A chunk never exceeds `maximumUTF16Length`. Neighbouring
 /// chunks overlap only when one paragraph had to be split.
+///
+/// Messages day transcripts are the one exception (`Layout.messageWindows`):
+/// they are cut into windows of a few consecutive messages, so one message is
+/// not drowned out by the rest of its day in a vector or a keyword score.
 struct DocumentChunker: Sendable {
     /// Identifies the boundary rules. Bump it whenever unchanged text could be
     /// split differently: documents stored with another version are re-chunked
     /// inside their source's next verified commit.
     static let version = 2
 
+    /// Identifies the message-window rules. Bump it whenever a Messages
+    /// transcript could be windowed differently; only Messages documents are
+    /// then re-chunked (and their changed chunks re-embedded).
+    static let messageWindowRevision = 1
+
+    /// The version Messages documents are stored with. It moves with
+    /// `version` too, because an oversized message, and a Messages document
+    /// that is not a transcript, are split by the general rules.
+    static var messagesVersion: Int { version * 100 + messageWindowRevision }
+
+    /// The version a document of a source of `sourceKind` (`sources.kind`) is
+    /// split by. A stored document with any other value is outdated.
+    static func version(forSourceKind sourceKind: String) -> Int {
+        sourceKind == SourceConnectorKind.messages.rawValue ? messagesVersion : version
+    }
+
+    /// The chunker for documents of a source of `sourceKind`.
+    static func forSource(kind sourceKind: String) -> DocumentChunker {
+        sourceKind == SourceConnectorKind.messages.rawValue
+            ? DocumentChunker(layout: .messageWindows(maximumUTF16Length: messageWindowUTF16Length))
+            : DocumentChunker()
+    }
+
+    /// About how much of a conversation one Messages chunk holds, not counting
+    /// the transcript's header lines, which stay with its first window.
+    static let messageWindowUTF16Length = 400
+
+    enum Layout: Equatable, Sendable {
+        /// Headings, code blocks, paragraphs, sentences.
+        case structural
+        /// Consecutive whole messages of a Messages transcript, up to
+        /// `maximumUTF16Length` per window, each window repeating the last
+        /// message of the one before it.
+        case messageWindows(maximumUTF16Length: Int)
+    }
+
     let maximumUTF16Length: Int
     let overlapUTF16Length: Int
+    let layout: Layout
 
-    init(maximumUTF16Length: Int = 1_200, overlapUTF16Length: Int = 160) {
+    init(maximumUTF16Length: Int = 1_200, overlapUTF16Length: Int = 160, layout: Layout = .structural) {
         self.maximumUTF16Length = max(1, maximumUTF16Length)
         self.overlapUTF16Length = min(max(0, overlapUTF16Length), max(0, maximumUTF16Length - 1))
+        if case .messageWindows(let window) = layout {
+            self.layout = .messageWindows(maximumUTF16Length: max(1, window))
+        } else {
+            self.layout = layout
+        }
+    }
+
+    /// The version this chunker's output is stored with.
+    var version: Int {
+        layout == .structural ? Self.version : Self.messagesVersion
     }
 
     func chunks(for document: StoredDocument) -> [StoredChunk] {
@@ -35,9 +86,15 @@ struct DocumentChunker: Sendable {
 
         // A document that fits is kept whole and untrimmed, which also keeps
         // the chunk ID it had under the fixed-window chunker.
-        let ranges = length <= maximumUTF16Length
-            ? [0..<length]
-            : splitRanges(in: utf16, isStructuredText: Self.isStructuredText(document))
+        let ranges: [Range<Int>]
+        if case .messageWindows(let window) = layout,
+           let windows = messageWindowRanges(in: utf16, window: window) {
+            ranges = windows
+        } else {
+            ranges = length <= maximumUTF16Length
+                ? [0..<length]
+                : splitRanges(in: utf16, isStructuredText: Self.isStructuredText(document))
+        }
 
         let pageNumber = document.metadata["pageNumber"].flatMap(Int.init)
         return ranges.map { range in
@@ -66,6 +123,95 @@ struct DocumentChunker: Sendable {
                 lineEnd: lines.end
             )
         }
+    }
+
+    // MARK: - Message windows
+
+    /// Windows over a Messages transcript: its header lines (`Conversation:`,
+    /// `Participants:`, `Date:`), then one `[hh:mm] Sender: text` line per
+    /// message, where a message may run on over further lines. `nil` when the
+    /// text holds no message line, so it is split by the general rules.
+    ///
+    /// - A transcript whose messages fit one window is kept whole and
+    ///   untrimmed, so it keeps the chunk (and vector) it already had.
+    /// - Otherwise each window takes as many whole messages as fit in
+    ///   `window` units; the header goes with the first window.
+    /// - The next window starts with the last message of the one before, so
+    ///   an answer and what it answers stay together, unless that message and
+    ///   the next one do not fit together.
+    /// - A message longer than a window on its own is split by the general
+    ///   rules into window-sized pieces.
+    private func messageWindowRanges(in utf16: [UInt16], window: Int) -> [Range<Int>]? {
+        let length = utf16.count
+        var starts: [Int] = []
+        var lineStart = 0
+        while lineStart < length {
+            if Self.isMessageLineStart(utf16, at: lineStart) { starts.append(lineStart) }
+            var next = lineStart
+            while next < length, utf16[next] != Unit.lineFeed { next += 1 }
+            lineStart = next + 1
+        }
+        guard let firstStart = starts.first else { return nil }
+        if length - firstStart <= window, length <= maximumUTF16Length {
+            return [0..<length]
+        }
+
+        // Each message without the whitespace that ends it.
+        let messages: [Range<Int>] = starts.indices.map { index in
+            let start = starts[index]
+            var end = index + 1 < starts.count ? starts[index + 1] : length
+            while end > start, Self.isWhitespace(utf16[end - 1]) { end -= 1 }
+            return start..<end
+        }
+        func span(_ first: Int, _ last: Int) -> Int { messages[last].upperBound - messages[first].lowerBound }
+
+        let splitter = DocumentChunker(
+            maximumUTF16Length: window,
+            overlapUTF16Length: max(1, window / 8)
+        )
+        var ranges: [Range<Int>] = []
+        var first = 0
+        while first < messages.count {
+            // The header has no window of its own.
+            let lower = first == 0 ? 0 : messages[first].lowerBound
+            if messages[first].count > window {
+                let message = messages[first]
+                var pieces = splitter.splitRanges(
+                    in: Array(utf16[message]),
+                    isStructuredText: false
+                ).map { ($0.lowerBound + message.lowerBound)..<($0.upperBound + message.lowerBound) }
+                if !pieces.isEmpty { pieces[0] = lower..<pieces[0].upperBound }
+                ranges.append(contentsOf: pieces)
+                first += 1
+                continue
+            }
+            var last = first
+            while last + 1 < messages.count, span(first, last + 1) <= window { last += 1 }
+            ranges.append(lower..<messages[last].upperBound)
+            guard last + 1 < messages.count else { break }
+            // Repeat the last message when it and the next fit together;
+            // otherwise the repeat would be a window holding nothing new.
+            first = last > first && span(last, last + 1) <= window ? last : last + 1
+        }
+        return ranges
+    }
+
+    /// `[` one or two digits `:` two digits `]` and a space, at a line start:
+    /// the clock time `MessagesConnector` writes before every message.
+    private static func isMessageLineStart(_ utf16: [UInt16], at start: Int) -> Bool {
+        let length = utf16.count
+        guard start < length, utf16[start] == Unit.openBracket else { return false }
+        var index = start + 1
+        var hourDigits = 0
+        while index < length, hourDigits < 2, isDigit(utf16[index]) { index += 1; hourDigits += 1 }
+        guard hourDigits > 0, index < length, utf16[index] == Unit.colon else { return false }
+        index += 1
+        var minuteDigits = 0
+        while index < length, minuteDigits < 2, isDigit(utf16[index]) { index += 1; minuteDigits += 1 }
+        return minuteDigits == 2
+            && index + 1 < length
+            && utf16[index] == Unit.closeBracket
+            && utf16[index + 1] == Unit.space
     }
 
     // MARK: - Splitting
@@ -551,6 +697,7 @@ struct DocumentChunker: Sendable {
         static let semicolon: UInt16 = 59
         static let question: UInt16 = 63
         static let at: UInt16 = 64
+        static let openBracket: UInt16 = 91
         static let closeBracket: UInt16 = 93
         static let closeBrace: UInt16 = 125
     }

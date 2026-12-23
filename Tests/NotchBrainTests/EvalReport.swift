@@ -186,11 +186,14 @@ enum EvalReportRenderer {
         if let key = preparation.cacheKey {
             lines.append("- Prepared cache: \(key) (\(preparation.cacheReused ? "reused" : "created"))")
         }
+        if let seed = preparation.cacheSeededFrom {
+            lines.append("- Started from prepared cache \(seed) (made under another chunker version)")
+        }
         if let reused = preparation.reusedCache, !reused.complete {
             lines.append("- Reused prepared cache was incomplete: \(reused.incompleteLine)")
         }
         lines.append(
-            "- Index format: schema \(preparation.schemaVersion), chunker \(preparation.chunkerVersion), embedding `\(preparation.indexIdentifier)`"
+            "- Index format: schema \(preparation.schemaVersion), chunker \(preparation.chunkerVersion) (Messages \(preparation.messagesChunkerVersion)), embedding `\(preparation.indexIdentifier)`"
         )
         if let rechunk = preparation.rechunk {
             lines.append(

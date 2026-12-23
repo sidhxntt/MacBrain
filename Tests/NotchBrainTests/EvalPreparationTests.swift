@@ -513,8 +513,12 @@ final class EvalPreparationTests: XCTestCase {
             try chunkStarts(of: fixture.longDocumentID, in: cachedDatabase),
             DocumentChunker().chunks(for: fixture.longDocument).map(\.startOffset)
         )
+        // Every document is current for its kind (Messages has its own version).
         XCTAssertEqual(
-            try strings("SELECT COUNT(*) FROM documents WHERE chunker_version != \(DocumentChunker.version)", in: cachedDatabase),
+            try strings(
+                "SELECT COUNT(*) FROM documents d JOIN sources s ON s.id = d.source_id WHERE d.chunker_version != CASE s.kind WHEN 'messages' THEN \(DocumentChunker.messagesVersion) ELSE \(DocumentChunker.version) END",
+                in: cachedDatabase
+            ),
             ["0"]
         )
         XCTAssertEqual(
@@ -574,6 +578,97 @@ final class EvalPreparationTests: XCTestCase {
             [],
             "The working copies are removed."
         )
+    }
+
+    /// A build that only changes how Messages is split starts from the
+    /// prepared copy an earlier build left (here one written before the
+    /// Messages version existed in the key), re-chunks Messages alone, and
+    /// embeds nothing it already had.
+    func testAPreparedCopyFromAnotherMessagesChunkerVersionIsTheStartingPoint() async throws {
+        let fixture = try await outdatedDataDirectory()
+        let workspace = try temporaryDirectory("seed")
+        let lines = LogLines()
+        var configuration = try preparedConfiguration(fixture: fixture, workspace: workspace)
+        configuration.log = { lines.append($0) }
+        let cacheRoot = try XCTUnwrap(configuration.preparedCacheRoot)
+        let provider = ScriptedEvalProvider(
+            answers: ["AUDITNOTES417": "The decision owner is Nila Quill. [S1]"],
+            embeddingModels: [Self.embeddingModel]
+        )
+        let first = try await RealDataEvalRunner(configuration: configuration, provider: provider).run()
+        let key = EvalPreparedCacheKey.current(
+            embeddingModel: Self.embeddingModel,
+            steps: [.rechunk, .embed],
+            sourceFingerprint: EvalPreparedCacheKey.sourceFingerprint(of: fixture.directory),
+            dataDirectory: fixture.directory
+        )
+        XCTAssertEqual(first.report.preparation.cacheKey, key.digest)
+        XCTAssertEqual(first.report.preparation.messagesChunkerVersion, DocumentChunker.messagesVersion)
+        XCTAssertNil(first.report.preparation.cacheSeededFrom)
+
+        // Turn the stored copy into what the previous build stored: Messages
+        // documents at the general version, and a manifest whose key has no
+        // Messages version.
+        let snapshotName = fixture.directory.lastPathComponent
+        let current = cacheRoot.appendingPathComponent(key.directoryName(snapshotName: snapshotName))
+        let oldKey = EvalPreparedCacheKey(
+            schemaVersion: key.schemaVersion, chunkerVersion: key.chunkerVersion,
+            indexIdentifier: key.indexIdentifier, steps: key.steps, sourceFingerprint: key.sourceFingerprint,
+            dataDirectory: key.dataDirectory, messagesChunkerVersion: DocumentChunker.version
+        )
+        XCTAssertNotEqual(oldKey.digest, key.digest)
+        XCTAssertTrue(key.canStart(from: oldKey))
+        XCTAssertFalse(key.canStart(from: key))
+        let old = cacheRoot.appendingPathComponent(oldKey.directoryName(snapshotName: snapshotName))
+        try FileManager.default.moveItem(at: current, to: old)
+        try execute(
+            [
+                "UPDATE documents SET chunker_version = \(DocumentChunker.version) WHERE source_id IN (SELECT id FROM sources WHERE kind = 'messages')",
+                "PRAGMA wal_checkpoint(TRUNCATE)",
+            ],
+            in: old.appendingPathComponent("macbrain.sqlite")
+        )
+        let manifestURL = old.appendingPathComponent(EvalPreparedCache.manifestFileName)
+        var manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any])
+        var storedKey = try XCTUnwrap(manifest["key"] as? [String: Any])
+        storedKey["messagesChunkerVersion"] = nil
+        manifest["key"] = storedKey
+        manifest["digest"] = oldKey.digest
+        try JSONSerialization.data(withJSONObject: manifest).write(to: manifestURL)
+        let notesChunks = try strings(
+            "SELECT c.id FROM chunks c JOIN sources s ON s.id = c.source_id WHERE s.kind != 'messages' ORDER BY c.id",
+            in: old.appendingPathComponent("macbrain.sqlite")
+        )
+
+        let embeddedBefore = provider.embeddedInputCount
+        let second = try await RealDataEvalRunner(configuration: configuration, provider: provider).run()
+
+        let preparation = second.report.preparation
+        XCTAssertEqual(preparation.cacheKey, key.digest)
+        XCTAssertFalse(preparation.cacheReused)
+        XCTAssertEqual(preparation.cacheSeededFrom, oldKey.digest)
+        XCTAssertEqual(preparation.rechunk?.sources, 1, "Only the Messages source is outdated.")
+        XCTAssertEqual(preparation.embed?.embeddedChunks, 0, "Its document splits as before, so its vector stays.")
+        XCTAssertEqual(preparation.embed?.stopReason, .complete)
+        XCTAssertLessThanOrEqual(provider.embeddedInputCount - embeddedBefore, 1, "At most the question was embedded.")
+        XCTAssertTrue(lines.all.contains { $0 == "prepare: starting from prepared cache \(oldKey.digest) made under another chunker version" })
+        XCTAssertTrue(lines.all.contains { $0.hasPrefix("prepare rechunk: source 1/1 messages:") })
+        XCTAssertTrue(
+            try String(contentsOf: second.markdownURL, encoding: .utf8)
+                .contains("- Started from prepared cache \(oldKey.digest) (made under another chunker version)")
+        )
+        let stored = cacheRoot.appendingPathComponent(key.directoryName(snapshotName: snapshotName))
+        let storedDatabase = stored.appendingPathComponent("macbrain.sqlite")
+        XCTAssertEqual(
+            try strings("SELECT c.id FROM chunks c JOIN sources s ON s.id = c.source_id WHERE s.kind != 'messages' ORDER BY c.id", in: storedDatabase),
+            notesChunks,
+            "Chunks of other kinds are untouched."
+        )
+        XCTAssertEqual(
+            try strings("SELECT COUNT(*) FROM documents d JOIN sources s ON s.id = d.source_id WHERE s.kind = 'messages' AND d.chunker_version != \(DocumentChunker.messagesVersion)", in: storedDatabase),
+            ["0"]
+        )
+        XCTAssertEqual(EvalPreparedCache(key: key, root: cacheRoot, snapshotName: snapshotName).isUsable, true)
     }
 
     func testUnpreparedRunRecordsNoStepsAndKeepsTheExistingColumns() async throws {

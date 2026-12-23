@@ -93,10 +93,10 @@ struct EvalPreparationOptions: Equatable, Sendable {
 
 /// Names a prepared copy. It holds everything that decides what preparing
 /// produces, so a change to any of them never reuses a stale copy: the schema
-/// version, the chunker version, the embedding index identifier (model,
-/// prefixes, dimensions, header, storage format), the steps, the snapshot's
-/// standardized path, and its files (size and modification time; never their
-/// contents).
+/// version, the chunker versions (general and Messages), the embedding index
+/// identifier (model, prefixes, dimensions, header, storage format), the
+/// steps, the snapshot's standardized path, and its files (size and
+/// modification time; never their contents).
 struct EvalPreparedCacheKey: Codable, Equatable, Sendable {
     let schemaVersion: Int
     let chunkerVersion: Int
@@ -106,6 +106,8 @@ struct EvalPreparedCacheKey: Codable, Equatable, Sendable {
     /// Standardized path of the data directory, so two snapshots with the
     /// same name in different places never share a prepared copy.
     let dataDirectory: String
+    /// `DocumentChunker.messagesVersion`: how Messages documents are split.
+    var messagesChunkerVersion = DocumentChunker.messagesVersion
 
     static func current(
         embeddingModel: String,
@@ -119,14 +121,32 @@ struct EvalPreparedCacheKey: Codable, Equatable, Sendable {
             indexIdentifier: EmbeddingIndex.currentIdentifier(embeddingModel: embeddingModel),
             steps: steps,
             sourceFingerprint: sourceFingerprint,
-            dataDirectory: EvalPaths.standardized(dataDirectory)
+            dataDirectory: EvalPaths.standardized(dataDirectory),
+            messagesChunkerVersion: DocumentChunker.messagesVersion
         )
+    }
+
+    /// True when a copy prepared under `other` is a valid starting point for
+    /// this key: everything matches but how documents are split. `rechunk`
+    /// re-splits exactly the documents stored with another version for their
+    /// kind, from their stored text, and keeps every chunk (and vector) that
+    /// splits the same way, so starting there ends where starting from the
+    /// snapshot would, while only the re-split kinds are embedded again.
+    func canStart(from other: EvalPreparedCacheKey) -> Bool {
+        other != self
+            && other.schemaVersion == schemaVersion
+            && other.indexIdentifier == indexIdentifier
+            && other.steps == steps
+            && other.sourceFingerprint == sourceFingerprint
+            && other.dataDirectory == dataDirectory
+            && steps.contains(.rechunk)
     }
 
     var material: String {
         [
             "schema=\(schemaVersion)",
             "chunker=\(chunkerVersion)",
+            "messagesChunker=\(messagesChunkerVersion)",
             "embedding=\(indexIdentifier)",
             "steps=\(steps.map(\.rawValue).joined(separator: ","))",
             "source=\(sourceFingerprint)",
@@ -172,6 +192,27 @@ struct EvalPreparedCacheKey: Codable, Equatable, Sendable {
             let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
             return "\(name):\(size):\(String(format: "%.6f", modified))"
         }.joined(separator: ";")
+    }
+}
+
+extension EvalPreparedCacheKey {
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, chunkerVersion, indexIdentifier, steps, sourceFingerprint, dataDirectory
+        case messagesChunkerVersion
+    }
+
+    /// A manifest written before Messages had its own chunker version split
+    /// Messages documents by the general rules: its `chunkerVersion`.
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+        chunkerVersion = try container.decode(Int.self, forKey: .chunkerVersion)
+        indexIdentifier = try container.decode(String.self, forKey: .indexIdentifier)
+        steps = try container.decode([EvalPreparationStep].self, forKey: .steps)
+        sourceFingerprint = try container.decode(String.self, forKey: .sourceFingerprint)
+        dataDirectory = try container.decode(String.self, forKey: .dataDirectory)
+        messagesChunkerVersion = try container.decodeIfPresent(Int.self, forKey: .messagesChunkerVersion)
+            ?? chunkerVersion
     }
 }
 
@@ -318,6 +359,10 @@ struct EvalPreparationReport: Codable, Equatable, Sendable {
     var cacheReused = false
     var schemaVersion = NotchBrainDatabase.currentSchemaVersion
     var chunkerVersion = DocumentChunker.version
+    var messagesChunkerVersion = DocumentChunker.messagesVersion
+    /// The digest of the prepared copy, made under another chunker version,
+    /// this run started from when its own key had none (`canStart(from:)`).
+    var cacheSeededFrom: String?
     /// The identifier coverage is counted under.
     var indexIdentifier: String
     var rechunk: EvalRechunkOutcome?
@@ -333,8 +378,8 @@ struct EvalPreparationReport: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case steps, cacheKey, cacheReused, schemaVersion, chunkerVersion, indexIdentifier
-        case rechunk, embed, coverage, reusedCache
+        case steps, cacheKey, cacheReused, cacheSeededFrom, schemaVersion, chunkerVersion, messagesChunkerVersion
+        case indexIdentifier, rechunk, embed, coverage, reusedCache
     }
 
     /// Writes every key; what did not run is an explicit `null`.
@@ -343,8 +388,10 @@ struct EvalPreparationReport: Codable, Equatable, Sendable {
         try container.encode(steps, forKey: .steps)
         try container.encode(cacheKey, forKey: .cacheKey)
         try container.encode(cacheReused, forKey: .cacheReused)
+        try container.encode(cacheSeededFrom, forKey: .cacheSeededFrom)
         try container.encode(schemaVersion, forKey: .schemaVersion)
         try container.encode(chunkerVersion, forKey: .chunkerVersion)
+        try container.encode(messagesChunkerVersion, forKey: .messagesChunkerVersion)
         try container.encode(indexIdentifier, forKey: .indexIdentifier)
         try container.encode(rechunk, forKey: .rechunk)
         try container.encode(embed, forKey: .embed)
@@ -402,7 +449,7 @@ struct EvalIndexPreparer {
         let records = await repository.allRecords()
             .filter { outdated.contains($0.id) }
             .sorted { $0.id.uuidString < $1.id.uuidString }
-        log("prepare rechunk: sources with outdated chunks \(records.count), chunker version \(DocumentChunker.version)")
+        log("prepare rechunk: sources with outdated chunks \(records.count), chunker version \(DocumentChunker.version), messages \(DocumentChunker.messagesVersion)")
         for (index, record) in records.enumerated() {
             guard record.status == .ready || record.status == .failed else {
                 outcome.skippedByStatusSources += 1
@@ -714,12 +761,45 @@ struct EvalPreparedCache {
     }
 
     var manifest: Manifest? {
-        guard let data = try? Data(contentsOf: directory.appendingPathComponent(Self.manifestFileName)) else {
+        Self.manifest(in: directory)
+    }
+
+    private static func manifest(in directory: URL) -> Manifest? {
+        guard let data = try? Data(contentsOf: directory.appendingPathComponent(manifestFileName)) else {
             return nil
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return try? decoder.decode(Manifest.self, from: data)
+    }
+
+    /// The newest other prepared copy of the same snapshot that this key can
+    /// start from (`EvalPreparedCacheKey.canStart(from:)`): a build that only
+    /// changed how one kind is split then re-chunks and re-embeds that kind
+    /// alone instead of preparing the whole snapshot again. Only
+    /// `<name>-prepared-<12 hex>` directories holding a database are
+    /// considered.
+    func seed(snapshotName: String) -> (directory: URL, digest: String)? {
+        let root = directory.deletingLastPathComponent()
+        let prefix = EvalPreparedCacheKey.directoryPrefix(snapshotName: snapshotName)
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+        let candidates: [(directory: URL, manifest: Manifest)] = names.compactMap { name in
+            guard name.hasPrefix(prefix) else { return nil }
+            let digest = name.dropFirst(prefix.count)
+            guard digest.count == 12, digest.allSatisfy(\.isHexDigit) else { return nil }
+            let candidate = root.appendingPathComponent(name, isDirectory: true)
+            guard candidate.standardizedFileURL != directory.standardizedFileURL,
+                  FileManager.default.fileExists(
+                    atPath: candidate.appendingPathComponent(RealDataEvalRunner.databaseFileName).path
+                  ),
+                  let manifest = Self.manifest(in: candidate),
+                  manifest.digest == String(digest),
+                  key.canStart(from: manifest.key) else { return nil }
+            return (candidate, manifest)
+        }
+        return candidates
+            .max { $0.manifest.preparedAt < $1.manifest.preparedAt }
+            .map { ($0.directory, $0.manifest.digest) }
     }
 
     /// Replaces the cached copy with the working copy: a consistent snapshot

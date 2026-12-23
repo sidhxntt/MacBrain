@@ -38,6 +38,8 @@ Each source shows its health, item count, last successful sync, embedding covera
 
 Default exclusions include credentials, SSH keys, environment files, token/config directories, build products, dependency caches, generated binaries, and user-configured paths. A connector must preserve exclusions during discovery and re-indexing. Redaction occurs before prompt assembly and logs.
 
+Folder sources also skip files and folders that Git ignores (`.gitignore` at every level, `.git/info/exclude` and the global excludes file), so ignored local files such as `.env` copies, private notes or generated data inside a repository are not indexed. Files that become ignored are removed from the index on the next verified sync. The check runs the local `git` binary on the Mac, only when developer tools are installed, and sends nothing anywhere. If Git is unavailable, fails, times out or is refused access, that work tree is indexed as before, and the scan log records only a reason code, never paths. A folder the user added is scanned in full even when an enclosing repository ignores it. This is not a secret scanner: a file Git tracks is indexed unless another exclusion applies, so exclude sensitive folders explicitly.
+
 ## Retention and deletion
 
 Users can inspect indexed sources, delete a source, remove its documents/chunks/embeddings, clear conversations, edit/delete individual memories, delete all memories, and export memories. Deletion removes retrieval eligibility and durable local records; temporary in-flight buffers are discarded on cancellation or completion. Indexed source content and assistant-created memories are always displayed as different categories.
@@ -50,7 +52,7 @@ Retrieval and gate logs carry fixed reason codes, counts, scores, the intent lab
 
 ## Response cache
 
-Answers may be replayed from a local response cache. The key holds a pipeline version, the chat model, the embedding index identifier, the source revision, the local day, and the time zone. Not-found replies, evidence fallbacks, answers cut at the length limit, date-dependent questions, follow-ups, and questions with attached context are never stored. The source revision changes whenever a source is added, removed, paused, re-authorized, or re-synced with new content, so an answer built on a removed source cannot be replayed after the removal.
+Answers may be replayed from a local response cache. The key holds a pipeline version, the chat model, the embedding index identifier, the source revision, the local day, and the time zone. Not-found replies, evidence fallbacks, answers cut at the length limit, date-dependent questions, follow-ups, questions with attached context, and personal or scoped answers given while meaning-based search could not yet see every item are never stored. The source revision changes whenever a source is added, removed, paused, re-authorized, or re-synced with new content, so an answer built on a removed source cannot be replayed after the removal.
 
 ## Real-data evaluation
 

@@ -1,30 +1,107 @@
 # Answer accuracy: final report
 
-Plan: [`2026-12-20-answer-accuracy.md`](2026-12-20-answer-accuracy.md). Handoff: [`answer-accuracy-handoff.md`](answer-accuracy-handoff.md). Branch `answer-accuracy`, measured on the snapshot at f56698e and at full scale at 4f55d4d (both 2026-12-23). Chat model qwen3:8b, embedding model nomic-embed-text, Ollama on 127.0.0.1.
+Plan: [`2026-12-20-answer-accuracy.md`](2026-12-20-answer-accuracy.md). Handoff: [`answer-accuracy-handoff.md`](answer-accuracy-handoff.md). Branch `answer-accuracy`, measured on the snapshot at f56698e and at full scale at 4f55d4d (round 1) and 63e5c92 (round 2), all on 2026-12-23. Chat model qwen3:8b, embedding model nomic-embed-text, Ollama on 127.0.0.1.
 
 Every number below is an aggregate. No question text, answer, title or other personal content appears in this report. Per-run files are in `eval/results/<label>.md` and `.json` (gitignored).
 
 ## Outcome summary
 
-- **At full scale the final head answers 32/55 (58%) correctly. This is the honest production figure.** It was measured as `SCALEfix-4f55d4d` on the relaunched real index (`relaunch2-20261223`: 15 sources, 204,352 chunks, all embedded), with the structured facts refreshed for that index. Retrieval there: hit@6 26/35, hit@16 26/35, MRR 0.61, evidence hit 25/35. Median latency is 3.6 s (p90 5.5 s). See [At full scale (relaunch2)](#at-full-scale-relaunch2).
-- **The old code on the pre-relaunch production index scored 26/55 (47%)** (`BASELINEscale-7eab9bb`). That index held only 58 vectors, so the run used keyword search only. It is a different, smaller index (2,598 mails, 403 Messages items), so treat 26 → 32 as indicative, not a same-index comparison.
-- **On the small snapshot, answer accuracy rose from 28/55 (51%) to 43/55 (78%).** Both runs used the same pre-relaunch snapshot of 4,232 chunks (`BASELINE-7eab9bb` → `FINALsnap-f56698e`). Retrieval improved too: hit@6 went from 25/32 to 32/35, hit@16 from 27/32 to 33/35, MRR from 0.75 to 0.90, and evidence hit from 26/35 to 32/35.
-- **The gap from 43 to 32 is retrieval at scale.** Mail, code-folder and browser chunks crowd small sources such as Notes and Messages out of the global candidate lists. Lookups fell from 24/30 to 13/30 and Messages MRR from 0.76 to 0.14. The two scale fixes that were merged (S2, eval truths computed from the index; S3, evidence slots for competitive small sources) did not move retrieval: `SCALEbase-b13e986` 33/55 and `SCALEfix-4f55d4d` 32/55 are within noise. The candidate-generation fix for the main cause (RC1, `lane/s1`) was not approved in review and is not merged.
+- **At full scale the final head answers 36/55 (65%) correctly. This is the honest production figure.** It was measured as `SCALEfix2-63e5c92` on the relaunched real index (`relaunch2-20261223`, 207,651 chunks after the Messages re-chunk, all embedded). Retrieval there: hit@6 32/35, hit@16 33/35, MRR 0.78, evidence hit 34/37. Median latency is 3.2 s (p90 4.7 s). Round 2 merged four scale fixes (`lane/s1`, `s4`, `s5`, `s6`) and lifted the full-scale figure from 33/55 (`SCALEderive-ff9a8d6`, same eval rules) to 36/55. See [Full scale, round 2](#full-scale-round-2).
+- **Retrieval at full scale is now close to the small snapshot; answering is not.** hit@6 is 32/35 on both the full index and the snapshot (`FINALsnap-f56698e`), and MRR is 0.78 against 0.90. Answers are 36/55 against 43/55. In 9 of the 10 questions still lost against the snapshot the expected item reaches the evidence, so most of the remaining gap is the model's citation and answer, not retrieval. Messages is the clearest case: MRR 0.14 → 0.64, answers only 1/9 → 2/9.
+- **From `SCALEderive-ff9a8d6` on, 5 structured truths are computed from the index under test** (`derive`: three counts, newest mail, oldest mail). Earlier full-scale runs (`SCALEbase-b13e986` 33/55, `SCALEfix-4f55d4d` 32/55) scored those 5 against hand-refreshed values, so they are not exactly comparable on them. Re-scored with `derive`, the round-1 head gives 33/55.
+- **The old code on the pre-relaunch production index scored 26/55 (47%)** (`BASELINEscale-7eab9bb`). That index held only 58 vectors, so the run used keyword search only. It is a different, smaller index (2,598 mails, 403 Messages items), so treat 26 → 36 as indicative, not a same-index comparison.
+- **On the small snapshot, answer accuracy rose from 28/55 (51%) to 43/55 (78%).** Both runs used the same pre-relaunch snapshot of 4,232 chunks (`BASELINE-7eab9bb` → `FINALsnap-f56698e`). Retrieval improved too: hit@6 went from 25/32 to 32/35, hit@16 from 27/32 to 33/35, MRR from 0.75 to 0.90, and evidence hit from 26/35 to 32/35. The round-2 fixes were not re-measured on this snapshot.
 - **The first relaunch eval (`FINALrelaunch-f56698e`, 21/55) was invalid, and Task C5 fixed its cause.** The Code folder source had indexed this repository's own eval files, which hold the expected facts. The folder connector now skips files Git ignores. On the re-sync this cut the folder from 15,901 to 15,120 items, and the repository's `eval/` files and workspace notes from 163 items to the 2 files Git tracks.
-- **No leaks.** No general question used local content on the real-data eval at baseline, at the final head on the snapshot, or at full scale. The only real leak, in one intermediate Task 8 round (`T8r2-94e688a`), was never merged.
-- **The relevance gate passes the unseen held-out set v3.** It was measured once at f56698e with real vectors. General-question leaks were 5/130 (3.8%, target ≤5%), generic-"I" questions 1/20, and personal recall 103/120 (0.86, target ≥0.75). The intent check took 137 ms median and 165 ms at most. **Held-out v1 at 4f55d4d shows no regression:** 2/130, 5/20 and 102/120, the same as at 8c6a441, row for row.
-- **The suspected embedding defect (handoff 6.1) was confirmed and fixed.** Embedding coverage went from 1.4% of live chunks to 100%: 4,232/4,232 on the snapshot, 214,588/214,588 after the first relaunch, and 204,352/204,352 after the Git-ignore re-sync.
-- **On the snapshot, structured questions improved from 4/13 to 7/13, follow-ups from 2/6 to 6/6, lookups from 16/30 to 24/30.** Every connector improved or held except contacts, which stayed at 4/5. At full scale: structured 9/13, follow-ups 4/6, lookups 13/30.
-- **The citation support check (Task 11) turned 4 unsupported model answers into excerpt fallbacks.** As a result, "answer correct (model)" is 39/55 at FINALsnap, against 43/55 at T8final. At full scale it is 28/55, with 5 fallbacks.
-- **Tests:** on a quiet machine at f56698e, XCTest ran 522 tests with 0 failures (8 skipped). At 4f55d4d, XCTest ran 537 tests with 0 failures (8 skipped) and Swift Testing ran 708 tests. Its only issues were in two known load-sensitive tests (`EmbeddingVectorIndexTests` ranking deadline, FreshInstall "Semantic timeout..."), and both suites pass when run alone. No section-7 guarantee suite was modified.
-- **The whole-branch review's Important finding is fixed and merged.** Answers given while vector coverage is incomplete are no longer cached and replayed (`lane/final` 856e730, merged as ad11e2a). The response cache pipeline version is now 7, so no answer from the earlier pipeline is replayed.
-- **The app is running on the final build** (4f55d4d). All 15 sources are ready, 204,352/204,352 chunks are embedded, and no indexing job is pending. Merging into `main` is the user's call.
+- **No leaks.** No general question used local content on the real-data eval at baseline, at the final head on the snapshot, or in any full-scale run, including `SCALEfix2-63e5c92`. The only real leak, in one intermediate Task 8 round (`T8r2-94e688a`), was never merged.
+- **The relevance gate passes the unseen held-out set v3.** It was measured once at f56698e with real vectors. General-question leaks were 5/130 (3.8%, target ≤5%), generic-"I" questions 1/20, and personal recall 103/120 (0.86, target ≥0.75). The intent check took 137 ms median and 165 ms at most. **Held-out v1 at 63e5c92:** leaks 2/130 and 5/20 with the same IDs as the reference, personal recall 101/120 against 102/120 (three date-relative rows flipped: one gained, two lost).
+- **The suspected embedding defect (handoff 6.1) was confirmed and fixed.** Embedding coverage went from 1.4% of live chunks to 100%: 4,232/4,232 on the snapshot, 214,588/214,588 after the first relaunch, 204,352/204,352 after the Git-ignore re-sync, and 207,913/207,913 on the live index after the Messages re-chunk.
+- **By category at full scale (`SCALEfix2-63e5c92`):** lookup 16/30, structured 9/13, follow-up 5/6, public 6/6. On the snapshot (`FINALsnap-f56698e`): 24/30, 7/13, 6/6, 6/6.
+- **The citation support check (Task 11) turns unsupported model answers into excerpt fallbacks.** "Answer correct (model)" is 39/55 at FINALsnap against 43/55 at T8final, and 33/55 at full scale with 6 fallbacks.
+- **Tests:** at 63e5c92, XCTest ran 543 tests with 0 failures (8 skipped) and Swift Testing ran 734 tests. Its only failures were the two known load-sensitive tests (`EmbeddingVectorIndexTests` ranking deadline, FreshInstall "Semantic timeout..."), and both suites pass when run alone (14/14, 5/5). No section-7 guarantee suite was modified.
+- **The response cache pipeline version is now 8** (63e5c92), so no answer from an earlier pipeline is replayed. Answers given while vector coverage is incomplete are never cached (`lane/final`, merged as ad11e2a).
+- **The app is running on the final build** (63e5c92). On restart it re-chunked and re-embedded Messages only (7,329 → 10,628 chunks, 4,864 new vectors in 47 s). All 15 sources are ready, 207,913/207,913 chunks are embedded, and no indexing job is pending. Merging into `main` is the user's call.
 
 ## Ground-truth caveat
 
 The 55 real-data questions in `eval/questions.local.json` are **silver** ground truth. Claude wrote them from the user's own indexed data, with the user's authorisation (2026-12-20, while the user was offline). The user did not write or review them. The set has 30 lookup, 13 structured, 6 follow-up and 6 public questions over Notes (15), Messages (9), Mail (7), browser (6), Contacts (5), Reminders (5) and Photos (2). The same author also tuned the pipeline, so the set may share blind spots with the implementation. Calendar, folder and full mail bodies were not indexed when the set was written, so they are not covered. Treat a change of one or two questions as model noise. The independently authored held-out gate sets below are the stronger check on the relevance gate.
 
+## Full scale, round 2
+
+Round 1 (next section) left the final head at 32/55 on the full index, against 43/55 on the snapshot. Round 2 re-scored that head with `derive` truths, built four fix lanes for the root causes round 1 left open, merged all four, and measured the result on the same index (`relaunch2-20261223`).
+
+### Lanes
+
+| Lane (head) | Cause | Change | Review | Merged |
+|---|---|---|---|---|
+| `lane/s1` (7601f1e; earlier f63c823, 1835fc9) | RC1 | Federated candidates: each connector kind gets its own top-16 vector list from the same vector pass, and each kind holding at most 10% of the scope (at most 25% together) its own top-16 keyword list, ranked in one grouped pass. A kind's list is fused only when it adds a chunk the global list missed. Hybrid evidence takes one chunk per document before second chunks. Meaning search starts first and the vector pass scores beside the keyword lists | **Approved.** Not approved in round 1 for its latency residual. It now passes the controller's latency gate (release build, synthetic 202k-chunk index, 27 ms embed): worst gated row +16.7 ms against a +30 ms bound | 8d30fac |
+| `lane/s4` (2d74aaf) | RC2 | Dated records promoted for a question with a date and a topic must match the topic (a shared content word or cosine ≥ 0.45), at most 2 per kind, and at most 3 go ahead of the fused top 3. Date-only questions, the gate and the `.dateRange` acceptance path are unchanged | Approved | a7e5c43 |
+| `lane/s5` (ba9d557) | RC4 | Messages day documents stay one per conversation and day (same titles and IDs) but are chunked into windows of whole consecutive messages, about 400 UTF-16 units, with one message repeated between windows. Messages chunker version 201; every other kind stays at 2, so only Messages is re-chunked and re-embedded. The embedding header already carries the chat and day, so no other vector changes | Approved | c75bd6d |
+| `lane/s6` (4fd810c) | RC5 + RC3 minor | Bulk mails that share a normalised title and sender hold at most 2 evidence slots (their strongest matches). The bulk-share confidence guard runs first, so the only confident bulk chunk is never held back | Approved | 41f28cb |
+
+Integration: the four lanes were merged with `--no-ff` in that order. s6 conflicted with s1 in `HybridEvidenceRetriever.makeResult`; the resolution added a batched header read (`NotchBrainDatabase.documentHeaders(ids:)`, no text column) for bulk candidates only, and kept both lanes' ordering (strongest chunk first, recurring-title collapse, then documents first). 63e5c92 bumps the response cache pipeline version from 7 to 8. No lane adds a migration and none was reverted. `make test` at 63e5c92: XCTest 543 tests, 0 failures (8 skipped); Swift Testing 734 tests, failing only the two known load-sensitive tests, which pass alone.
+
+### Results
+
+`SCALEderive-ff9a8d6` is the round-1 code (ff9a8d6 differs from 4f55d4d only in docs) re-scored with `derive`. **From this run on, 5 structured truths are computed from the index under test** (followup-switch-to-count, structured-notes-count, structured-mail-count, structured-mail-newest, structured-mail-oldest), and they now count toward evidence hit, so its denominator is 37. Earlier full-scale runs scored those 5 against hand-refreshed values and are not exactly comparable on them; apart from that re-score, SCALEderive matches SCALEfix question for question. `SCALEfix2-63e5c92` ran on a prepared copy of the same snapshot: the preparation re-chunked Messages only (6,601 documents, 7,329 → 10,628 chunks) and embedded 4,864 new chunks in 39 s; every other connector kept its chunks and vectors.
+
+| Run | Answer correct | Correct (model) | hit@6 | hit@16 | MRR | Evidence hit | Citation supported | Leaks | Fallback | Latency median / p90 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `SCALEfix-4f55d4d` (round 1) | 32/55 (58%) | 28/55 | 26/35 | 26/35 | 0.61 | 25/35 | 31/34 | 0 | 5 | 3,601 / 5,532 ms |
+| `SCALEderive-ff9a8d6` | 33/55 (60%) | 29/55 | 26/35 | 26/35 | 0.61 | 27/37 | 31/34 | 0 | 6 | 2,295 / 3,980 ms |
+| **`SCALEfix2-63e5c92`** | **36/55 (65%)** | 33/55 | 32/35 | 33/35 | 0.78 | 34/37 | 31/34 | 0 | 6 | 3,247 / 4,670 ms |
+| `FINALsnap-f56698e` (snapshot, for reference) | 43/55 (78%) | 39/55 | 32/35 | 33/35 | 0.90 | 32/35 | 31/33 | 0 | 4 | 2,210 / 3,821 ms |
+
+Semantic search ran on 37/37 eligible questions. p90 is nearest-rank.
+
+Per connector, SCALEderive → SCALEfix2:
+
+| Connector | n | Answer correct | hit@6 | MRR | Evidence hit |
+|---|---:|---|---|---|---|
+| (public, no connector) | 6 | 6/6 → 6/6 | – | – | – |
+| appleMail | 7 | 6/7 → 5/7 | 3/3 → 3/3 | 1.00 → 0.61 | 5/5 → 5/5 |
+| appleNotes | 15 | 8/15 → 10/15 | 10/13 → 13/13 | 0.66 → 0.89 | 10/13 → 13/13 |
+| browserProfile | 6 | 3/6 → 3/6 | 4/5 → 5/5 | 0.67 → 0.68 | 3/5 → 4/5 |
+| contacts | 5 | 4/5 → 4/5 | 3/4 → 3/4 | 0.75 → 0.75 | 3/4 → 3/4 |
+| messages | 9 | 1/9 → 2/9 | 3/7 → 5/7 | 0.14 → 0.64 | 4/7 → 6/7 |
+| photos | 2 | 1/2 → 1/2 | 1/1 → 1/1 | 1.00 → 1.00 | 1/1 → 1/1 |
+| reminders | 5 | 4/5 → 5/5 | 2/2 → 2/2 | 0.75 → 1.00 | 1/2 → 2/2 |
+
+By category, SCALEfix → SCALEderive → SCALEfix2 (FINALsnap): lookup 13/30 → 13/30 → 16/30 (24/30), structured 9/13 → 9/13 → 9/13 (7/13), follow-up 4/6 → 5/6 → 5/6 (6/6), public 6/6 → 6/6 → 6/6 (6/6). Lookup hit@6 went from 21/30 to 27/30 and lookup MRR from 0.59 to 0.74; follow-up MRR from 0.73 to 1.00.
+
+Reading the numbers:
+- **SCALEderive → SCALEfix2: 5 answers gained, 2 lost.** Gained: browser-model-name-paraphrase, messages-trip-destination-paraphrase, notes-app-invites-paraphrase, notes-todo-gateway, reminders-priority-paraphrase. Lost: browser-tracker-site-paraphrase, mail-preview-ip. Retrieval gained hit@6 on 6 questions (the first four gains plus messages-version-bump and notes-deadline-paraphrase) and lost none.
+- **The 1-question gain SCALEfix → SCALEderive is the `derive` re-score** (followup-switch-to-count), not a code change.
+- **Against FINALsnap: 3 answers gained, 10 lost.** Gained: browser-course-author-paraphrase, structured-mail-in-month, structured-notes-newest. Lost: browser-tracker-site-paraphrase, followup-pronoun-notes-idea, mail-preview-app-paraphrase, mail-preview-ip, messages-alert-threshold-paraphrase, messages-assigned-person, messages-booking-venue-paraphrase, messages-version-bump, notes-checklist-site-paraphrase, notes-deadline-paraphrase. In 9 of the 10 the expected item is in the evidence. messages-assigned-person and messages-booking-venue-paraphrase have it at rank 1 without a citation hit, messages-version-bump at rank 3 without a citation, and mail-preview-ip at rank 1 with a citation but a wrong answer. Only messages-alert-threshold-paraphrase is a retrieval miss (rank 7).
+- **Mail ranking moved.** appleMail MRR fell from 1.00 to 0.61 with hit@6 still 3/3: mail-preview-app-paraphrase moved from rank 1 to 3 and lost its citation. That is the federated lists and the recurring-title collapse giving slots to other kinds.
+- **Latency.** SCALEfix2 is faster than round 1 (median 3.6 → 3.2 s, p90 5.5 → 4.7 s) but about 1 s slower at the median than SCALEderive and FINALsnap. SCALEderive reused a warm prepared index and took about 2 minutes, so a warm model or cache probably shaped its latency; treat that comparison with caution. Messages now has about 45% more chunks, and the federated lists add candidates to each prompt.
+- **Ablations: none.** The plan called for an ablation only if SCALEfix2 showed no gain over SCALEderive; it gained 3 answers and 6 hit@6, so no lane was measured alone. Which lane accounts for which gain is inferred from the connector, not measured.
+
+### Held-out v1 at 63e5c92
+
+Held-out v1 (270 rows, real nomic-embed-text, production qwen3:8b intent check with a 10 s timeout): general-question leaks 2/130 (pub-030, pub-099) and generic-"I" leaks 5/20, both with the same IDs as the 8c6a441 and 4f55d4d references. Personal recall 101/120 against 102/120. Three date-relative rows flipped: per-052 now hits; per-056 lost semantic acceptance after its candidates changed (top cosine unchanged at 0.674) and ends not-found; per-058 still reaches the model but its expected document fell from rank 2 to 12 and out of the 6 slots. This fits the round-2 changes to fusion and dated-record promotion; the responsible commit was not isolated. The intent check changed no row (median 135 ms, p90 161 ms, max 169 ms). By phrasing class: date-relative 9/16, codename 11/14, implicit 5/10, follow-up 10/12, generative 13/14, Hinglish 11/12; my-possessive, people-actor and private-attribute at full recall.
+
+### Restart on the final build
+
+`make start` at 63e5c92 (2026-12-23 07:08). The app re-chunked and re-embedded Messages only, checked with aggregate SQL against counts taken before the restart:
+- Messages: 6,601 documents now at chunker version 201; 7,329 → 10,628 live chunks, 4,864 of them new chunk rows; 4,864 new vectors written between 07:08:15 and 07:09:02 (47 s).
+- Every other connector: the same live chunk count, the same chunk row IDs (count, maximum and sum unchanged), chunker version 2, and 0 vectors written since the restart.
+- Whole index: 15/15 sources ready, 207,913/207,913 live chunks embedded (100%), no indexing job pending or running. The 4 failed embedding jobs are the stale ones from before the first relaunch and do not affect coverage. The live index has 262 more folder chunks than the relaunch2 snapshot (99,709 against 99,447) from ordinary folder changes since.
+
+### What remains
+
+- **Answering, not retrieval, is now the main gap at full scale.** The expected item reaches the evidence in 34/37 questions, but the model often cites another block or misses the fact (Messages: retrieval MRR 0.64, answers 2/9). Candidates: trim bulk and neighbouring Messages windows to the matched part, drop overlapping same-document windows from the evidence, and check how the model picks among 6 blocks.
+- **Held-out v1 recall down by one on date-relative questions** (101/120). Isolate which round-2 commit moves per-056 and per-058 before the next gate change.
+- **Lane deferrals** (detail in `.superpowers/sdd/2026-12-20-answer-accuracy/task-s*-report.md`):
+  - s4: the fused top 3 can sit behind up to 3 promoted dated records, so a tight prompt budget can drop a top-3 candidate first; the `.dateRange` acceptance path still promotes dated records without the topic check or per-kind cap.
+  - s5: a long group-chat header is not counted toward the first window's 400-unit budget; the one-message overlap can spend prompt budget on duplicate text.
+  - s6: placeholder titles and senders ("No subject", "Unknown sender") form one recurring group; dropped copies can leave fewer than 6 evidence blocks.
+  - s1: with an embed faster than about 20 ms the grouped keyword pass is on the critical path (up to +48 ms, synthetic); the latency figures are synthetic, not from the real index; duplicated vector-pass and revision-parsing code in `NotchBrainDatabase`.
+- **Latency.** Median 3.2 s at full scale against 2.2 s on the snapshot. Measure with the app quit and in a release build before tuning.
+- **Not re-measured:** the round-2 head on the small snapshot, and held-out v3 (used once, by design).
+
 ## At full scale (relaunch2)
+
+This section is round 1. Its "Root causes not fixed" list is superseded by [Full scale, round 2](#full-scale-round-2): RC1, RC2, RC4 and RC5 now have merged fixes.
 
 ### Why FINALrelaunch was invalid, and the C5 fix
 
@@ -340,7 +417,7 @@ No section-7 guarantee suite was modified. These are `SourceAccessRetrievalTests
 - **6.8 reranking: not added.** Only 1 question sits between rank 7 and 16 (hit@6 32/35, hit@16 33/35), so the handoff's condition is not met.
 - **6.6 graph expansion: off by default** (`RetrievalConfiguration.graphExpansionEnabled`). It was not re-evaluated.
 - **9.2 scope question for the user.** A possessive or writing request that the intent check labels general (for example a birthday message for a relative) still reaches the model when there is no evidence. The implementation follows the plan's "clearly about the user's own data". Whether a general label combined with an ask for the user's record should get the deterministic reply is open.
-- **Accuracy at full scale.** The final head scores 32/55 on the full index against 43/55 on the snapshot. The fixes for RC1, RC2, RC4 and RC5 are not merged (see [Root causes not fixed](#root-causes-not-fixed)).
+- **Accuracy at full scale.** The final head scores 36/55 on the full index against 43/55 on the snapshot. Fixes for RC1, RC2, RC4 and RC5 are merged; what is left is mostly answering over evidence that was found (see [What remains](#what-remains)).
 - **Whole-branch Important finding: now merged** (ad11e2a, see above). Trade-off: if the embedding model stays missing, personal and scoped answers are not cached.
 - **Task 11 minors:**
   - A capitalised name after "Label:" in a bullet is not checked as a name.
@@ -367,18 +444,15 @@ No section-7 guarantee suite was modified. These are `SourceAccessRetrievalTests
 
 Claude has not pushed, opened a pull request, merged into `main` or changed `main`. These steps are the user's.
 
-The folder-source fix (C5) and the `lane/final` merge from the previous list are done.
-
-1. **Expect about 32/55 (58%) on your full index, not 43/55.** Lookups in Notes and Messages are the weak spot at full scale. The snapshot figure only holds for a small index.
-2. **Review `answer-accuracy` and merge it into `main`.** The branch is 96 commits and 388 files ahead of `main`. Merging it moves a real database to schema 30. Migration 25 drops all stored vectors and the app re-embeds them, which took about 1 h 45 min here. Your live database is already at schema 30, because the app runs from this branch.
-3. **Decide on `lane/s1` (RC1, per-connector candidate lists).** It is the largest expected gain at full scale (simulated 27 → 32 of 35 expected items in the 6 blocks) but was not approved in review. Review it, then run `make eval` against `eval/snapshots/relaunch2-20261223` before merging. Compare with `SCALEfix-4f55d4d` and re-run the held-out v1 check for leaks.
-4. **Consider the remaining scale fixes:** RC4 (split Messages day documents; re-embeds Messages only, about 5–6 minutes), RC2 (date-range insertion), RC5 (same-title mails), and the latency items (trim bulk blocks, one shared keyword pass).
-5. **Optional: add `derive` to the five count and newest/oldest entries in `eval/questions.local.json`** (see `eval/README.md`), so those truths follow the index automatically instead of being refreshed by hand.
-6. **Permissions.** Nothing needs granting now: every connector is ready. Keep the existing Full Disk Access, Automation (Mail, Notes) and Calendar/Reminders/Contacts/Photos grants. A rebuilt or re-signed app may cause macOS to ask again. Developer tools must stay installed for the Git-ignore rule to apply; without them folders are indexed in full. Add a Git repository source if you want Git covered; none is configured.
-7. **Decide the 9.2 question above** (a general label combined with a request about your own records).
-8. **Clean up when satisfied.**
+1. **Expect about 36/55 (65%) on your full index, not 43/55.** Retrieval at full scale is now close to the snapshot (hit@6 32/35); the weak spot is answers over Messages and Notes evidence that was found.
+2. **Review `answer-accuracy` and merge it into `main`.** Final head 63e5c92. The branch is 109 commits ahead of `main`. Merging it moves a real database to schema 30. Migration 25 drops all stored vectors and the app re-embeds them, which took about 1 h 45 min here; the Messages chunker version 201 re-chunks Messages once more (under a minute here). Your live database is already at schema 30 with Messages at version 201, because the app runs from this branch.
+3. **Look at the remaining root causes** in [What remains](#what-remains): how the model picks among the 6 blocks and cites them (Messages 2/9 with MRR 0.64), the held-out v1 date-relative recall flips (per-056, per-058), the lane deferrals (s4 fused-top-3 ordering under a tight budget and the `.dateRange` path; s5 long first-window header and overlap duplicates; s6 placeholder titles and senders), and latency (median 3.2 s at full scale).
+4. **Permissions.** Nothing needs granting now: every connector is ready. Keep the existing Full Disk Access, Automation (Mail, Notes) and Calendar/Reminders/Contacts/Photos grants. A rebuilt or re-signed app may cause macOS to ask again. Developer tools must stay installed for the Git-ignore rule to apply; without them folders are indexed in full. Add a Git repository source if you want Git covered; none is configured.
+5. **Decide the 9.2 question above** (a general label combined with a request about your own records).
+6. **Clean up when satisfied.**
+   - Worktrees and lane branches: 28 worktrees under `~/Library/Caches/notchbrain-worktrees/` (`git worktree list`), and the `lane/*` branches plus `eval/t8c`. Every merged lane is in `answer-accuracy`; `lane/pipe`, `lane/pipe-t2fix` and `lane/docs` are older work. Remove with `git worktree remove <path>` and `git branch -D <branch>` once `answer-accuracy` is merged.
    - Delete the pre-relaunch backup in `~/Library/Application Support/MacBrain/backup-pre-answer-accuracy-20261223/` (12.3 GB).
-   - Delete the eval snapshots under `eval/snapshots/` (gitignored): `prerelaunch-20261223` (4.8 GB), `relaunch2-20261223`, `relaunch-20261223` and `relaunch-20261223-noevalfiles` (1.9 GB each), and the three small baseline copies (about 50 MB).
-   - Delete the questions-file backups `eval/questions.local.json.bak-20261223` and `.bak2-20261223` once you no longer need them. Add `eval/*.local.json.bak*` to `.gitignore` if you want the pattern shared; it is only in `.git/info/exclude` today.
-   - The held-out v1 and v3 results and harnesses live in the session scratchpad, which can be wiped. Copy them if you want to keep them.
-9. **Optional.** Run the 9.4 comparison with a larger local model via `NOTCHBRAIN_LIVE_CHAT_MODEL`.
+   - Delete the eval snapshots under `eval/snapshots/` (gitignored): `prerelaunch-20261223` (4.8 GB), `relaunch2-20261223`, `relaunch-20261223` and `relaunch-20261223-noevalfiles` (1.9 GB each), and the three small baseline copies (about 50 MB). Keep `relaunch2-20261223` if you want to re-run the full-scale eval.
+   - The prepared full-scale eval cache (`prepcache-s5`, 1.9 GB) and the held-out v1 and v3 results and harnesses live in the session scratchpad, which can be wiped. Copy them if you want to keep them.
+   - Delete the questions-file backups `eval/questions.local.json.bak-20261223`, `.bak2-20261223` and `.bak3-20261223` once you no longer need them. Add `eval/*.local.json.bak*` to `.gitignore` if you want the pattern shared; it is only in `.git/info/exclude` today.
+7. **Optional.** Run the 9.4 comparison with a larger local model via `NOTCHBRAIN_LIVE_CHAT_MODEL`.

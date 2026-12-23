@@ -43,7 +43,9 @@ struct ResponseCacheKey: Sendable, Hashable {
     /// 6: cited sentences are checked against their blocks and retried once,
     ///    history loses its citation markers, scoped no-evidence replies name
     ///    their sources (Task 11).
-    static let pipelineVersion = 6
+    /// 7: bulk sources leave evidence slots to competitive small sources and
+    ///    each document leads with its strongest chunk (scale fix S3).
+    static let pipelineVersion = 7
 
     let value: String
     let model: String

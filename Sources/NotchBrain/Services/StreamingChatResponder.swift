@@ -573,17 +573,19 @@ struct StreamingChatResponder: ChatResponder {
                 } else {
                     // No accepted candidate is of the question's dates: the
                     // records of those dates that hold its topic go first,
-                    // up to half the evidence budget, and every accepted
-                    // chunk follows them.
+                    // up to half the evidence budget and, unless the date is
+                    // the whole question, a few of each kind, read from the
+                    // newest of every kind; every accepted chunk follows them.
                     let candidates = await Self.retrieveDatedEvidence(
                         range.interval,
                         repository: repository,
                         timeout: retrievalTimeout,
                         sourceKinds: stage.scope,
-                        includesEditDated: EvidenceAcceptancePolicy.namesEditDatedRecords(QuestionForm(stage.question))
+                        includesEditDated: EvidenceAcceptancePolicy.namesEditDatedRecords(QuestionForm(stage.question)),
+                        acrossKinds: !policy.isWholeDateQuestion(stage.question)
                     )
                     stage.lexical = policy.insertingDated(
-                        policy.keepingDated(candidates, in: range, prompt: stage.question),
+                        policy.datedForInsertion(candidates, in: range, prompt: stage.question),
                         before: stage.lexical,
                         limit: PromptBudgetPolicy.standard.maximumEvidenceItems / 2
                     )
@@ -1407,16 +1409,23 @@ struct StreamingChatResponder: ChatResponder {
     }
 
     /// The first chunk of each record dated inside `interval`, under the
-    /// same source eligibility and scope as a search.
+    /// same source eligibility and scope as a search. `acrossKinds` keeps
+    /// the newest of every kind instead of the newest overall.
     private static func retrieveDatedEvidence(
         _ interval: DateInterval,
         repository: LocalSourceRepository,
         timeout: Duration,
         sourceKinds: Set<SourceConnectorKind>?,
-        includesEditDated: Bool
+        includesEditDated: Bool,
+        acrossKinds: Bool = false
     ) async -> EvidenceSearchResult {
         await boundedRetrieval(stage: "dated-retrieval", timeout: timeout, onTimeout: .empty) {
-            await repository.datedEvidence(in: interval, sourceKinds: sourceKinds, includesEditDated: includesEditDated)
+            await repository.datedEvidence(
+                in: interval,
+                sourceKinds: sourceKinds,
+                includesEditDated: includesEditDated,
+                keepsEveryKind: acrossKinds
+            )
         }
     }
 

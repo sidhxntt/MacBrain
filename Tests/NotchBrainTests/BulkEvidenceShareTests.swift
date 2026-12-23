@@ -145,6 +145,53 @@ final class BulkEvidenceShareTests: XCTestCase {
         XCTAssertFalse(result.isLowConfidence)
     }
 
+    /// Review trace (limit 6, share 3): mails M1-M4 are not confident, M5
+    /// is, and notes C1-C3 are competitive but not confident. M4 is held
+    /// back for the notes; M5, the only confident chunk, must not wait
+    /// behind it, or the six would be M1-M3 and C1-C3 and low confidence.
+    func testOnlyConfidentMailIsNotHeldBehindAWaitingMail() async throws {
+        let fixture = try await makeFixture(mailCount: 0, mailText: { _, _ in "" })
+        var random = SeededWords(seed: 7)
+        var mails = [StoredChunk]()
+        // One question word and a cosine below the confident 0.72: M1-M4
+        // rank first, in both lists.
+        for (index, cosine) in [0.70, 0.69, 0.68, 0.67].enumerated() {
+            mails += try await Fixture.store(
+                fixture.database, source: fixture.mail, title: "Thread M\(index + 1)",
+                chunks: [("Garden " + random.words(60), cosine)], externalID: "m\(index + 1)"
+            )
+        }
+        // Meaning only, at a confident cosine.
+        mails += try await Fixture.store(
+            fixture.database, source: fixture.mail, title: "Thread M5",
+            chunks: [(random.words(60), 0.74)], externalID: "m5"
+        )
+        var notes = [StoredChunk]()
+        for (index, cosine) in [0.66, 0.65, 0.64].enumerated() {
+            notes += try await fixture.insert(
+                kind: .appleNotes, title: "Note C\(index + 1)",
+                chunks: [(random.words(40), cosine)]
+            )
+        }
+        let query = "garden party venue"
+
+        let unshared = try await fixture.retriever(.init(bulkEvidenceShare: 1)).search(query)
+        XCTAssertEqual(
+            unshared.rankedCandidates.map(\.chunkID), (mails + notes).map(\.id),
+            "Fused order is M1-M5, then C1-C3."
+        )
+        XCTAssertFalse(unshared.isLowConfidence)
+
+        let result = try await fixture.retriever().search(query)
+
+        XCTAssertEqual(
+            result.evidence.map(\.chunkID),
+            [mails[0], mails[1], mails[2], mails[4], notes[0], notes[1]].map(\.id),
+            "M4 waits for the notes; M5 does not wait behind it."
+        )
+        XCTAssertFalse(result.isLowConfidence, "The share never costs the evidence its only confident chunk.")
+    }
+
     /// A mail held back is still compared with the chunks ranked below it:
     /// a note that repeats part of it gives way, so the mail and its copy
     /// never both take a slot.

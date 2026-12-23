@@ -229,7 +229,10 @@ actor HybridEvidenceRetriever {
     private func makeResult(from fusion: Fusion, limit: Int) -> EvidenceSearchResult {
         let ranked = fusion.ranked
         let selected = select(
-            from: Self.leadingWithStrongestChunk(ranked, configuration: configuration),
+            from: Self.collapsingRecurringDocuments(
+                Self.leadingWithStrongestChunk(ranked, configuration: configuration),
+                configuration: configuration
+            ),
             limit: limit
         )
 
@@ -265,9 +268,10 @@ actor HybridEvidenceRetriever {
     /// nothing competitive waiting, nothing is held back.
     ///
     /// A bulk chunk that would be the selection's only confident one is
-    /// never held back: the slot it gives up may go to a chunk that is
-    /// competitive but not confident, and the evidence must not turn low
-    /// confidence because a share was kept.
+    /// never held back, not even behind a bulk chunk already waiting: the
+    /// slot it gives up may go to a chunk that is competitive but not
+    /// confident, and the evidence must not turn low confidence because a
+    /// share was kept.
     private func select(from ordered: [Candidate], limit: Int) -> [Candidate] {
         guard limit > 0 else { return [] }
         let bulkShare = max(1, Int((Double(limit) * configuration.bulkEvidenceShare).rounded(.up)))
@@ -320,11 +324,15 @@ actor HybridEvidenceRetriever {
             let candidate = ordered[position]
             let isBulk = isBulk(candidate)
             if !isBulk, isCompetitive(candidate) { return false }
+            // Checked before a waiting chunk holds everything behind it: a
+            // confident bulk chunk queued behind a held one would otherwise
+            // wait too, and the slots go to competitive chunks none of which
+            // is confident.
+            if isBulk, isConfident(candidate), !selected.contains(where: { isConfident($0.candidate) }) {
+                return false
+            }
             if !waiting.isEmpty { return true }
-            guard isBulk,
-                  selected.count(where: { self.isBulk($0.candidate) }) >= bulkShare,
-                  !isConfident(candidate) || selected.contains(where: { isConfident($0.candidate) })
-            else { return false }
+            guard isBulk, selected.count(where: { self.isBulk($0.candidate) }) >= bulkShare else { return false }
             return selected.count + 1 + competitiveWaiting(after: position) > limit
         }
         func take(_ position: Int) {
@@ -401,12 +409,7 @@ actor HybridEvidenceRetriever {
         configuration: RetrievalConfiguration
     ) -> [Candidate] {
         func strength(_ signals: RetrievalSignals) -> Int {
-            if signals.matchedAllTerms { return 2 }
-            if (signals.lexicalCoverage ?? 0) >= configuration.confidentLexicalCoverage
-                || (signals.cosineSimilarity ?? -1) >= configuration.confidentSemanticSimilarity {
-                return 1
-            }
-            return 0
+            matchStrength(signals, configuration: configuration)
         }
         var positions = [UUID: [Int]]()
         for (position, candidate) in ranked.enumerated() {
@@ -435,6 +438,109 @@ actor HybridEvidenceRetriever {
             }
         }
         return result
+    }
+
+    /// Every keyword matched (2), a confident keyword coverage or cosine
+    /// (1), or neither (0).
+    private static func matchStrength(_ signals: RetrievalSignals, configuration: RetrievalConfiguration) -> Int {
+        if signals.matchedAllTerms { return 2 }
+        if (signals.lexicalCoverage ?? 0) >= configuration.confidentLexicalCoverage
+            || (signals.cosineSimilarity ?? -1) >= configuration.confidentSemanticSimilarity {
+            return 1
+        }
+        return 0
+    }
+
+    /// `ordered` with each recurring bulk document cut to
+    /// `maximumEvidencePerRecurringTitle` slots.
+    ///
+    /// A mail sent again and again under one subject by one sender (a
+    /// weekly digest, a shipping notice) can fill every slot in a large
+    /// mailbox: its copies match the question's words in the subject and
+    /// sit equally close in meaning, while only one or two of them hold
+    /// the fact asked for. Documents of a bulk kind with the same
+    /// normalised title and sender form one group. The group keeps its
+    /// first fused places, filled with its strongest raw matches, one chunk
+    /// per document, and gives up the rest, so the slots go to other
+    /// documents.
+    ///
+    /// Strongest: the higher `matchStrength`, then the higher keyword
+    /// coverage, then the higher cosine to two decimals (copies of one mail
+    /// differ further down only by noise), then the newest document, then
+    /// fused order. Documents of other kinds, without a sender or a title,
+    /// or under a title of their own are left as they are, and so is a
+    /// group of one document, which the per-document cap already bounds.
+    /// A limit of 0 or less turns this off.
+    private static func collapsingRecurringDocuments(
+        _ ordered: [Candidate],
+        configuration: RetrievalConfiguration
+    ) -> [Candidate] {
+        let keep = configuration.maximumEvidencePerRecurringTitle
+        guard keep > 0 else { return ordered }
+        var groups = [String: [Int]]()
+        for (position, candidate) in ordered.enumerated() {
+            guard let key = recurrenceKey(of: candidate, configuration: configuration) else { continue }
+            groups[key, default: []].append(position)
+        }
+        func isStronger(_ lhs: Int, than rhs: Int) -> Bool {
+            let left = ordered[lhs]
+            let right = ordered[rhs]
+            let leftStrength = matchStrength(left.signals, configuration: configuration)
+            let rightStrength = matchStrength(right.signals, configuration: configuration)
+            if leftStrength != rightStrength { return leftStrength > rightStrength }
+            let leftCoverage = left.signals.lexicalCoverage ?? 0
+            let rightCoverage = right.signals.lexicalCoverage ?? 0
+            if leftCoverage != rightCoverage { return leftCoverage > rightCoverage }
+            let leftCosine = ((left.signals.cosineSimilarity ?? -1) * 100).rounded()
+            let rightCosine = ((right.signals.cosineSimilarity ?? -1) * 100).rounded()
+            if leftCosine != rightCosine { return leftCosine > rightCosine }
+            let leftDate = left.document.modifiedAt ?? left.document.createdAt ?? .distantPast
+            let rightDate = right.document.modifiedAt ?? right.document.createdAt ?? .distantPast
+            if leftDate != rightDate { return leftDate > rightDate }
+            return lhs < rhs
+        }
+        var replacement = [Int: Candidate]()
+        var removed = Set<Int>()
+        for places in groups.values {
+            var bestOfDocument = [UUID: Int]()
+            for place in places {
+                let documentID = ordered[place].chunk.documentID
+                if let best = bestOfDocument[documentID], !isStronger(place, than: best) { continue }
+                bestOfDocument[documentID] = place
+            }
+            guard bestOfDocument.count > 1 else { continue }
+            let kept = bestOfDocument.values.sorted(by: isStronger).prefix(keep)
+            for (index, place) in places.enumerated() {
+                if index < kept.count {
+                    replacement[place] = ordered[kept[kept.startIndex + index]]
+                } else {
+                    removed.insert(place)
+                }
+            }
+        }
+        guard !removed.isEmpty || !replacement.isEmpty else { return ordered }
+        return ordered.indices.compactMap { place in
+            removed.contains(place) ? nil : replacement[place] ?? ordered[place]
+        }
+    }
+
+    /// Kind, sender and title of a bulk document that may recur, or `nil`.
+    private static func recurrenceKey(of candidate: Candidate, configuration: RetrievalConfiguration) -> String? {
+        guard configuration.bulkSourceKinds.contains(candidate.source.kind),
+              let sender = candidate.document.metadata["sender"].map(normalizedRecurrenceText), !sender.isEmpty
+        else { return nil }
+        let title = normalizedRecurrenceText(candidate.document.title)
+        guard !title.isEmpty else { return nil }
+        return [candidate.source.kind, sender, title].joined(separator: "\u{1F}")
+    }
+
+    /// Case, accents, width, punctuation and spacing folded: "Your  Weekly
+    /// Digest!" and "your weekly digest" are one title. Digits stay, so
+    /// "Invoice 1041" and "Invoice 1042" are two.
+    static func normalizedRecurrenceText(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+            .split { !$0.isLetter && !$0.isNumber }
+            .joined(separator: " ")
     }
 
     /// The chunk's whole text. Only a chunk longer than the entire budget is

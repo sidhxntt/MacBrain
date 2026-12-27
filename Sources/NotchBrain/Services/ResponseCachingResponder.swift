@@ -53,7 +53,12 @@ struct ResponseCacheKey: Sendable, Hashable {
     ///    block, question-restated and host-embedded names pass the support
     ///    check, and the fallback leads with the blocks the reply cited
     ///    (answer fixes A2, A3).
-    static let pipelineVersion = 9
+    /// 10: a document's chunks and a recurring mail's copies are chosen by
+    ///    the question's word coverage, structured counts keep their date
+    ///    (dated Photos, typed Messages sender and day counts, message sums
+    ///    in the reply), and passive or pronoun subjects name no sender
+    ///    (fixes B1, B2).
+    static let pipelineVersion = 10
 
     let value: String
     let model: String

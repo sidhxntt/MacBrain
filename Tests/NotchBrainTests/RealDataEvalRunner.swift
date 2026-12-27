@@ -128,7 +128,9 @@ struct RealDataEvalRunner {
         // read as the next question's.
         let makeResponder: @Sendable (EvalTraceBox) -> StreamingChatResponder = { traces in
             StreamingChatResponder(
-                provider: provider,
+                // The blocks an answer cites, as the model saw them, are
+                // scored too (`EvalFactBlock`).
+                provider: EvalPromptRecordingProvider(base: provider) { traces.recordPromptBlocks($0) },
                 repository: repository,
                 selectedModel: { chatModel },
                 selectedEmbeddingModel: { embeddingModel },
@@ -148,7 +150,13 @@ struct RealDataEvalRunner {
                     conversation: history,
                     makeResponder: makeResponder
                 )
-                scores.append(EvalScoring.score(turn.question, outcome: outcome))
+                // A fact line that cannot be read only makes the fact-block
+                // rule stricter.
+                let factLines = (try? EvalFactBlock.expectedFactLines(
+                    for: turn.question,
+                    databaseURL: databaseURL
+                )) ?? []
+                scores.append(EvalScoring.score(turn.question, outcome: outcome, expectedFactLines: factLines))
                 historyAfterTurn.append(history + [
                     ChatMessage(role: .user, text: turn.question.question),
                     // The same grounding rule `ChatStore` applies.
@@ -420,7 +428,8 @@ struct RealDataEvalRunner {
             answer: answer,
             terminalOverride: timedOut ? "timeout" : nil,
             latency: latency,
-            citedChunkIDs: grounding.chunkIDs
+            citedChunkIDs: grounding.chunkIDs,
+            promptBlocks: traces.promptBlocks
         )
     }
 
@@ -438,13 +447,25 @@ struct RealDataEvalRunner {
     }
 }
 
-/// In-memory trace sink for one question.
+/// In-memory trace sink for one question, with the source blocks of its
+/// last chat request that carried any.
 final class EvalTraceBox: @unchecked Sendable {
     private let lock = NSLock()
     private var traces = [RetrievalTrace]()
+    private var blocks = [String: EvalPromptBlock]()
 
     func record(_ trace: RetrievalTrace) {
         lock.withLock { traces.append(trace) }
+    }
+
+    /// A later request replaces an earlier one: an over-long prompt is
+    /// retried with fewer blocks, and the corrective request repeats them.
+    func recordPromptBlocks(_ blocks: [String: EvalPromptBlock]) {
+        lock.withLock { self.blocks = blocks }
+    }
+
+    var promptBlocks: [String: EvalPromptBlock] {
+        lock.withLock { blocks }
     }
 
     var last: RetrievalTrace? {

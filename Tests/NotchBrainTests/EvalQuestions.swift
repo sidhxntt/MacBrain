@@ -17,6 +17,12 @@ struct EvalQuestion: Codable, Equatable, Sendable {
     /// Case-insensitive substring of the expected document title; empty for
     /// count, capability, and public questions.
     let expectedItemTitle: String
+    /// Optional. Titles of other items that hold the same answer (a mail
+    /// repeating what a message said), each a case-insensitive substring of
+    /// a title of any connector. Citing one counts as a citation hit, though
+    /// not for `citationHitExpected`; retrieval metrics still look for
+    /// `expectedItemTitle` only.
+    let alternateItemTitles: [String]?
     let expectedFacts: [String]
     let category: Category
     let followUpOf: String?
@@ -32,6 +38,7 @@ struct EvalQuestion: Codable, Equatable, Sendable {
         question: String,
         connector: String,
         expectedItemTitle: String,
+        alternateItemTitles: [String]? = nil,
         expectedFacts: [String],
         category: Category,
         followUpOf: String? = nil,
@@ -42,6 +49,7 @@ struct EvalQuestion: Codable, Equatable, Sendable {
         self.question = question
         self.connector = connector
         self.expectedItemTitle = expectedItemTitle
+        self.alternateItemTitles = alternateItemTitles
         self.expectedFacts = expectedFacts
         self.category = category
         self.followUpOf = followUpOf
@@ -59,6 +67,7 @@ struct EvalQuestion: Codable, Equatable, Sendable {
             question: question,
             connector: connector,
             expectedItemTitle: itemTitle ?? expectedItemTitle,
+            alternateItemTitles: alternateItemTitles,
             expectedFacts: facts,
             category: category,
             followUpOf: followUpOf,
@@ -71,6 +80,11 @@ struct EvalQuestion: Codable, Equatable, Sendable {
     var deriveConnector: String {
         let own = derive?.connector?.trimmed ?? ""
         return own.isEmpty ? connector : own
+    }
+
+    /// `alternateItemTitles` without blank entries.
+    var alternateTitles: [String] {
+        (alternateItemTitles ?? []).filter { !$0.trimmed.isEmpty }
     }
 
     static let placeholder = "TODO"
@@ -87,7 +101,8 @@ struct EvalQuestion: Codable, Equatable, Sendable {
     /// ignored. With `derive`, the written title and facts are replaced at
     /// run time, so only their `TODO` placeholders still count.
     var isUnfilled: Bool {
-        let fields = [id, question, connector, expectedItemTitle] + expectedFacts + [followUpOf ?? ""]
+        let fields = [id, question, connector, expectedItemTitle] + (alternateItemTitles ?? []) + expectedFacts
+            + [followUpOf ?? ""]
             + (derive?.placeholderFields ?? [])
         if fields.contains(where: { $0.trimmed == Self.placeholder }) { return true }
         if id.trimmed.isEmpty || question.trimmed.isEmpty { return true }

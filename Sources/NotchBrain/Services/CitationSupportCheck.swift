@@ -26,7 +26,10 @@ import Foundation
 /// - capitalised names, ignoring case and a possessive "'s", each part of a
 ///   hyphenated name on its own. A sentence's first word, a word after a
 ///   colon, dash, bracket or quote, and common words (`commonWords`,
-///   weekdays, months) are not names.
+///   weekdays, months) are not names. A name also holds when the user's
+///   question writes it (the model restating what it was asked about), or
+///   when a part of four or more letters is inside a host, address or file
+///   token of the cited block ("Lumen" in `lumentrack.app/board`).
 ///
 /// A sentence that cites an ID no block has (`[Q3]`, `[S9]` with eight
 /// blocks, an ID copied from an earlier answer) is unsupported too.
@@ -76,7 +79,11 @@ struct CitationSupportCheck: Sendable {
         dates = DatePhraseResolver(now: now, timeZone: timeZone)
     }
 
-    func check(_ answer: String, evidence: [RetrievalEvidence]) -> Result {
+    /// - Parameter question: The user's question. A name it writes is not
+    ///   the model's claim; numbers, dates and the other kinds still need a
+    ///   cited block.
+    func check(_ answer: String, evidence: [RetrievalEvidence], question: String = "") -> Result {
+        let asked = Self.wordSet(question)
         let byID = Dictionary(evidence.map { ($0.citationID, $0) }, uniquingKeysWith: { first, _ in first })
         var supports = [String: Support]()
         var result = Result()
@@ -94,7 +101,7 @@ struct CitationSupportCheck: Sendable {
                 return support
             }
             let unsupported = claims(in: sentence.text).filter { claim in
-                !blocks.contains { $0.holds(claim) }
+                !blocks.contains { $0.holds(claim, asked: asked) }
             }
             if missing.isEmpty, unsupported.isEmpty { result.supportedSentences += 1 }
             result.unsupported += unsupported.filter { seen.insert($0).inserted }
@@ -329,6 +336,16 @@ struct CitationSupportCheck: Sendable {
 
     // MARK: - Support
 
+    /// The lowercased, folded words of `text`.
+    static func wordSet(_ text: String) -> Set<String> {
+        Set(folded(text).split(whereSeparator: { !($0.isLetter || $0.isNumber) }).map(String.init))
+    }
+
+    /// The shortest name part matched inside a host, address or file token
+    /// rather than as a whole word: shorter parts sit by chance inside
+    /// unrelated hosts ("al" in `calendar.com`).
+    static let minimumAddressNameLength = 4
+
     /// One block, normalised for each kind of claim.
     struct Support: Sendable {
         /// Lowercased, diacritics folded, without `https://`, `http://` and `www.`.
@@ -336,6 +353,10 @@ struct CitationSupportCheck: Sendable {
         /// `lowered` with only letters and digits.
         let compact: String
         let words: Set<String>
+        /// The host, address and file tokens of the block (`lumentrack.app/board`,
+        /// `ada@lumen.io`, `plan-q3.md`), without a query or fragment, each
+        /// with only letters and digits.
+        let addressTokens: [String]
         let numbers: Set<String>
         /// Days the block names: (year, month, day).
         let days: [DayKey]
@@ -349,6 +370,13 @@ struct CitationSupportCheck: Sendable {
             compact = String(lowered.filter { $0.isLetter || $0.isNumber })
             let words = lowered.split(whereSeparator: { !($0.isLetter || $0.isNumber) }).map(String.init)
             self.words = Set(words)
+            // Without a query or fragment: their values are machine-made
+            // and hold letter runs by chance (`?id=a8kmarkz`).
+            addressTokens = lowered
+                .split(whereSeparator: { $0.isWhitespace || "<>()[]{}\"'`,;|".contains($0) })
+                .map { $0.prefix(while: { $0 != "?" && $0 != "#" }) }
+                .filter(CitationSupportCheck.isAddressToken)
+                .map { String($0.filter { $0.isLetter || $0.isNumber }) }
             var numbers = Set<String>()
             for match in CitationSupportCheck.ranges(of: CitationSupportCheck.numberPattern, in: lowered) {
                 numbers.insert(CitationSupportCheck.normalizedNumber(String(lowered[match])))
@@ -370,7 +398,9 @@ struct CitationSupportCheck: Sendable {
             }
         }
 
-        func holds(_ claim: Claim) -> Bool {
+        /// - Parameter asked: The words of the user's question; a name part
+        ///   among them holds (`check(_:evidence:question:)`).
+        func holds(_ claim: Claim, asked: Set<String> = []) -> Bool {
             switch claim.kind {
             case .url:
                 let address = CitationSupportCheck.normalizedAddress(claim.text)
@@ -393,8 +423,19 @@ struct CitationSupportCheck: Sendable {
                     .split(whereSeparator: { !($0.isLetter || $0.isNumber) })
                     .map(String.init)
                     .filter { $0.count > 1 }
-                return parts.allSatisfy(words.contains)
+                if parts.allSatisfy({ words.contains($0) || asked.contains($0) || insideAddress($0) }) {
+                    return true
+                }
+                // "Lumen Track" for `lumentrack.app`.
+                return parts.count > 1 && insideAddress(parts.joined())
             }
+        }
+
+        /// `part` (letters and digits) is inside one of the block's host,
+        /// address or file tokens.
+        private func insideAddress(_ part: String) -> Bool {
+            part.count >= CitationSupportCheck.minimumAddressNameLength
+                && addressTokens.contains { $0.contains(part) }
         }
     }
 
@@ -454,6 +495,22 @@ struct CitationSupportCheck: Sendable {
         if address.hasPrefix("www.") { address.removeFirst(4) }
         while let last = address.last, "/.,;:!?)\"'".contains(last) { address.removeLast() }
         return address
+    }
+
+    /// A host, web address, email or file name: a `/` or `@` between
+    /// characters, or a dot between letters or digits followed by a letter
+    /// (`example.com`, `plan.md`, but not `1.5` or a sentence's full stop).
+    static func isAddressToken<S: StringProtocol>(_ token: S) -> Bool {
+        let characters = Array(token)
+        guard characters.count > 2 else { return false }
+        for index in 1..<(characters.count - 1) {
+            let previous = characters[index - 1], next = characters[index + 1]
+            let between = (previous.isLetter || previous.isNumber) && (next.isLetter || next.isNumber)
+            guard between else { continue }
+            let separator = characters[index]
+            if separator == "/" || separator == "@" || (separator == "." && next.isLetter) { return true }
+        }
+        return false
     }
 
     private static func masking(_ text: String, _ ranges: [Range<String.Index>]) -> String {

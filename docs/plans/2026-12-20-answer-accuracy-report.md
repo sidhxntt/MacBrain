@@ -1,32 +1,159 @@
 # Answer accuracy: final report
 
-Plan: [`2026-12-20-answer-accuracy.md`](2026-12-20-answer-accuracy.md). Handoff: [`answer-accuracy-handoff.md`](answer-accuracy-handoff.md). Branch `answer-accuracy`, measured on the snapshot at f56698e and at full scale at 4f55d4d (round 1) and 63e5c92 (round 2), all on 2026-12-23, and at d6a9a4b (round 3) on 2026-12-27. Chat model qwen3:8b, embedding model nomic-embed-text, Ollama on 127.0.0.1.
+Plan: [`2026-12-20-answer-accuracy.md`](2026-12-20-answer-accuracy.md). Handoff: [`answer-accuracy-handoff.md`](answer-accuracy-handoff.md). Branch `answer-accuracy`, measured on the snapshot at f56698e and at full scale at 4f55d4d (round 1) and 63e5c92 (round 2), all on 2026-12-23, and at d6a9a4b (round 3) and 38508c2 (round 4) on 2026-12-27. Chat model qwen3:8b, embedding model nomic-embed-text, Ollama on 127.0.0.1.
 
 Every number below is an aggregate. No question text, answer, title or other personal content appears in this report. Per-run files are in `eval/results/<label>.md` and `.json` (gitignored).
 
 ## Outcome summary
 
-- **At full scale the final head answers 42/55 (76%) correctly. This is the best honest production figure.** It was measured as `SCALEfix3-d6a9a4b` on the relaunched real index (`relaunch2-20261223`, 207,651 chunks after the Messages re-chunk, all embedded): 41/55 by the model alone, 2 excerpt fallbacks, every final citation supported (35/35), 0 leaks. Retrieval is unchanged from round 2: hit@6 32/35, hit@16 33/35, MRR 0.78, evidence hit 34/37. Median latency is 3.8 s (p90 5.3 s). See [Full scale, round 3](#full-scale-round-3-answer-stage).
-- **42 includes a scoring change; the strict figure is 38/55.** From this run on, the eval credits an answer that cites a block holding every expected fact, as the model saw it, not only the expected item. 4 of the 42 are credited that way (Messages questions answered from a mail or folder copy of the same fact; none of them names Messages, so they are correct for the user). Scored the old way, round 3 moved 36 → 38 from product changes and 36 → 42 in all, with no question lost.
+- **At full scale the final head answers 46/55 (84%) correctly. This is the best honest production figure.** It was measured as `SCALEfix4-38508c2` on the relaunched real index (`relaunch2-20261223`, 207,651 chunks, all embedded). 45/55 come from the model alone, with 2 excerpt fallbacks, 34/35 final citations supported and 0 leaks. Retrieval is unchanged since round 2: hit@6 32/35, hit@16 33/35, MRR 0.78, evidence hit 34/37. Median latency is 4.4 s (p90 5.8 s), up from 3.8 s; the cause is not isolated. See [Full scale, round 4](#full-scale-round-4).
+- **The strict figure is 42/55 (76%).** Since round 3 the eval also credits an answer that cites another block holding every expected fact, as the model saw it. 4 of the 46 are credited that way. They are Messages questions answered from a mail or folder copy of the same fact, and none of them names Messages, so they are correct for the user. Counting only citations of the expected item, the expected-item citation hit is 27/37 in both rounds, and answers went 36 (round 2) → 38 (round 3) → 42 (round 4), with no question lost.
+- **Round 4 gained 4 answers and lost none** (42 → 46). `lane/b2` (dated and typed counts: Photos by capture date, Messages by day or by sender, a dated count never answered with the undated total) recovered all 3 of its structured targets, so structured went from 9/13 to 12/13. A Notes follow-up that fell back in round 3 is now a correct model answer. That gain is not attributed. `lane/b1` (choosing the chunk and recurring-mail copy that hold the question's words) recovered none of its 3 targets, and one of them now falls back. The response cache pipeline version is 10.
+- **Round 4's two investigations found no bug.** The round-3 latency rise (+541 ms) came from the run environment: Ollama throughput fell during the run, under memory pressure. The round-3 code costs about 10–20 ms per question and makes prompts smaller. The Chrome profile that fell from 8,127 to 374 chunks had its history and downloads cleared in Chrome itself on 2026-12-24, and NotchBrain mirrored that as designed.
 - **Round 3 fixed the answer stage, not retrieval.** A diagnosis of all 19 wrong answers at 63e5c92 found the losses stable (4 runs, the same 19 IDs) and the prompt budget innocent (nothing dropped). Three lanes were merged: `lane/a1` (eval scorer), `lane/a2` (own records before bulk mail, folder and browser blocks; long bulk excerpts cut to the matched part; conflicting values named; same-title copies newest first) and `lane/a3` (the support check accepts names restated from the question or inside an address; the fallback leads with the cited blocks). Messages went from 2/9 to 6/9 and fallbacks from 6 to 2.
-- **The remaining gap to the snapshot is 1 question** (42/55 against 43/55 at `FINALsnap-f56698e`, on a different, smaller index; 41 against 39 by the model check). Of the 13 still wrong at full scale, 6 have the expected item in the evidence, 4 are structured counts (a date or sender dropped, browser history not routed) and 3 are retrieval misses.
+- **Full scale is now above the snapshot figure:** 46/55 against 43/55 at `FINALsnap-f56698e`, which is a different, smaller index that was not re-measured after round 1. By the expected-item rule it is 42 against 43, and by the model check 45 against 39. Of the 9 still wrong at full scale, 5 have the expected item in the evidence, 1 is a browser count with no count route, and 3 are retrieval misses.
 - **Round 2** merged four scale fixes (`lane/s1`, `s4`, `s5`, `s6`) and lifted the full-scale figure from 33/55 (`SCALEderive-ff9a8d6`) to 36/55 (`SCALEfix2-63e5c92`). See [Full scale, round 2](#full-scale-round-2).
 - **From `SCALEderive-ff9a8d6` on, 5 structured truths are computed from the index under test** (`derive`: three counts, newest mail, oldest mail). Earlier full-scale runs (`SCALEbase-b13e986` 33/55, `SCALEfix-4f55d4d` 32/55) scored those 5 against hand-refreshed values, so they are not exactly comparable on them. Re-scored with `derive`, the round-1 head gives 33/55.
-- **The old code on the pre-relaunch production index scored 26/55 (47%)** (`BASELINEscale-7eab9bb`). That index held only 58 vectors, so the run used keyword search only. It is a different, smaller index (2,598 mails, 403 Messages items), so treat 26 → 42 as indicative, not a same-index comparison.
+- **The old code on the pre-relaunch production index scored 26/55 (47%)** (`BASELINEscale-7eab9bb`). That index held only 58 vectors, so the run used keyword search only. It is a different, smaller index (2,598 mails, 403 Messages items), so treat 26 → 46 as indicative, not a same-index comparison.
 - **On the small snapshot, answer accuracy rose from 28/55 (51%) to 43/55 (78%).** Both runs used the same pre-relaunch snapshot of 4,232 chunks (`BASELINE-7eab9bb` → `FINALsnap-f56698e`). Retrieval improved too: hit@6 went from 25/32 to 32/35, hit@16 from 27/32 to 33/35, MRR from 0.75 to 0.90, and evidence hit from 26/35 to 32/35. The round-2 and round-3 fixes were not re-measured on this snapshot.
 - **The first relaunch eval (`FINALrelaunch-f56698e`, 21/55) was invalid, and Task C5 fixed its cause.** The Code folder source had indexed this repository's own eval files, which hold the expected facts. The folder connector now skips files Git ignores. On the re-sync this cut the folder from 15,901 to 15,120 items, and the repository's `eval/` files and workspace notes from 163 items to the 2 files Git tracks.
-- **No leaks.** No general question used local content on the real-data eval at baseline, at the final head on the snapshot, or in any full-scale run, including `SCALEfix3-d6a9a4b`. The only real leak, in one intermediate Task 8 round (`T8r2-94e688a`), was never merged.
-- **The relevance gate passes the unseen held-out set v3.** It was measured once at f56698e with real vectors. General-question leaks were 5/130 (3.8%, target ≤5%), generic-"I" questions 1/20, and personal recall 103/120 (0.86, target ≥0.75). The intent check took 137 ms median and 165 ms at most. **Held-out v1 at d6a9a4b** is identical row for row to 63e5c92 re-run the same day: leaks 2/130 and 5/20 with the same IDs as the reference, personal recall 100/120 (101/120 in the round-2 measurement; the one-row drift appears at both commits).
-- **The suspected embedding defect (handoff 6.1) was confirmed and fixed.** Embedding coverage went from 1.4% of live chunks to 100%: 4,232/4,232 on the snapshot, 214,588/214,588 after the first relaunch, 204,352/204,352 after the Git-ignore re-sync, 207,913/207,913 after the Messages re-chunk, and 202,029/202,029 on the live index after the round-3 restart.
-- **By category at full scale (`SCALEfix3-d6a9a4b`):** lookup 22/30, structured 9/13, follow-up 5/6, public 6/6 (round 2: 16/30, 9/13, 5/6, 6/6). On the snapshot (`FINALsnap-f56698e`): 24/30, 7/13, 6/6, 6/6.
-- **The citation support check (Task 11) turns unsupported model answers into excerpt fallbacks.** "Answer correct (model)" is 39/55 at FINALsnap against 43/55 at T8final; at full scale it is 41/55 with 2 fallbacks (round 2: 33/55 with 6).
-- **Tests:** `make test` at the round-3 head d6a9a4b has **not** completed (the integration run was stopped while compiling); each round-3 lane passed it at its own head, with only the known load-sensitive tests failing under load and passing alone. At 63e5c92, XCTest ran 543 tests with 0 failures (8 skipped) and Swift Testing ran 734 tests, failing only the two known load-sensitive tests (`EmbeddingVectorIndexTests` ranking deadline, FreshInstall "Semantic timeout..."), which pass alone. No section-7 guarantee suite was modified.
-- **The response cache pipeline version is now 9** (d6a9a4b), so no answer from an earlier pipeline is replayed. Answers given while vector coverage is incomplete are never cached (`lane/final`, merged as ad11e2a).
-- **The app is running on the round-3 build** (d6a9a4b). After 4 days without running it re-synced all 15 sources (all ready, no indexing job pending) and embedded the changes: 202,029/202,029 live chunks are embedded. Merging into `main` is the user's call.
+- **No leaks.** No general question used local content on the real-data eval at baseline, at the final head on the snapshot, or in any full-scale run, including `SCALEfix4-38508c2`. The only real leak, in one intermediate Task 8 round (`T8r2-94e688a`), was never merged.
+- **The relevance gate passes the unseen held-out set v3.** It was measured once at f56698e with real vectors. General-question leaks were 5/130 (3.8%, target ≤5%), generic-"I" questions 1/20, and personal recall 103/120 (0.86, target ≥0.75). The intent check took 137 ms median and 165 ms at most. **Held-out v1 at 38508c2** gives the same scores as d6a9a4b and 63e5c92: leaks 2/130 and 5/20 with the same IDs as the reference, and personal recall 100/120. No row changed its leaked, hit, terminal, intent or connector render. The round-2 measurement was 101/120. The one-row drift appears at every commit re-run since, and is attributed to the classifier on the newer Ollama.
+- **The suspected embedding defect (handoff 6.1) was confirmed and fixed.** Embedding coverage went from 1.4% of live chunks to 100%: 4,232/4,232 on the snapshot, 214,588/214,588 after the first relaunch, 204,352/204,352 after the Git-ignore re-sync, 207,913/207,913 after the Messages re-chunk, 202,029/202,029 on the live index after the round-3 restart, and 202,832/202,832 after the round-4 restart.
+- **By category at full scale (`SCALEfix4-38508c2`):** lookup 22/30, structured 12/13, follow-up 6/6, public 6/6. Round 3 was 22/30, 9/13, 5/6 and 6/6, and round 2 was 16/30, 9/13, 5/6 and 6/6. On the snapshot (`FINALsnap-f56698e`): 24/30, 7/13, 6/6, 6/6.
+- **The citation support check (Task 11) turns unsupported model answers into excerpt fallbacks.** "Answer correct (model)" is 39/55 at FINALsnap against 43/55 at T8final. At full scale it is 45/55 with 2 fallbacks (round 3: 41/55 with 2; round 2: 33/55 with 6).
+- **Tests:** `make test` at the round-4 head 38508c2 ran to completion. XCTest had 0 failures. Swift Testing ran 753 tests and failed only on load timeouts in 3 suites, and each suite passes alone: the known `EmbeddingVectorIndexTests` ranking deadline, the known FreshInstall "Semantic timeout...", and one parameterised `ConnectorAdversarialE2ETests` case, which is new to the list. No section-7 guarantee suite was modified.
+- **The response cache pipeline version is now 10** (38508c2), so no answer from an earlier pipeline is replayed. Answers given while vector coverage is incomplete are never cached (`lane/final`, merged as ad11e2a).
+- **The app is running on the round-4 build** (38508c2). After the restart all 15 sources re-synced (all ready, no indexing job pending) and 202,832/202,832 live chunks are embedded. Merging into `main` is the user's call.
 
 ## Ground-truth caveat
 
 The 55 real-data questions in `eval/questions.local.json` are **silver** ground truth. Claude wrote them from the user's own indexed data, with the user's authorisation (2026-12-20, while the user was offline). The user did not write or review them. The set has 30 lookup, 13 structured, 6 follow-up and 6 public questions over Notes (15), Messages (9), Mail (7), browser (6), Contacts (5), Reminders (5) and Photos (2). The same author also tuned the pipeline, so the set may share blind spots with the implementation. Calendar, folder and full mail bodies were not indexed when the set was written, so they are not covered. Treat a change of one or two questions as model noise. The independently authored held-out gate sets below are the stronger check on the relevance gate.
+
+## Full scale, round 4
+
+Round 3 (next section) left the full-scale head at 42/55 (38/55 counting only citations of the expected item) and two open questions: a +541 ms median latency rise, and a Chrome profile that fell from 8,127 to 374 chunks across the restart. Round 4 investigated both, built two fix lanes for root causes round 3 had left (RC5 chunk and copy choice, RC7 dated and typed counts), merged both, and measured the result on the same index and the same prepared cache as `SCALEfix3-d6a9a4b`.
+
+### Latency investigation (round 3)
+
+The full write-up is `.superpowers/sdd/2026-12-20-answer-accuracy/scale4-latency.md` (metrics only). **Verdict: the round-3 rise came from the run environment, not from code. No code fix.**
+
+- **The delta grows with run position.** The two runs asked the same 55 questions in the same order. The per-question delta had a median of +333 ms and a mean of +495 ms. For the LLM-routed questions, the median delta by run quartile was +70, +322, +559 and +1,124 ms. A fixed code cost would be about the same everywhere in the run.
+- **Questions that round-3 code never touches slowed too.** The 6 public questions have no evidence, no layout and no support check, yet they rose by +384 to +1,399 ms. The 13 connector-query questions (no model call) were flat. The questions that needed a corrective retry at 63e5c92 and not at d6a9a4b got 85–196 ms faster.
+- **Ollama slowed during the run.** Its log for SCALEfix3 shows 4 llama-server starts, one memory eviction with about 6 GiB free and no swap free, prompt evaluation rising from 1.17 to 1.61 ms per token and generation from 20.8 to 28.8 ms per token, and 30-token intent calls stalling for 1.0–1.4 s.
+- **The round-3 code is cheap and makes prompts smaller.** In debug micro-benchmarks, the layout, support check, fallback and eval block parse cost about 10–20 ms per question, under 4% of the rise. Support-check retries went from 3 to 0 and fallbacks from 6 to 2. The bulk trim cut a synthetic prompt from 5,927 to 3,162 estimated tokens. Answer length stayed about the same (median about 30 generated tokens).
+- **The controlled A/B/A/B re-run was invalid and was stopped after its first leg.** Swap rose to 12.8 of 13.3 GB, Ollama started llama-server 20 times, semantic search failed on 19 of 36 questions, and the median was 7.1 s. The partial result is kept as `eval/results/LAT4a1-INVALIDmempressure-63e5c92` and is not used.
+- **Optional harness follow-ups:** record Ollama's `prompt_eval_count`, `eval_count` and `load_duration` per question in the eval JSON, and mark a run as not comparable when any question has `semanticSearch.failed` or the models are evicted mid-run.
+
+### Browser profile drop
+
+The full write-up is `.superpowers/sdd/2026-12-20-answer-accuracy/scale4-browser.md` (aggregates, IDs and timestamps only). **Verdict: this is not a bug. Chrome's own history and download list for this profile were cleared on the browser side, and NotchBrain mirrored that as designed.**
+
+- **Which source:** `BE6A83F7`, Chrome, the `Default` profile. Its configuration is identical to the relaunch2 snapshot's. It is ready, with no error.
+- **When:** between the relaunch2 snapshot (2026-12-23 04:51 IST) and the first new visit (2026-12-24 08:12Z).
+- **The deletion pattern is a browser-side clear.** In the snapshot, history had 7,367 visited URL rows and 76 never-visited rows. On the live index, 75 of the 76 never-visited rows survive with unchanged content hashes, and 0 of the 7,367 visited rows survive. Every new row has an ID above the snapshot's maximum. No row from 2026-12-01 to 2026-12-23 is left, against 2,854 December rows in the snapshot. All 443 downloads are gone, and the 11 current ones have new IDs. Chrome's "Clear browsing data" (history and downloads) leaves exactly this. A torn copy would not.
+- **The read was not partial.** The only browser read event was an expected private-copy read on `SQLITE_BUSY`. There was no read, copy or file-check failure for the app. `last_error` is NULL, and two later syncs agreed (373, then 397 documents, growing only with new visits). The `History` file is the same file Chrome created in August, so this is not a new profile.
+- **No code changed it.** No commit since the snapshot touches browser reads, reconcile or `LocalLibraryAccess`. The connector reads `urls` by last visit with a 10,000-row cap and no date window. 7,443 rows is under the cap.
+- **Not checked directly:** Chrome's own tables were not queried. The sandbox refuses the profile folder, and a private-copy aggregate read was denied. The conclusion rests on the app's index, file metadata and logs.
+- **Optional, separate from this incident:** the 10,000-URL cap silently drops older history on heavier profiles, which is a product decision. `LocalLibraryAccess.withSnapshot` copies files while Chrome may be writing and could use the SQLite backup API instead.
+
+### Lanes
+
+| Lane (head) | Cause | Change | Review | Merged |
+|---|---|---|---|---|
+| `lane/b1` (cd54272) | RC5 | `HybridEvidenceRetriever` chooses a document's chunks, and which copies of a recurring mail are kept, by the larger of the keyword list's coverage and a raw coverage of the question's words (title, metadata and chunk text). The leading own record offers its first 2 chunks together. For at most 2 recurring bulk mail groups with no candidate copy holding every question word, a narrow probe (every title term and at least one other question word, within the scope, up to 64 chunks) can swap in a better-matching copy within the group's own places. The gate, the bulk-share rule and the round-3 layout are unchanged. hit@6 and hit@16 cannot change by construction | Approved | 8a3f16c |
+| `lane/b2` (822db9f, on 5123fd0) | RC7 | A count question with a resolvable date never falls back to the undated connector count. New typed Photos operation by capture date, with a split by media type. Messages counts by day or by sender go to the typed Messages query: counting verbs, the sender as subject ("has X sent me"), role words ("from the sender X"), and phone numbers matched by digits. "How many messages" leads with the number of messages, not conversation days. Fix round 1: forms of "be", pronouns and adverbs are never a sender, and "exchange" and "thread" stay topics outside Messages | Approved after fix round 1 | e93956f |
+
+Integration: both lanes were merged with `--no-ff` without conflicts (they touch different files). 38508c2 bumps the response cache pipeline version from 9 to 10, because b1 changes which chunk and copy become evidence and b2 changes structured routing and answer text. No lane adds a migration, needs a re-index or was reverted. **`make test` at 38508c2 ran to completion** under the test lock. XCTest had 0 failures. Swift Testing ran 753 tests in 83 suites and recorded 6 issues in 3 suites, all load timeouts, and each suite passes alone: `EmbeddingVectorIndexTests` ranking deadline (4 issues, known; 14/14 alone), FreshInstall "Semantic timeout..." (known; 5/5 alone) and one parameterised `ConnectorAdversarialE2ETests` case that timed out (not on the known list; the suite passes alone, 2 tests and 198 cases). The make target exited 2 because of these. No section-7 suite was modified.
+
+Lane deferrals (detail in `task-b1-report.md`, `task-b2-report.md`):
+- b1: raw coverage is computed for every fused candidate, although only multi-chunk documents and recurring groups read it (about 7 ms for 60 chunks in a standalone benchmark). The probe adds up to 2 groups × (1–2 FTS queries + 1 column query + a header read), and that cost is unmeasured on the real index. The probe's database calls use `try?`, so a failure skips the probe with no log line. Probed copies carry no cosine, so a question accepted on meaning alone drops them. Their coverage signals come from the raw word match, not from FTS. The strongest-chunk ordering now uses raw coverage at every strength, also in the keyword stage the gate reads.
+- b2: the date resolver runs on every connector-step prompt, not only count questions (microseconds). "How many emails did we exchange" still goes to evidence search. A lowercase name that is also a structural word is not read as a sender. A Photos split skips items with an empty media type, so it may not add up to the total. A contact name whose stored handle is only a number or address still falls back, because a Contacts lookup would cross the scope rule.
+
+RC3, RC6 and RC8 were not built.
+
+### Results
+
+`SCALEfix4-38508c2` reused the prepared cache of `relaunch2-20261223` (207,651 of 207,651 chunks embedded, schema 30, chunker 2, Messages chunker 201) with qwen3:8b and nomic-embed-text. It skipped no question, and semantic search failed on none.
+
+| Run | Answer correct (any rule) | Answer correct (expected item only) | Correct (model) | hit@6 | hit@16 | MRR | Evidence hit | Citation hit (any rule / expected item) | Citation supported | Leaks | Fallback | Latency median / p90 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `SCALEfix2-63e5c92` | 36/55 (65%) | 36/55 | 33/55 | 32/35 | 33/35 | 0.78 | 34/37 | – / 27/37 | 31/34 | 0 | 6 | 3,247 / 4,670 ms |
+| `SCALEfix3-d6a9a4b` | 42/55 (76%) | 38/55 | 41/55 | 32/35 | 33/35 | 0.78 | 34/37 | 31/37 / 27/37 | 35/35 | 0 | 2 | 3,788 / 5,264 ms |
+| **`SCALEfix4-38508c2`** | **46/55 (84%)** | **42/55 (76%)** | 45/55 | 32/35 | 33/35 | 0.78 | 34/37 | 31/37 / 27/37 | 34/35 | 0 | 2 | 4,439 / 5,773 ms |
+| `FINALsnap-f56698e` (snapshot, for reference) | 43/55 (78%) | 43/55 | 39/55 | 32/35 | 33/35 | 0.90 | 32/35 | – (expected item only) | 31/33 | 0 | 4 | 2,210 / 3,821 ms |
+
+"Expected item only" is the old scoring rule. It drops the answers credited only because they cite another block that holds every expected fact. In SCALEfix3 and SCALEfix4 these are the same 4 Messages questions. SCALEfix2's expected-item citation figure is derived from the per-question comparison.
+
+Per connector, SCALEfix3 → SCALEfix4 (retrieval and citation columns did not change on any connector):
+
+| Connector | n | Answer correct, any rule | Answer correct, expected item | Correct (model) | Fallback | Citation hit, any rule / expected item | hit@6 | MRR | Evidence hit |
+|---|---:|---|---|---|---|---|---|---|---|
+| (public, no connector) | 6 | 6/6 → 6/6 | 6/6 → 6/6 | 6/6 → 6/6 | 0 → 0 | – | – | – | – |
+| appleMail | 7 | 6/7 → 6/7 | 6/7 → 6/7 | 6/7 → 6/7 | 0 → 0 | 4/5 / 4/5 | 3/3 | 0.61 | 5/5 |
+| appleNotes | 15 | 11/15 → 12/15 | 11/15 → 12/15 | 10/15 → 11/15 | 2 → 2 | 11/13 / 11/13 | 13/13 | 0.89 | 13/13 |
+| browserProfile | 6 | 3/6 → 3/6 | 3/6 → 3/6 | 3/6 → 3/6 | 0 → 0 | 4/5 / 4/5 | 5/5 | 0.68 | 4/5 |
+| contacts | 5 | 4/5 → 4/5 | 4/5 → 4/5 | 4/5 → 4/5 | 0 → 0 | 3/4 / 3/4 | 3/4 | 0.75 | 3/4 |
+| messages | 9 | 6/9 → 8/9 | 2/9 → 4/9 | 6/9 → 8/9 | 0 → 0 | 6/7 / 2/7 | 5/7 | 0.64 | 6/7 |
+| photos | 2 | 1/2 → 2/2 | 1/2 → 2/2 | 1/2 → 2/2 | 0 → 0 | 1/1 / 1/1 | 1/1 | 1.00 | 1/1 |
+| reminders | 5 | 5/5 → 5/5 | 5/5 → 5/5 | 5/5 → 5/5 | 0 → 0 | 2/2 / 2/2 | 2/2 | 1.00 | 2/2 |
+
+By category, SCALEfix3 → SCALEfix4, any rule (expected item only):
+- lookup: 22/30 → 22/30 (19 → 19). Citation hit 24/30 / 21/30 in both runs. Citation supported 30/30 → 29/30, fallbacks 0 → 1.
+- structured: 9/13 → 12/13 (9 → 12). Citation 2/2 / 2/2.
+- follow-up: 5/6 → 6/6 (4 → 5). Model answers 4 → 5, fallbacks 2 → 1. Citation 5/5 / 4/5.
+- public: 6/6 → 6/6.
+
+Reading the numbers:
+- **4 answers gained, none lost.**
+  - b2 recovered all 3 of its RC7 targets: structured-messages-from-sender (now a typed Messages count, so it no longer runs semantic search; hence 36/36 semantic against 37/37), structured-messages-on-date and structured-photos-on-date.
+  - followup-pronoun-notes-idea is now an accepted, correct model answer, where SCALEfix3 had an excerpt fallback. RC3, the fix proposed for it, was not built, so the gain is not attributed. It may come from b1's second chunk for the leading note, or from model variation.
+- **b1 recovered none of its 3 RC5 targets on the full index.** notes-target-count-paraphrase, notes-checklist-site-paraphrase and mail-preview-app-paraphrase are still wrong. Evidence hit, hit@6, citation hit and expected-item citation hit did not change on any question. notes-target-count-paraphrase went from a model answer to an excerpt fallback: one of its two cited sentences was unsupported and the retry did not fix it. It was wrong before too, but this is why citation supported fell to 34/35 and lookup fallbacks rose to 1. Which chunk or copy b1 put in each prompt was not traced in this run.
+- **Against SCALEfix2: 10 gained, none lost.**
+- **Full scale is now above the snapshot figure** (46/55 against 43/55 at `FINALsnap-f56698e`; 42 against 43 by the expected-item rule). The snapshot was not re-measured after round 1 and is a different, smaller index, so this is not like for like.
+- **The 9 still wrong:**
+  - 5 have the expected item in the evidence: browser-tracker-site-paraphrase, mail-preview-app-paraphrase, notes-checklist-site-paraphrase, notes-deadline-paraphrase and notes-target-count-paraphrase.
+  - 1 is structured: structured-browser-count. Browser history has no count route, so it goes to evidence search.
+  - 3 are retrieval misses: browser-archive-count, contacts-rental-paraphrase and messages-error-code.
+- **Latency rose again: median +651 ms (3,788 → 4,439), p90 +509 ms.** The slowest question was faster (9.3 → 8.5 s). The cause was not isolated, and the pattern differs from round 3:
+  - The per-question delta has a median of +403 ms and a mean of +447 ms.
+  - For the LLM-routed questions, the median delta by run quartile is +1,389, +560, +453 and +105 ms. So the delta is front-loaded rather than growing through the run.
+  - The 6 public questions, which no round-4 code touches, moved by −585 to +887 ms. The 13 connector-query questions moved by 0 to +89 ms.
+  - Swap was 4.9 of 6 GB used before the run.
+  - This points mainly at the environment again: a cold or contended model early in the run. But b1's recurring-mail probe and raw-coverage pass run on most hybrid searches, and their cost on the real index is unmeasured. A code share of a few tens of milliseconds cannot be ruled out.
+  - Re-measure SCALEfix3 and SCALEfix4 heads back to back, with healthy memory, before tuning.
+- **Ablations: none.** The plan calls for one only when a round shows no gain. SCALEfix4 gained 4. An ablation of b1 alone (SCALEfix4 without it) would show whether b1 is neutral on the full index. It was not run.
+
+### Held-out v1 at 38508c2
+
+Held-out v1 (270 rows, real nomic-embed-text, production qwen3:8b intent check) gives the same scores as d6a9a4b:
+- General-question leaks: 2/130 (pub-030, pub-099).
+- Generic-"I" leaks: 5/20 (pub-074, pub-078, pub-079, pub-085, pub-086).
+- Personal recall: 100/120. The expected document is in the evidence for 102 and among the candidates for 115. The 20 misses have the same IDs as at d6a9a4b.
+- No row changed its leaked, hit, evidence hit, terminal, intent label, intent decision or connector render. One row (per-093, generative) swapped one non-expected evidence document for another and still hits.
+- By phrasing class: codename 11/14, date-relative 9/16, follow-up 9/12, generative 13/14, Hinglish 11/12, implicit 5/10. My-possessive, people-actor and private-attribute are at full recall.
+- Intent-check latency: median 271 ms, p90 367 ms, max 636 ms (163 / 187 / 565 ms at d6a9a4b).
+- The run is valid: 0 rows had the classifier unavailable, and the Ollama log has no out-of-memory lines.
+
+### Restart on the round-4 build
+
+`make stop` and `make start` at 38508c2 (2026-12-27 20:27; the build was already current). Checked with aggregate SQL (`scripts/index-diagnostics.sh` and counts only):
+- At 20:35 all 15 sources had a successful sync after the launch with no error, no indexing job was pending or running, and 202,832/202,832 live chunks were embedded (100%) under the current index identifier. 714 vectors were written after the launch (20:27–20:35). The 2 failed embedding jobs are the old ones (Ollama unreachable) and do not affect coverage.
+- Live chunks went from 202,235 just before the restart to 202,832: the folder source grew by 594 chunks (101,551 → 102,145) and three browser profiles by 1 each. Every other source kept its count. No chunker version changed in round 4, so nothing was re-chunked or re-embedded for the new build.
+- Browser profile chunk counts after the restart: 575, 449, 416, 129, 74, 1 and 0 (1,644 in all over 7 profiles; 1,641 before the restart). The Chrome `Default` profile whose history was cleared in Chrome (`BE6A83F7`) holds 449, up from 374 at the round-3 restart and 397 at 19:26 as new visits arrive; the relaunch2 snapshot still holds 8,127 for it.
+- Swap was 13.2 of 14.3 GB used at the restart, so the machine was under memory pressure; the app and Ollama kept running.
+
+### What remains
+
+- **Answer stage, 5 questions with the item in evidence.** These are RC5 (notes-target-count-paraphrase, notes-checklist-site-paraphrase, mail-preview-app-paraphrase: b1 did not recover them, so trace which chunk and copy reached each prompt at 38508c2) and the RC2 cases the layout did not fix (notes-deadline-paraphrase, browser-tracker-site-paraphrase). notes-target-count-paraphrase now also falls back on an unsupported sentence.
+- **Structured: browser counts (RC6), 1 question.** Browser history has no count route.
+- **Retrieval, 3 questions.** browser-archive-count (false general label, RC6), contacts-rental-paraphrase (RC8) and messages-error-code (the question's wording narrows the scope to the folder source).
+- **RC3 (one corrective request for an uncited reply)** was not built. Its target question now passes for another reason, so the fix is unproven at full scale.
+- **Latency.** The median at full scale is now 4.4 s (p90 5.8 s). Run the A/B/A/B script (`lat4tools/abrun.sh` in the session scratchpad) when swap is under about 5 GB, add per-question Ollama token and load counts to the eval JSON, and measure b1's probe cost on the real index.
+- **An ablation of b1** to confirm it is neutral on the full index, or to remove it if it only adds latency.
+- **Load-sensitive tests:** `ConnectorAdversarialE2ETests` joins the list (one case timed out under `make test` load).
+- **Lane deferrals** for b1 and b2 are listed under [Lanes](#lanes) above.
+- **Eval file follow-ups** (these need the user's permission to edit `eval/questions.local.json`): state the unit in structured-messages-on-date ("how many messages"). Add `alternateItemTitles` where a Messages fact is duplicated in other sources.
 
 ## Full scale, round 3 (answer stage)
 
@@ -123,7 +250,7 @@ Held-out v1 (270 rows, real nomic-embed-text, production qwen3:8b intent check w
 
 `make stop` and `make start` at d6a9a4b (2026-12-27 19:10). The app had not run since 2026-12-23, so the first refresh tick (5 minutes after launch) re-synced all 15 sources and embedded what had changed. Checked with aggregate SQL (`scripts/index-diagnostics.sh` and counts only):
 - At 19:18 all 15 sources had a successful sync after the launch with no error, no indexing job was pending or running, and 202,029/202,029 live chunks were embedded (100%) under the current index identifier. 9,186 vectors were written after the launch. The 2 failed embedding jobs are old ones (Ollama unreachable) and do not affect coverage.
-- Live chunks went from 207,942 before the restart to 202,029. The folder source grew by 1,673 chunks and Messages by 146; one browser profile went from 8,127 to 374 chunks, which is the browser's own history changing (round 3 changed no connector code; the history itself was not inspected). Other sources moved by a few chunks.
+- Live chunks went from 207,942 before the restart to 202,029. The folder source grew by 1,673 chunks and Messages by 146; one browser profile went from 8,127 to 374 chunks. Round 4 traced this to Chrome itself: the profile's history and download list were cleared on the browser side on 2026-12-24. 75 of 76 never-visited URL rows were kept and 0 of 7,367 visited rows, new visits start at 2026-12-24 08:12Z, and the index mirrors the browser as designed (see [Browser profile drop](#browser-profile-drop)). Other sources moved by a few chunks.
 - No chunker version changed in round 3, so nothing was re-chunked for the new build. Ollama was started as the desktop app (`open -a Ollama`) so it outlives the session.
 
 ### What remains
@@ -523,6 +650,7 @@ No section-7 guarantee suite was modified. These are `SourceAccessRetrievalTests
   - A paused source over a verified index is searchable.
 - **Task C3 (Mail, Messages).** Messages and Mail tests use fixture stores in place of canned SQL text. `From:` includes the display name. Trash mail is indexed and labelled; Junk and Drafts are not.
 - **Task C4 (folder).** Two extensionless-file fixtures were reshaped (assertions unchanged), because one 9,000-character line is now treated as minified.
+- **Round 4, `lane/b2` (RC7).** Three Messages count answers in `StructuredFixRoundOneTests` and `StructuredFixRoundTwoTests` changed wording only: a question about the user's sent messages now leads with the number of messages ("You sent 2 messages in 1 conversation …" in place of "I found 1 conversation (2 messages) …"). The sums checked are the same. `lane/b1` changed no existing assertion.
 
 ## Things not done
 
@@ -531,7 +659,7 @@ No section-7 guarantee suite was modified. These are `SourceAccessRetrievalTests
 - **6.8 reranking: not added.** Only 1 question sits between rank 7 and 16 (hit@6 32/35, hit@16 33/35), so the handoff's condition is not met.
 - **6.6 graph expansion: off by default** (`RetrievalConfiguration.graphExpansionEnabled`). It was not re-evaluated.
 - **9.2 scope question for the user.** A possessive or writing request that the intent check labels general (for example a birthday message for a relative) still reaches the model when there is no evidence. The implementation follows the plan's "clearly about the user's own data". Whether a general label combined with an ask for the user's record should get the deterministic reply is open.
-- **Accuracy at full scale.** The final head scores 42/55 on the full index (38/55 counting only citations of the expected item) against 43/55 on the snapshot. Round 3 left RC3 and RC5 to RC8 unbuilt; see [What remains](#what-remains).
+- **Accuracy at full scale.** The final head scores 46/55 on the full index (42/55 counting only citations of the expected item), against 43/55 on the snapshot. Round 4 built RC5 and RC7. RC7 recovered its 3 targets and RC5 none. RC3, RC6 and RC8 are not built. See [What remains](#what-remains).
 - **Whole-branch Important finding: now merged** (ad11e2a, see above). Trade-off: if the embedding model stays missing, personal and scoped answers are not cached.
 - **Task 11 minors:**
   - A capitalised name after "Label:" in a bullet is not checked as a name.
@@ -558,17 +686,40 @@ No section-7 guarantee suite was modified. These are `SourceAccessRetrievalTests
 
 Claude has not pushed, opened a pull request, merged into `main` or changed `main`. These steps are the user's.
 
-1. **Expect about 42/55 (76%) on your full index.** That counts an answer citing another of your sources that holds the same fact (for example a mail instead of the expected Messages day); counting only the expected item it is 38/55. The weak spots left are structured counts (dates and senders), a few answers that pick the wrong chunk or copy of a found item, and 3 retrieval misses.
-2. **Run `make test` at d6a9a4b before merging.** The round-3 integration run did not complete. Each lane passed on its own.
-3. **Review `answer-accuracy` and merge it into `main`.** Final head d6a9a4b (plus this report). Merging it moves a real database to schema 30. Migration 25 drops all stored vectors and the app re-embeds them, which took about 1 h 45 min here; the Messages chunker version 201 re-chunks Messages once more (under a minute here). Your live database is already at schema 30 with Messages at version 201, because the app runs from this branch. The cache pipeline version 9 means earlier cached answers are not replayed.
-4. **Optionally allow the eval file edits** that round 3 left alone: `alternateItemTitles` and day-qualified Messages titles in `eval/questions.local.json` where a fact is duplicated in other sources, and the unit in the Messages-on-a-date count entry.
-5. **Look at the remaining root causes** in [What remains](#what-remains): RC3 (uncited follow-up replies), RC5 (chunk and copy choice), RC6 (browser counts, a false general label), RC7 (dated and typed counts), RC8 (contacts retrieval), the lane deferrals, and latency (median 3.8 s at full scale; re-measure back to back before tuning).
-6. **Permissions.** Nothing needs granting now: every connector is ready. Keep the existing Full Disk Access, Automation (Mail, Notes) and Calendar/Reminders/Contacts/Photos grants. A rebuilt or re-signed app may cause macOS to ask again. Developer tools must stay installed for the Git-ignore rule to apply; without them folders are indexed in full. Add a Git repository source if you want Git covered; none is configured.
-7. **Decide the 9.2 question above** (a general label combined with a request about your own records).
-8. **Clean up when satisfied.**
-   - Worktrees and lane branches: 4 worktrees remain under `~/Library/Caches/notchbrain-worktrees/` (`a1`, `a2`, `a3` and the eval worktree `evalrun`; `git worktree list`), and 32 `lane/*` and `eval/*` branches, among them `lane/a1` to `lane/a3` and `eval/t8c`. Every merged lane is in `answer-accuracy`; `lane/pipe`, `lane/pipe-t2fix` and `lane/docs` are older work. Remove with `git worktree remove <path>` and `git branch -D <branch>` once `answer-accuracy` is merged.
+1. **Expect about 46/55 (84%) on your full index.** That counts an answer that cites another of your sources holding the same fact, for example a mail instead of the expected Messages day. Counting only the expected item, it is 42/55. The weak spots left:
+   - 5 answers where the found item is in the evidence but the answer misses the fact;
+   - browser history counts, which have no count route;
+   - 3 retrieval misses.
+2. **`make test` at 38508c2 has run to completion.** Only load timeouts failed, and each of those suites passes alone. If you want a clean run, re-run it on a quiet machine before merging. `ConnectorAdversarialE2ETests` timed out once under load and is now on the load-sensitive list.
+3. **Review `answer-accuracy` and merge it into `main`.** The final head is 38508c2, plus this report.
+   - Merging moves a real database to schema 30. Migration 25 drops all stored vectors and the app re-embeds them, which took about 1 h 45 min here.
+   - Messages chunker version 201 re-chunks Messages once more, which took under a minute here.
+   - Your live database is already at schema 30 with Messages at version 201, because the app runs from this branch.
+   - Cache pipeline version 10 means earlier cached answers are not replayed.
+   - Round 4 needs no re-index.
+4. **Your Chrome history clear (browser investigation).** Chrome's history and download list for its `Default` profile were cleared in Chrome on 2026-12-24, and NotchBrain now holds only what Chrome holds. Nothing in the app needs fixing. Two things are yours to do:
+   - **If you did not mean to clear it,** NotchBrain cannot restore it into Chrome.
+   - **If you did mean to clear it,** the deleted history is still on disk in this work's copies. These are the eval snapshots `eval/snapshots/relaunch2-20261223` and `relaunch-20261223` (7,886 documents for that profile in each), `relaunch-20261223-noevalfiles` and the prepared eval cache `~/Library/Caches/notchbrain-evalcache/prepcache-s5`. Delete them (step 9) once you no longer need the full-scale eval.
+   - **Optional:** allow an aggregate read of a copy of Chrome's `History` file (counts and date range of `visits`, the `downloads` count, `PRAGMA freelist_count`) if you want the clear confirmed from Chrome's own tables. The sandbox and the auto-mode classifier blocked that read here.
+   - **Optional:** a heavier profile than this one would lose its oldest history to the connector's 10,000-URL cap. Raising the cap is a product decision.
+5. **Optionally allow the eval file edits** that rounds 3 and 4 left alone, in `eval/questions.local.json`:
+   - state the unit in structured-messages-on-date ("how many messages");
+   - add `alternateItemTitles` and day-qualified Messages titles where a fact is duplicated in other sources.
+6. **Look at the remaining causes** in [What remains](#what-remains):
+   - RC5 (b1 did not recover its targets; trace which chunk and copy reached each prompt);
+   - RC2 leftovers;
+   - RC3 (uncited follow-up replies);
+   - RC6 (browser counts, a false general label);
+   - RC8 (contacts retrieval);
+   - an ablation of b1;
+   - the lane deferrals;
+   - latency: median 4.4 s at full scale. Re-measure back to back with healthy memory before tuning. Swap was 13.2 of 14.3 GB used at the round-4 restart, so close other large apps first.
+7. **Permissions.** Nothing needs granting now: every connector is ready. Keep the existing Full Disk Access, Automation (Mail, Notes) and Calendar/Reminders/Contacts/Photos grants. A rebuilt or re-signed app may cause macOS to ask again. Developer tools must stay installed for the Git-ignore rule to apply; without them folders are indexed in full. Add a Git repository source if you want Git covered; none is configured.
+8. **Decide the 9.2 question above** (a general label combined with a request about your own records).
+9. **Clean up when satisfied.**
+   - Worktrees and lane branches: 6 worktrees remain under `~/Library/Caches/notchbrain-worktrees/` (`a1`, `a2`, `a3`, `b1`, `b2` and the eval worktree `evalrun`; `git worktree list`), and 34 `lane/*` and `eval/*` branches, among them `lane/a1` to `lane/a3`, `lane/b1`, `lane/b2` and `eval/t8c`. Every merged lane is in `answer-accuracy`; `lane/pipe`, `lane/pipe-t2fix` and `lane/docs` are older work. Remove with `git worktree remove <path>` and `git branch -D <branch>` once `answer-accuracy` is merged.
    - Delete the pre-relaunch backup in `~/Library/Application Support/MacBrain/backup-pre-answer-accuracy-20261223/` (12.3 GB).
    - Delete the eval snapshots under `eval/snapshots/` (gitignored): `prerelaunch-20261223` (4.8 GB), `relaunch2-20261223`, `relaunch-20261223` and `relaunch-20261223-noevalfiles` (1.9 GB each), and the three small baseline copies (about 50 MB). Keep `relaunch2-20261223` if you want to re-run the full-scale eval.
-   - The prepared full-scale eval cache (`~/Library/Caches/notchbrain-evalcache/prepcache-s5`, 1.9 GB, reused by `SCALEfix2` and `SCALEfix3`) can be deleted once you no longer re-run the full-scale eval. The held-out v1 and v3 results and harnesses live in the session scratchpad, which can be wiped; copy them if you want to keep them. The round-3 held-out run left two exported source folders there (`heldout-v1/src-63e5c92`, `src-d6a9a4b`, about 0.5 GB each) that can be deleted.
+   - The prepared full-scale eval cache (`~/Library/Caches/notchbrain-evalcache/prepcache-s5`, 1.9 GB, reused by `SCALEfix2`, `SCALEfix3` and `SCALEfix4`) can be deleted once you no longer re-run the full-scale eval. The held-out v1 and v3 results and harnesses live in the session scratchpad, which can be wiped; copy them if you want to keep them. The round-3 held-out run left two exported source folders there (`heldout-v1/src-63e5c92`, `src-d6a9a4b`, about 0.5 GB each) that can be deleted. The round-4 held-out run left `.superpowers/sdd/2026-12-20-answer-accuracy/heldout-v1-harness/src-38508c2` (about 0.5 GB, gitignored), which can be deleted too.
    - Delete the questions-file backups `eval/questions.local.json.bak-20261223`, `.bak2-20261223` and `.bak3-20261223` once you no longer need them. Add `eval/*.local.json.bak*` to `.gitignore` if you want the pattern shared; it is only in `.git/info/exclude` today.
-9. **Optional.** Run the 9.4 comparison with a larger local model via `NOTCHBRAIN_LIVE_CHAT_MODEL`.
+10. **Optional.** Run the 9.4 comparison with a larger local model via `NOTCHBRAIN_LIVE_CHAT_MODEL`.

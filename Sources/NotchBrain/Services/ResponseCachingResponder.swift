@@ -48,7 +48,12 @@ struct ResponseCacheKey: Sendable, Hashable {
     /// 8: candidates are federated by connector kind, dated records keep the
     ///    fused top, Messages days are windowed, recurring bulk mails are
     ///    collapsed (scale fixes S1, S4, S5, S6).
-    static let pipelineVersion = 8
+    /// 9: accepted evidence is laid out answering-record first with bulk
+    ///    excerpts cut around the query, conflicting values are named per
+    ///    block, question-restated and host-embedded names pass the support
+    ///    check, and the fallback leads with the blocks the reply cited
+    ///    (answer fixes A2, A3).
+    static let pipelineVersion = 9
 
     let value: String
     let model: String

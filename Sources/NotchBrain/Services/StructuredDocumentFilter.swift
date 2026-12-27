@@ -53,6 +53,9 @@ struct StructuredDocumentFilter: Equatable, Sendable {
     /// Total the user's own messages (`myMessageMarker` in the text) instead
     /// of `sumKey`. The database counts them in SQL over the matches only.
     var sumsMessagesByMe = false
+    /// A metadata value to count the matches by (`mediaType`), decided on
+    /// the candidates' metadata on both paths.
+    var breakdownKey: String?
 
     init(
         predicates: [StructuredDocumentPredicate],
@@ -60,7 +63,8 @@ struct StructuredDocumentFilter: Equatable, Sendable {
         orderKey: String,
         order: StructuredOrder,
         sumKey: String? = nil,
-        sumsMessagesByMe: Bool = false
+        sumsMessagesByMe: Bool = false,
+        breakdownKey: String? = nil
     ) {
         self.predicates = predicates
         self.refinements = refinements
@@ -68,6 +72,19 @@ struct StructuredDocumentFilter: Equatable, Sendable {
         self.order = order
         self.sumKey = sumKey
         self.sumsMessagesByMe = sumsMessagesByMe
+        self.breakdownKey = breakdownKey
+    }
+
+    /// How many of `documents` hold each non-empty value of `breakdownKey`.
+    func breakdown(of documents: [ConnectorDocument]) -> [String: Int] {
+        guard let breakdownKey else { return [:] }
+        var counts: [String: Int] = [:]
+        for document in documents {
+            let value = (document.metadata[breakdownKey] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty else { continue }
+            counts[value, default: 0] += 1
+        }
+        return counts
     }
 
     /// Applies `refinements` to documents that passed `predicates`, in order.

@@ -488,7 +488,8 @@ actor LocalSourceRepository {
                 totalCount: matches.count,
                 totalMessages: totalMessages,
                 capturedAt: now,
-                coverage: coverage
+                coverage: coverage,
+                breakdown: filter.breakdown(of: matches)
             )
         } catch {
             return .failed(error.localizedDescription)

@@ -321,7 +321,7 @@ struct StructuredAnswerRoundOneTests {
         let answer = await fixture.service.answer(
             for: try #require(structured("how many messages did I send yesterday")), scope: [.messages]
         )
-        #expect(answer.text.hasPrefix("I found 1 conversation (2 messages) on Mon 21 Dec:"))
+        #expect(answer.text.hasPrefix("You sent 2 messages in 1 conversation on Mon 21 Dec:"), "\(answer.text)")
         let to = await fixture.service.answer(
             for: try #require(structured("messages to Ana yesterday")), scope: [.messages]
         )

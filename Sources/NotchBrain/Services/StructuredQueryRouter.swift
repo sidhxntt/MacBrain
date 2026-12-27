@@ -33,7 +33,9 @@ struct StructuredQueryRouter: Sendable {
             }
             kind = only
         } else {
-            guard !isPublicConcept, let noun = Self.nounKind(in: normalized) else { return nil }
+            guard !isPublicConcept,
+                  let noun = Self.nounKind(in: normalized) ?? Self.photoNounKind(in: normalized)
+            else { return nil }
             kind = noun
         }
 
@@ -73,6 +75,14 @@ struct StructuredQueryRouter: Sendable {
             consumed.formUnion(indices)
         }
 
+        // "How many messages has Riya sent me?", "did Riya email me": the
+        // sender is the subject, with no "from".
+        if let role = Self.subjectSenderRole[kind], people[role] == nil,
+           let (name, indices) = Self.subjectSender(kind: kind, in: words, excluding: consumed) {
+            people[role] = name
+            consumed.formUnion(indices)
+        }
+
         var folder: String?
         if kind == .appleNotes, let (name, indices) = Self.folder(in: words, excluding: consumed) {
             folder = name
@@ -85,11 +95,23 @@ struct StructuredQueryRouter: Sendable {
         let sentByMe = kind == .messages && normalized.containsAnyPhrase(Self.sentByMeCues)
         guard range != nil || !people.isEmpty || status != nil || folder != nil || sentByMe else { return nil }
 
+        // "how many messages did we exchange": the verb, not "the exchange".
+        if kind == .messages {
+            for (index, word) in words.enumerated()
+            where index > 0 && word.lowercased == "exchange"
+                && ["we", "i", "you", "they"].contains(words[index - 1].lowercased) {
+                consumed.insert(index)
+            }
+        }
+
         // Anything left must be structure, not a topic.
         let residue = words.enumerated()
             .filter { !consumed.contains($0.offset) }
             .flatMap { SourceVocabulary.normalize($0.element.text).tokens }
-        guard residue.allSatisfy({ Self.structuralWords.contains($0) || $0.allSatisfy(\.isNumber) }) else {
+        let kindWords = Self.kindStructuralWords[kind] ?? []
+        guard residue.allSatisfy({
+            Self.structuralWords.contains($0) || kindWords.contains($0) || $0.allSatisfy(\.isNumber)
+        }) else {
             return nil
         }
 
@@ -144,7 +166,8 @@ struct StructuredQueryRouter: Sendable {
             return .messages(MessageQuery(
                 person: person, range: range, byMe: byMe,
                 monthIfNoSender: person == nil ? nil : monthIfNoSender,
-                order: order ?? .newestFirst, limit: limit, presentation: presentation
+                order: order ?? .newestFirst, limit: limit, presentation: presentation,
+                countUnit: Self.messageCountUnit(in: normalized)
             ))
         case .reminders:
             return .reminders(ReminderQuery(
@@ -155,6 +178,14 @@ struct StructuredQueryRouter: Sendable {
         case .appleNotes:
             return .notes(NoteQuery(
                 range: range, folder: folder,
+                order: order ?? .newestFirst, limit: limit, presentation: presentation
+            ))
+        case .photos:
+            // Only a date filters photos; a question with none ("how many
+            // photos do I have") keeps the index count.
+            guard range != nil else { return nil }
+            return .photos(PhotoQuery(
+                range: range, mediaType: Self.mediaType(in: normalized),
                 order: order ?? .newestFirst, limit: limit, presentation: presentation
             ))
         default:
@@ -176,6 +207,34 @@ struct StructuredQueryRouter: Sendable {
             return .reminders
         }
         return kinds.count == 1 ? kinds.first : nil
+    }
+
+    /// Photos, when a photo noun ("photos", "pictures", "videos") is the
+    /// only connector noun. Kept apart from `nounKind` so a photo word next
+    /// to another connector's noun ("photos in my messages") still means
+    /// that connector, and the single-purpose operations are unchanged.
+    static func photoNounKind(in prompt: NormalizedSourcePrompt) -> SourceConnectorKind? {
+        guard prompt.containsAnyPhrase(photoNouns + videoNouns),
+              nounsByKind.values.allSatisfy({ !prompt.containsAnyPhrase($0) }),
+              !prompt.containsAnyPhrase(["due", "overdue"])
+        else { return nil }
+        return .photos
+    }
+
+    /// "videos" alone asks for videos; photo words, or both, for every item.
+    private static func mediaType(in prompt: NormalizedSourcePrompt) -> String? {
+        prompt.containsAnyPhrase(videoNouns) && !prompt.containsAnyPhrase(photoNouns) ? "Video" : nil
+    }
+
+    /// "How many messages" counts messages; "how many conversations" or
+    /// "chats" counts conversation days.
+    private static func messageCountUnit(in prompt: NormalizedSourcePrompt) -> MessageCountUnit {
+        if prompt.containsAnyPhrase(["conversation", "conversations", "chat", "chats", "thread", "threads"]) {
+            return .conversations
+        }
+        return prompt.containsAnyPhrase([
+            "message", "messages", "texts", "text message", "text messages", "imessage", "imessages", "sms",
+        ]) ? .messages : .conversations
     }
 
     /// The scope a question's nouns give the older single-purpose
@@ -245,7 +304,11 @@ struct StructuredQueryRouter: Sendable {
         for (index, word) in words.enumerated() where word.lowercased == preposition && !consumed.contains(index) {
             guard !word.endsClause else { continue }
             var next = index + 1
-            while next < words.count, ["the", "a", "an"].contains(words[next].lowercased), !consumed.contains(next) {
+            // "from the sender AX-BANK", "from number +1 555 0100": the
+            // name follows the role word.
+            while next < words.count, !consumed.contains(next),
+                  ["the", "a", "an"].contains(words[next].lowercased)
+                    || nameRoleWords.contains(words[next].lowercased) {
                 next += 1
             }
             var nameIndices: [Int] = []
@@ -264,6 +327,74 @@ struct StructuredQueryRouter: Sendable {
         }
         return nil
     }
+
+    /// The sender named as the subject of a sending verb after an
+    /// auxiliary: "has Riya sent", "did Riya Shah text", "have the Smiths
+    /// emailed". "did I send" names no one ("I" ends a name).
+    private static func subjectSender(
+        kind: SourceConnectorKind,
+        in words: [Word],
+        excluding consumed: IndexSet
+    ) -> (String, IndexSet)? {
+        guard let verbs = senderVerbs[kind] else { return nil }
+        for (index, word) in words.enumerated()
+        where ["did", "has", "have", "had", "does", "do"].contains(word.lowercased) && !consumed.contains(index) {
+            guard !word.endsClause else { continue }
+            var next = index + 1
+            while next < words.count, ["the", "a", "an"].contains(words[next].lowercased), !consumed.contains(next) {
+                next += 1
+            }
+            var nameIndices: [Int] = []
+            while next < words.count, nameIndices.count < 3, !consumed.contains(next) {
+                let candidate = words[next]
+                guard !nameStopWords.contains(candidate.lowercased), !verbs.contains(candidate.lowercased),
+                      isSubjectName(candidate),
+                      candidate.text.first.map({ $0.isLetter || $0.isNumber || $0 == "+" }) == true
+                else { break }
+                nameIndices.append(next)
+                next += 1
+                if candidate.endsClause { break }
+            }
+            // "has Riya actually sent": an adverb may sit before the verb.
+            while next < words.count, !consumed.contains(next), subjectAdverbs.contains(words[next].lowercased) {
+                next += 1
+            }
+            guard let last = nameIndices.last, next < words.count, !consumed.contains(next),
+                  verbs.contains(words[next].lowercased), !words[last].endsClause
+            else { continue }
+            let name = nameIndices.map { words[$0].text }.joined(separator: " ")
+            // The adverbs go with the name, so they are not read as a topic.
+            return (name, IndexSet(nameIndices.first!..<next))
+        }
+        return nil
+    }
+
+    /// Whether a word after "has"/"did" can be part of the sender's name.
+    /// "have been sent", "have they sent", "has actually sent" name no one:
+    /// a structural word or adverb is not a name. One written with a
+    /// capital ("has Will sent") still is, unless it is a pronoun or a form
+    /// of "be", which no sender is called.
+    private static func isSubjectName(_ word: Word) -> Bool {
+        let lowered = word.lowercased
+        if subjectNeverNames.contains(lowered) { return false }
+        guard structuralWords.contains(lowered) || subjectAdverbs.contains(lowered) else { return true }
+        return word.text.first?.isUppercase == true
+    }
+
+    /// Never a sender's name, however written.
+    private static let subjectNeverNames: Set<String> = [
+        "be", "been", "being", "am", "is", "are", "was", "were", "they", "them", "their", "there",
+        "it", "its", "he", "she", "his", "hers", "we", "you", "i", "anyone", "anybody", "someone",
+        "somebody", "everyone", "everybody", "nobody", "people", "all", "any", "some", "each", "every",
+        "these", "those", "this", "that",
+    ]
+
+    /// Adverbs that sit between a subject and its verb, never a name.
+    private static let subjectAdverbs: Set<String> = [
+        "actually", "really", "ever", "already", "recently", "lately", "just", "also", "even",
+        "finally", "only", "probably", "mostly", "never", "always", "usually", "now",
+        "still", "yet", "together", "collectively", "personally", "directly", "both",
+    ]
 
     /// "in my Work folder", "the Recipes folder", "folder called Recipes".
     private static func folder(in words: [Word], excluding consumed: IndexSet) -> (String, IndexSet)? {
@@ -307,11 +438,42 @@ struct StructuredQueryRouter: Sendable {
     // MARK: Vocabulary
 
     private static let supportedKinds: Set<SourceConnectorKind> = [
-        .calendar, .appleMail, .messages, .reminders, .appleNotes,
+        .calendar, .appleMail, .messages, .reminders, .appleNotes, .photos,
     ]
 
     /// Connectors whose items are in the past: a bare "Friday" is the latest one.
-    private static let historyKinds: Set<SourceConnectorKind> = [.appleMail, .messages, .appleNotes]
+    private static let historyKinds: Set<SourceConnectorKind> = [.appleMail, .messages, .appleNotes, .photos]
+
+    private static let photoNouns = [
+        "photo", "photos", "picture", "pictures", "pic", "pics", "selfie", "selfies", "image", "images",
+    ]
+    private static let videoNouns = ["video", "videos"]
+
+    /// Structural words of one connector only: a photo noun is a topic in
+    /// a question about mail ("emails with photos last week").
+    private static let kindStructuralWords: [SourceConnectorKind: Set<String>] = [
+        .photos: Set(photoNouns + videoNouns + [
+            "library", "media", "metadata", "taken", "take", "took", "shot", "captured", "capture", "snapped",
+        ]),
+        // "message threads": a conversation, not a topic, in Messages only.
+        .messages: ["thread", "threads"],
+    ]
+
+    /// Who the subject of a sending verb is, per connector.
+    private static let subjectSenderRole: [SourceConnectorKind: String] = [
+        .messages: "person", .appleMail: "sender",
+    ]
+
+    private static let senderVerbs: [SourceConnectorKind: Set<String>] = [
+        .messages: ["send", "sent", "text", "texted", "message", "messaged", "write", "wrote", "written"],
+        .appleMail: ["send", "sent", "email", "emailed", "mail", "mailed", "write", "wrote", "written"],
+    ]
+
+    /// Words that say what the name after a preposition is: "from the
+    /// sender X", "from number +1 555 0100".
+    private static let nameRoleWords: Set<String> = [
+        "sender", "number", "contact", "handle", "phone", "person", "user", "address", "account", "id",
+    ]
 
     private static let pastCues = [
         "did", "had", "was", "were", "sent", "received", "got", "texted", "emailed", "messaged",
@@ -413,6 +575,10 @@ struct StructuredQueryRouter: Sendable {
             "messages", "text", "texts", "imessage", "imessages", "sms", "conversation",
             "conversations", "chat", "chats", "reminder", "reminders", "todo", "todos", "dos",
             "task", "tasks", "note", "notes", "apple", "connected", "indexed", "items", "item",
+            // verbs of counting ("exchange" and "thread" can be topics:
+            // Messages reads "threads" via kindStructuralWords and "we
+            // exchange" as the verb; elsewhere they stay topics)
+            "exchanged", "dated", "altogether", "overall",
         ]
         return words
     }()

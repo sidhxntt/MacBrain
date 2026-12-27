@@ -56,7 +56,13 @@ struct LocalQueryPlanner: Sendable {
         let nounScope = scope == nil && !definesConcept
             ? StructuredQueryRouter.personalNounScope(in: normalized)
             : nil
-        if let operation = connectorOperation(for: normalized, scope: scope, nounScope: nounScope) {
+        // A count bounded by a date the typed operations could not take
+        // ("how many photos of the beach on 3 March") is never answered
+        // with the undated index count: evidence search answers it.
+        let datedCount = structuredRouter.dateResolver.bestMatch(in: prompt, preferring: .past) != nil
+        if let operation = connectorOperation(
+            for: normalized, scope: scope, nounScope: nounScope, allowsIndexCount: !datedCount
+        ) {
             return .connector(operation, scope: scope ?? (operation == .count ? nil : nounScope))
         }
         // A general-knowledge form that named a source ("What is Apple Mail?")
@@ -100,13 +106,17 @@ struct LocalQueryPlanner: Sendable {
     private func connectorOperation(
         for prompt: NormalizedSourcePrompt,
         scope explicitScope: Set<SourceConnectorKind>?,
-        nounScope: Set<SourceConnectorKind>?
+        nounScope: Set<SourceConnectorKind>?,
+        allowsIndexCount: Bool
     ) -> ConnectorQueryOperation? {
         let hasCountIntent = prompt.containsAnyPhrase([
             "how many", "total number", "number of", "count", "item count"
         ])
-        if hasCountIntent, explicitScope != nil || prompt.containsAnyPhrase(["connected sources", "indexed items"]) {
-            return .count
+        if hasCountIntent {
+            guard allowsIndexCount else { return nil }
+            if explicitScope != nil || prompt.containsAnyPhrase(["connected sources", "indexed items"]) {
+                return .count
+            }
         }
         let scope = explicitScope ?? nounScope
         if scope?.contains(.calendar) == true,

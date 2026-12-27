@@ -201,6 +201,13 @@ struct ConnectorQueryService: Sendable {
             )
             return finish(execution, kind: kind, range: query.range, hasNames: query.folder != nil,
                           scope: scope, fallback: fallback, renderer: renderer) { $0.notes($1, query: query) }
+        case .photos(let query):
+            let execution = await repository.photos(
+                takenIn: query.range, mediaType: query.mediaType, order: query.order,
+                limit: query.limit, scope: scope, now: now
+            )
+            return finish(execution, kind: kind, range: query.range, hasNames: false,
+                          scope: scope, fallback: fallback, renderer: renderer) { $0.photos($1, query: query) }
         }
     }
 

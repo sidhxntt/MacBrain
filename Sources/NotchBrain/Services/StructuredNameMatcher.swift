@@ -39,6 +39,15 @@ enum StructuredNameMatcher {
     static func tier(query: String, fields: [String], exactOnlyFields: [String] = []) -> Tier {
         let wanted = tokens(query)
         guard !wanted.isEmpty else { return .none }
+        if let number = phoneDigits(query),
+           fields.contains(where: { field in
+               field.split(separator: ",").contains { part in
+                   phoneDigits(String(part)).map { samePhone($0, number) } ?? false
+               }
+           }) {
+            // "+1 (555) 010-0199" and "+15550100199" are one number.
+            return .exact
+        }
         let stored = Set(fields.flatMap(tokens))
         let exactOnly = Set(exactOnlyFields.flatMap(tokens))
         var tier = Tier.exact
@@ -49,6 +58,30 @@ enum StructuredNameMatcher {
             tier = .prefix
         }
         return tier
+    }
+
+    /// Phone numbers need at least this many digits to match by digits.
+    static let minimumPhoneDigits = 6
+
+    /// The digits of a phone number written with spaces, dashes, dots or
+    /// brackets; nil for text with letters or too few digits.
+    static func phoneDigits(_ text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.allSatisfy({ $0.isASCII && ($0.isNumber || " +-().".contains($0)) })
+        else { return nil }
+        let digits = trimmed.filter(\.isNumber)
+        return digits.count >= minimumPhoneDigits ? digits : nil
+    }
+
+    /// The same digits, or one number with a country or trunk prefix the
+    /// other lacks ("+44 7700…", "07700…"): without leading zeros, the
+    /// shorter, at least 8 digits, ends the longer.
+    private static func samePhone(_ lhs: String, _ rhs: String) -> Bool {
+        if lhs == rhs { return true }
+        let left = String(lhs.drop { $0 == "0" }), right = String(rhs.drop { $0 == "0" })
+        let (short, long) = left.count < right.count ? (left, right) : (right, left)
+        return short.count >= 8 && long.hasSuffix(short)
     }
 
     /// The documents that match best: those matching exactly when there are

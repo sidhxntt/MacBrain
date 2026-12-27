@@ -642,7 +642,9 @@ actor HybridEvidenceRetriever {
     /// normalised title and sender form one group. The group keeps its
     /// first fused places, filled with its strongest raw matches, one chunk
     /// per document, and gives up the rest, so the slots go to other
-    /// documents.
+    /// documents. The kept copies fill those places newest first: when an
+    /// older copy gives a different value, the current one is read first
+    /// (scale diagnosis 3, RC2).
     ///
     /// Strongest: the higher `matchStrength`, then the higher keyword
     /// coverage, then the higher cosine to two decimals (copies of one mail
@@ -679,12 +681,14 @@ actor HybridEvidenceRetriever {
             let leftCosine = ((left.signals.cosineSimilarity ?? -1) * 100).rounded()
             let rightCosine = ((right.signals.cosineSimilarity ?? -1) * 100).rounded()
             if leftCosine != rightCosine { return leftCosine > rightCosine }
-            let leftHeader = headers[left.chunk.documentID]
-            let rightHeader = headers[right.chunk.documentID]
-            let leftDate = leftHeader?.modifiedAt ?? leftHeader?.createdAt ?? .distantPast
-            let rightDate = rightHeader?.modifiedAt ?? rightHeader?.createdAt ?? .distantPast
+            let leftDate = date(of: lhs)
+            let rightDate = date(of: rhs)
             if leftDate != rightDate { return leftDate > rightDate }
             return lhs < rhs
+        }
+        func date(of place: Int) -> Date {
+            let header = headers[ordered[place].chunk.documentID]
+            return header?.modifiedAt ?? header?.createdAt ?? .distantPast
         }
         var replacement = [Int: Candidate]()
         var removed = Set<Int>()
@@ -696,10 +700,17 @@ actor HybridEvidenceRetriever {
                 bestOfDocument[documentID] = place
             }
             guard bestOfDocument.count > 1 else { continue }
-            let kept = bestOfDocument.values.sorted(by: isStronger).prefix(keep)
+            // The strongest copies are kept and shown newest first: when
+            // they give different values, the current one leads.
+            let strongest = Array(bestOfDocument.values.sorted(by: isStronger).prefix(keep))
+            let kept = strongest.indices.sorted { lhs, rhs in
+                let leftDate = date(of: strongest[lhs])
+                let rightDate = date(of: strongest[rhs])
+                return leftDate != rightDate ? leftDate > rightDate : lhs < rhs
+            }.map { strongest[$0] }
             for (index, place) in places.enumerated() {
                 if index < kept.count {
-                    replacement[place] = ordered[kept[kept.startIndex + index]]
+                    replacement[place] = ordered[kept[index]]
                 } else {
                     removed.insert(place)
                 }

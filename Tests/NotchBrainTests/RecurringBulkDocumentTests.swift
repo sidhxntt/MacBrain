@@ -74,10 +74,11 @@ final class RecurringBulkDocumentTests: XCTestCase {
         )
     }
 
-    /// Within the group the strongest raw match leads, though fusion ranks
+    /// Within the group the strongest raw match is kept, though fusion ranks
     /// it last (it matches every keyword but is not close in meaning); then,
-    /// among copies that match equally, the newest. Titles are compared
-    /// folded, so case and punctuation do not split the group.
+    /// among copies that match equally, the newest. The kept copies are shown
+    /// newest first. Titles are compared folded, so case and punctuation do
+    /// not split the group.
     func testStrongestRawMatchThenNewestCopyIsKept() async throws {
         let fixture = try await makeFixture()
         var random = SeededWords(seed: 23)
@@ -105,8 +106,39 @@ final class RecurringBulkDocumentTests: XCTestCase {
 
         let result = try await fixture.retriever().search(query)
 
-        XCTAssertEqual(result.evidence.map(\.chunkID), [fact.id, copies[3].id])
+        XCTAssertEqual(result.evidence.map(\.chunkID), [copies[3].id, fact.id], "The two kept, newest first.")
         XCTAssertFalse(result.isLowConfidence)
+    }
+
+    /// Two copies of one notice give different values; the older one is
+    /// the closer match and fusion ranks it first. Both are kept, and the
+    /// newer one, which holds the current value, is shown first
+    /// (scale diagnosis 3, RC2: mail-preview-ip).
+    func testKeptCopiesAreShownNewestFirst() async throws {
+        let fixture = try await makeFixture()
+        var random = SeededWords(seed: 41)
+        let older = try await fixture.store(
+            title: "Preview environment ready", sender: Self.digestSender,
+            text: "Preview environment ready. The preview address is 10.0.0.4. " + random.words(40),
+            cosine: 0.80, daysAgo: 30, externalID: "older"
+        )[0]
+        let newer = try await fixture.store(
+            title: "Preview environment ready", sender: Self.digestSender,
+            text: "Preview environment ready. The preview address is 10.0.0.9. " + random.words(40),
+            cosine: 0.70, daysAgo: 2, externalID: "newer"
+        )[0]
+        let query = "preview environment address"
+
+        let uncollapsed = try await fixture.retriever(.init(maximumEvidencePerRecurringTitle: 0)).search(query)
+        XCTAssertEqual(uncollapsed.evidence.map(\.chunkID), [older.id, newer.id], "Fusion ranks the older copy first.")
+
+        let result = try await fixture.retriever().search(query)
+        XCTAssertEqual(result.evidence.map(\.chunkID), [newer.id, older.id])
+        XCTAssertEqual(result.evidence.map(\.citationID), ["S1", "S2"])
+        XCTAssertEqual(
+            result.rankedCandidates.map(\.chunkID), uncollapsed.rankedCandidates.map(\.chunkID),
+            "The trace lists the fused candidates as they were."
+        )
     }
 
     /// Only bulk documents with the same title and sender collapse: a

@@ -429,7 +429,9 @@ struct StreamingChatResponder: ChatResponder {
                 let parts = Self.promptParts(
                     request: request,
                     retrieval: retrieval,
-                    systemProfile: systemProfile
+                    systemProfile: systemProfile,
+                    searchQuery: stage.retrievalQuery,
+                    dateRange: stage.dateRange
                 )
                 await forward(
                     model: selectedModel,
@@ -1245,7 +1247,7 @@ struct StreamingChatResponder: ChatResponder {
     /// Instructions for a question answered from the source blocks that
     /// `EvidencePromptFormatter` renders after them.
     static let groundedInstruction =
-        "You are NotchBrain, a fast, capable assistant running entirely on this Mac. Answer only from the source blocks below. Each block's first line gives the record's title, source type, and its dates and people when known; CONTENT holds the record's text. Take facts from CONTENT, and use the first line to answer when, who, and which-record questions; a Reference line, when there is one, only locates the record and is not itself an answer. Answer every field the user requests and preserve identifiers, dates, email addresses, paths, capitalization, and punctuation verbatim. If the user asks for every exact fact, include every labeled CONTENT field except the lookup key; a field labeled Marker is a fact and must be included. If the source blocks do not contain the answer, reply with exactly \(NotFoundSentinel.token) and nothing else; never guess and never answer from general knowledge. If they contain part of the answer, give that part and say what is missing; if they conflict, say so explicitly. Work out relative dates such as today, tomorrow, or last week from the current local date given below. Use concise Markdown and do not reproduce the block labels. Every reply other than \(NotFoundSentinel.token) cites: end each sentence or bullet, including one that says what is missing, with its source block's exact bracketed citation ID, such as [S1], and never invent an ID."
+        "You are NotchBrain, a fast, capable assistant running entirely on this Mac. Answer only from the source blocks below. Each block's first line gives the record's title, source type, and its dates and people when known; CONTENT holds the record's text. Take facts from CONTENT, and use the first line to answer when, who, and which-record questions; a Reference line, when there is one, only locates the record and is not itself an answer. Answer every field the user requests and preserve identifiers, dates, email addresses, paths, capitalization, and punctuation verbatim. If the user asks for every exact fact, include every labeled CONTENT field except the lookup key; a field labeled Marker is a fact and must be included. If the source blocks do not contain the answer, reply with exactly \(NotFoundSentinel.token) and nothing else; never guess and never answer from general knowledge. If they contain part of the answer, give that part and say what is missing. When blocks give different values for what is asked, give each value with its block's title, date and citation ID, and say that they differ. Work out relative dates such as today, tomorrow, or last week from the current local date given below. Use concise Markdown and do not reproduce the block labels. Every reply other than \(NotFoundSentinel.token) cites: end each sentence or bullet, including one that says what is missing, with its source block's exact bracketed citation ID, such as [S1], and never invent an ID."
 
     /// Added to a general prompt when the question was about the user and
     /// local search could not yet check every item.
@@ -1284,11 +1286,30 @@ struct StreamingChatResponder: ChatResponder {
 
     /// Everything one turn's prompt is made from, for `PromptBudgetPolicy`
     /// to fit to the context window.
+    ///
+    /// The evidence is laid out for the model first
+    /// (`EvidencePresentation.arranged`): own small records before bulk
+    /// ones, long bulk excerpts cut around `searchQuery`'s words (the
+    /// question when `nil`). For a question bounded by `dateRange`, the
+    /// leading records of those dates stay first. A question that asks for
+    /// every labeled fact keeps every excerpt whole.
     static func promptParts(
         request: ChatRequest,
-        retrieval: EvidenceSearchResult,
-        systemProfile: SystemProfile
+        retrieval accepted: EvidenceSearchResult,
+        systemProfile: SystemProfile,
+        searchQuery: String? = nil,
+        dateRange: DatePhraseRange? = nil
     ) -> PromptParts {
+        let policy = EvidenceAcceptancePolicy()
+        let leadingDated = dateRange.map { range in
+            accepted.evidence.prefix { policy.isDated($0, in: range, prompt: request.question) }.count
+        } ?? 0
+        let retrieval = EvidencePresentation.arranged(
+            accepted,
+            query: searchQuery ?? request.question,
+            trimsBulkExcerpts: !requiresEveryLabeledFact(request.question),
+            leadingCount: leadingDated
+        )
         // Earlier answers built from local sources stay out of a prompt that
         // has no local evidence of its own, so a general question never sees
         // source content through the history.

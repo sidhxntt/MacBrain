@@ -603,11 +603,24 @@ final class PromptBudgetPolicyTests: XCTestCase {
         XCTAssertEqual(trace.evidence.map(\.citationID), ["S1", "S2", "S3", "S4"])
         XCTAssertEqual(system.components(separatedBy: "BEGIN SOURCE [").count - 1, 4)
         XCTAssertFalse(system.contains("[S5]"))
-        let excerptCharacters = system
+        let excerpts = system
             .components(separatedBy: "\nCONTENT\n")
             .dropFirst()
-            .map { $0.components(separatedBy: "\nEND SOURCE [")[0].count }
-        XCTAssertEqual(excerptCharacters, [1_500, 1_500, 1_500, 1_500], "Whole excerpts; none cut mid-text.")
+            .map { $0.components(separatedBy: "\nEND SOURCE [")[0] }
+        XCTAssertEqual(excerpts.count, 4)
+        // The budget cut none of them mid-text. Each long file excerpt is
+        // then shown cut around the question's words, and marked
+        // (`EvidencePresentation`).
+        for excerpt in excerpts {
+            XCTAssertFalse(excerpt.contains(PromptBudgetPolicy.truncationMarker), "Not cut by the budget.")
+            XCTAssertTrue(excerpt.hasPrefix("Harbor ledger volume "))
+            XCTAssertTrue(excerpt.hasSuffix(EvidencePresentation.trailingCutMarker))
+            XCTAssertLessThanOrEqual(
+                excerpt.count,
+                EvidencePresentation.bulkWindowCharacters + EvidencePresentation.boundarySearchCharacters
+                    + EvidencePresentation.trailingCutMarker.count
+            )
+        }
     }
 
     // MARK: - Fixtures

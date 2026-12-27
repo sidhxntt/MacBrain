@@ -733,6 +733,13 @@ struct EvidenceAcceptancePolicy: Sendable {
         return groups.joined().filter { seen.insert($0.chunkID).inserted }
     }
 
+    /// Whether `item` is a record of `range`, as the gate dates records for
+    /// `prompt` (an edit date counts only when the question names such
+    /// records).
+    func isDated(_ item: RetrievalEvidence, in range: DatePhraseRange, prompt: String) -> Bool {
+        isInRange(item, range, form: QuestionForm(prompt))
+    }
+
     private func isInRange(_ item: RetrievalEvidence, _ range: DatePhraseRange, form: QuestionForm) -> Bool {
         guard !item.isEditDated || Self.namesEditDatedRecords(form) else { return false }
         return item.documentDate.map(range.contains) ?? false

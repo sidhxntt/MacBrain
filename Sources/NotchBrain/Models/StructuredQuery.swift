@@ -136,6 +136,29 @@ struct MessageQuery: Equatable, Sendable {
     var order: StructuredOrder = .newestFirst
     var limit: Int = StructuredQueryLimits.defaultItems
     var presentation: StructuredPresentation = .list
+    /// What a count counts: "how many messages" asks for messages (the sum
+    /// of each conversation day's `messageCount`), "how many conversations"
+    /// for conversation days.
+    var countUnit: MessageCountUnit = .conversations
+}
+
+/// The unit a Messages count is given in.
+enum MessageCountUnit: Equatable, Sendable {
+    /// Messages: the sum of `messageCount` over the matching days.
+    case messages
+    /// Conversation days: the matching documents.
+    case conversations
+}
+
+/// Named arguments of `LocalSourceRepository.photos(takenIn:mediaType:…)`.
+struct PhotoQuery: Equatable, Sendable {
+    /// The capture date's range (`created`).
+    var range: StructuredDateFilter?
+    /// Only items of this `mediaType` ("Photo", "Video"), or every item.
+    var mediaType: String?
+    var order: StructuredOrder = .newestFirst
+    var limit: Int = StructuredQueryLimits.defaultItems
+    var presentation: StructuredPresentation = .list
 }
 
 /// Named arguments of `LocalSourceRepository.reminders(status:dueIn:…)`.
@@ -204,6 +227,15 @@ struct MessageConversationItem: Equatable, Sendable {
     var messageCount: Int? { document.metadata["messageCount"].flatMap { Int($0) } }
 }
 
+/// One Photos library item (photo, video, …) a typed operation returned.
+struct PhotoItem: Equatable, Sendable {
+    let document: ConnectorDocument
+    var title: String { document.title }
+    var mediaType: String? { document.metadata["mediaType"]?.nonEmpty }
+    var created: Date? { ConnectorMetadataDate.instant(document.metadata["created"]) }
+    var isFavorite: Bool { document.metadata["favorite"] == "true" }
+}
+
 /// One reminder a typed operation returned.
 struct ReminderItem: Equatable, Sendable {
     let document: ConnectorDocument
@@ -250,6 +282,9 @@ struct StructuredQueryResult<Item: Equatable & Sendable>: Equatable, Sendable {
     let totalMessages: Int?
     let capturedAt: Date
     var coverage = StructuredCoverage()
+    /// How many matches hold each value of the filter's `breakdownKey`
+    /// (Photos: "Photo" → 10, "Video" → 2). Empty without one.
+    var breakdown: [String: Int] = [:]
 }
 
 /// The outcome of a typed operation, with the same source states as

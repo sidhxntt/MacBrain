@@ -19,6 +19,7 @@ enum StructuredOperation: Equatable, Sendable {
     case messages(MessageQuery)
     case reminders(ReminderQuery)
     case notes(NoteQuery)
+    case photos(PhotoQuery)
 
     /// The one connector kind the operation reads.
     var kind: SourceConnectorKind {
@@ -28,6 +29,7 @@ enum StructuredOperation: Equatable, Sendable {
         case .messages: .messages
         case .reminders: .reminders
         case .notes: .appleNotes
+        case .photos: .photos
         }
     }
 
@@ -39,6 +41,7 @@ enum StructuredOperation: Equatable, Sendable {
         case .messages(let query): query.range
         case .reminders(let query): query.range
         case .notes(let query): query.range
+        case .photos(let query): query.range
         }
     }
 }

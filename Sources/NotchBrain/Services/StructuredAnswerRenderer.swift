@@ -72,14 +72,26 @@ struct StructuredAnswerRenderer: Sendable {
     }
 
     func messages(_ result: StructuredQueryResult<MessageConversationItem>, query: MessageQuery) -> Rendered {
-        var noun = Self.plural(result.totalCount, "conversation", "conversations")
-        if let messages = result.totalMessages, messages > 0 {
-            noun += " (\(messages) \(messages == 1 ? "message" : "messages"))"
-        }
+        let conversations = Self.plural(result.totalCount, "conversation", "conversations")
         let scope = [query.person.map { "with \($0)" }, rangeText(query.range)]
             .compactMap { $0 }.joined(separator: " ")
+        let headline: String
+        if query.presentation == .count, query.countUnit == .messages,
+           let messages = result.totalMessages, result.totalCount > 0 {
+            // "How many messages …": the messages, then the conversation
+            // days they are in; the user's own when they asked what they sent.
+            let noun = Self.plural(messages, "message", "messages")
+            let verb = query.byMe ? "You sent" : "I found"
+            headline = "\(verb) \(messages) \(noun) in \(result.totalCount) \(conversations)\(Self.prefixed(scope))"
+        } else {
+            var noun = conversations
+            if let messages = result.totalMessages, messages > 0 {
+                noun += " (\(messages) \(messages == 1 ? "message" : "messages"))"
+            }
+            headline = self.headline(count: result.totalCount, noun: noun, qualifier: scope, verb: "I found")
+        }
         return render(
-            headline: headline(count: result.totalCount, noun: noun, qualifier: scope, verb: "I found"),
+            headline: headline,
             emptyLine: "I found no message conversations\(Self.prefixed(scope))\(lastSyncClause(result.coverage)).",
             documents: result.items.map(\.document),
             totalCount: result.totalCount,
@@ -153,6 +165,54 @@ struct StructuredAnswerRenderer: Sendable {
             if let folder = item.folder { parts.append("folder: \(folder)") }
             return parts.joined(separator: " · ")
         }
+    }
+
+    func photos(_ result: StructuredQueryResult<PhotoItem>, query: PhotoQuery) -> Rendered {
+        let noun: String
+        switch query.mediaType {
+        case "Video": noun = Self.plural(result.totalCount, "video", "videos")
+        case "Photo": noun = Self.plural(result.totalCount, "photo", "photos")
+        default:
+            // Every item counts; when they are of several types the split
+            // follows ("12 items (10 photos, 2 videos)").
+            let types = result.breakdown.filter { $0.value > 0 }
+            if types.count > 1 || types.keys.contains(where: { $0 != "Photo" }) {
+                noun = Self.plural(result.totalCount, "item", "items") + " (" + Self.mediaSplit(types) + ")"
+            } else {
+                noun = Self.plural(result.totalCount, "photo", "photos")
+            }
+        }
+        let scope = rangeText(query.range, verb: "taken") ?? ""
+        return render(
+            headline: headline(count: result.totalCount, noun: noun, qualifier: scope, verb: "You have"),
+            emptyLine: "You have no \(query.mediaType == "Video" ? "videos" : "photos")\(Self.prefixed(scope)).",
+            documents: result.items.map(\.document),
+            totalCount: result.totalCount,
+            range: query.range,
+            kind: .photos,
+            order: query.order
+        ) { index in
+            let item = result.items[index]
+            var parts = [item.title]
+            if let created = item.created { parts.append("taken \(dateTime(created))") }
+            if item.isFavorite { parts.append("favorite") }
+            return parts.joined(separator: " · ")
+        }
+    }
+
+    /// "10 photos, 2 videos": most common type first.
+    private static func mediaSplit(_ counts: [String: Int]) -> String {
+        counts.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
+            .map { type, count in
+                let (singular, plural) = switch type {
+                case "Photo": ("photo", "photos")
+                case "Video": ("video", "videos")
+                case "Audio": ("audio item", "audio items")
+                default: ("other item", "other items")
+                }
+                return "\(count) \(count == 1 ? singular : plural)"
+            }
+            .joined(separator: ", ")
     }
 
     // MARK: Shared

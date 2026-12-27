@@ -151,6 +151,29 @@ extension LocalSourceRepository {
             .mapItems(NoteItem.init)
     }
 
+    /// Photos library items captured in `range` (any time when nil), of
+    /// `mediaType` ("Photo", "Video") when given. The total is broken down
+    /// by media type, so a count can say how many are photos and videos.
+    func photos(
+        takenIn range: StructuredDateFilter?,
+        mediaType: String? = nil,
+        order: StructuredOrder = .newestFirst,
+        limit: Int = StructuredQueryLimits.defaultItems,
+        scope: Set<SourceConnectorKind>? = nil,
+        now: Date = .now
+    ) async -> StructuredQueryExecution<PhotoItem> {
+        var predicates = Self.instant("created", in: range)
+        if let mediaType { predicates.append(.equals(key: "mediaType", value: mediaType)) }
+        let filter = StructuredDocumentFilter(
+            predicates: predicates,
+            orderKey: "created",
+            order: order,
+            breakdownKey: "mediaType"
+        )
+        return await structuredDocuments(kind: .photos, scope: scope, filter: filter, limit: limit, now: now)
+            .mapItems(PhotoItem.init)
+    }
+
     /// A UTC instant under `key` inside `range`. Without a range nothing is
     /// required, so items whose date is not yet in the UTC form still list.
     private static func instant(_ key: String, in range: StructuredDateFilter?) -> [StructuredDocumentPredicate] {
@@ -179,7 +202,8 @@ extension StructuredQueryExecution where Item == ConnectorDocument {
                     totalCount: result.totalCount,
                     totalMessages: result.totalMessages,
                     capturedAt: result.capturedAt,
-                    coverage: result.coverage
+                    coverage: result.coverage,
+                    breakdown: result.breakdown
                 ),
                 sourceKinds: kinds
             )

@@ -136,7 +136,7 @@ struct StructuredByMeReadTests {
         guard case .messages(let sentQuery) = sent else { Issue.record("not messages"); return }
         #expect(sentQuery.byMe && sentQuery.person == nil && sentQuery.range == nil)
         let sentReads = try await textReads(of: sent, in: fixture, database: database) { answer in
-            #expect(answer.hasPrefix("I found 2000 conversations (4000 messages)."), "\(answer.prefix(120))")
+            #expect(answer.hasPrefix("You sent 4000 messages in 2000 conversations."), "\(answer.prefix(120))")
         }
         #expect(sentReads.count == 2000)
         #expect(sentReads.allSatisfy { $0.metadata["senders"]?.contains("Me") == true })
@@ -171,7 +171,7 @@ struct StructuredByMeReadTests {
         let answer = await fixture.service.answer(
             for: try #require(structured("how many messages have I sent")), scope: [.messages]
         )
-        #expect(answer.text.hasPrefix("I found 30 conversations (60 messages)."), "\(answer.text.prefix(120))")
+        #expect(answer.text.hasPrefix("You sent 60 messages in 30 conversations."), "\(answer.text.prefix(120))")
     }
 }
 

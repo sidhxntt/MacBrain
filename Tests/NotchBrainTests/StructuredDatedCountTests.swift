@@ -165,6 +165,71 @@ struct DatedCountPlanningTests {
         #expect(query.range != nil)
     }
 
+    @Test(
+        "A passive or pronoun subject names no sender, and the dated count stays typed",
+        arguments: [
+            "How many messages have been sent on 3 December 2026?",
+            "How many messages have they sent me on 3 December 2026?",
+            "How many messages had been exchanged on 3 December 2026?",
+            "How many messages did we exchange on 3 December 2026?",
+        ]
+    )
+    func passiveMessagesCountHasNoSender(prompt: String) throws {
+        guard case .messages(let query)? = structured(prompt) else {
+            Issue.record("\(plan(prompt))"); return
+        }
+        #expect(query.person == nil)
+        let range = try #require(query.range)
+        #expect(range.named.firstDay == "2026-12-03" && range.named.lastDay == "2026-12-03")
+        #expect(query.presentation == .count)
+        #expect(query.countUnit == .messages)
+    }
+
+    @Test
+    func passiveMailCountHasNoSender() {
+        let prompt = "How many emails have been sent to me this week?"
+        guard case .mail(let query)? = structured(prompt) else {
+            Issue.record("\(plan(prompt))"); return
+        }
+        #expect(query.sender == nil && query.recipient == nil)
+        #expect(query.range != nil)
+        #expect(query.presentation == .count)
+    }
+
+    @Test(
+        "An adverb or a capitalised structural word does not hide the sender",
+        arguments: [
+            ("How many messages has Riya actually sent me?", "Riya"),
+            ("How many messages has Will sent me?", "Will"),
+        ]
+    )
+    func subjectSenderSurvivesAdverbs(prompt: String, sender: String) {
+        guard case .messages(let query)? = structured(prompt) else {
+            Issue.record("\(plan(prompt))"); return
+        }
+        #expect(query.person == sender)
+    }
+
+    @Test(
+        "Exchange and thread are topics outside Messages structure",
+        arguments: [
+            "Emails about the exchange last week",
+            "Emails about the thread last week",
+            "Messages about the exchange on 3 December 2026",
+        ]
+    )
+    func exchangeAndThreadAsTopicsAreNotStructured(prompt: String) {
+        #expect(structured(prompt) == nil, "\(plan(prompt))")
+    }
+
+    @Test
+    func messageThreadsAreConversations() {
+        guard case .messages(let query)? = structured("How many message threads did I have on 3 December 2026?") else {
+            Issue.record("not messages"); return
+        }
+        #expect(query.countUnit == .conversations)
+    }
+
     @Test
     func iAsTheSubjectIsStillTheUsersOwnMessages() {
         guard case .messages(let query)? = structured("How many messages did I send yesterday?") else {

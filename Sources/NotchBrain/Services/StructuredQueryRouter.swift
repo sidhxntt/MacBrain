@@ -95,6 +95,15 @@ struct StructuredQueryRouter: Sendable {
         let sentByMe = kind == .messages && normalized.containsAnyPhrase(Self.sentByMeCues)
         guard range != nil || !people.isEmpty || status != nil || folder != nil || sentByMe else { return nil }
 
+        // "how many messages did we exchange": the verb, not "the exchange".
+        if kind == .messages {
+            for (index, word) in words.enumerated()
+            where index > 0 && word.lowercased == "exchange"
+                && ["we", "i", "you", "they"].contains(words[index - 1].lowercased) {
+                consumed.insert(index)
+            }
+        }
+
         // Anything left must be structure, not a topic.
         let residue = words.enumerated()
             .filter { !consumed.contains($0.offset) }
@@ -339,20 +348,53 @@ struct StructuredQueryRouter: Sendable {
             while next < words.count, nameIndices.count < 3, !consumed.contains(next) {
                 let candidate = words[next]
                 guard !nameStopWords.contains(candidate.lowercased), !verbs.contains(candidate.lowercased),
+                      isSubjectName(candidate),
                       candidate.text.first.map({ $0.isLetter || $0.isNumber || $0 == "+" }) == true
                 else { break }
                 nameIndices.append(next)
                 next += 1
                 if candidate.endsClause { break }
             }
+            // "has Riya actually sent": an adverb may sit before the verb.
+            while next < words.count, !consumed.contains(next), subjectAdverbs.contains(words[next].lowercased) {
+                next += 1
+            }
             guard let last = nameIndices.last, next < words.count, !consumed.contains(next),
                   verbs.contains(words[next].lowercased), !words[last].endsClause
             else { continue }
             let name = nameIndices.map { words[$0].text }.joined(separator: " ")
-            return (name, IndexSet(nameIndices.first!...last))
+            // The adverbs go with the name, so they are not read as a topic.
+            return (name, IndexSet(nameIndices.first!..<next))
         }
         return nil
     }
+
+    /// Whether a word after "has"/"did" can be part of the sender's name.
+    /// "have been sent", "have they sent", "has actually sent" name no one:
+    /// a structural word or adverb is not a name. One written with a
+    /// capital ("has Will sent") still is, unless it is a pronoun or a form
+    /// of "be", which no sender is called.
+    private static func isSubjectName(_ word: Word) -> Bool {
+        let lowered = word.lowercased
+        if subjectNeverNames.contains(lowered) { return false }
+        guard structuralWords.contains(lowered) || subjectAdverbs.contains(lowered) else { return true }
+        return word.text.first?.isUppercase == true
+    }
+
+    /// Never a sender's name, however written.
+    private static let subjectNeverNames: Set<String> = [
+        "be", "been", "being", "am", "is", "are", "was", "were", "they", "them", "their", "there",
+        "it", "its", "he", "she", "his", "hers", "we", "you", "i", "anyone", "anybody", "someone",
+        "somebody", "everyone", "everybody", "nobody", "people", "all", "any", "some", "each", "every",
+        "these", "those", "this", "that",
+    ]
+
+    /// Adverbs that sit between a subject and its verb, never a name.
+    private static let subjectAdverbs: Set<String> = [
+        "actually", "really", "ever", "already", "recently", "lately", "just", "also", "even",
+        "finally", "only", "probably", "mostly", "never", "always", "usually", "now",
+        "still", "yet", "together", "collectively", "personally", "directly", "both",
+    ]
 
     /// "in my Work folder", "the Recipes folder", "folder called Recipes".
     private static func folder(in words: [Word], excluding consumed: IndexSet) -> (String, IndexSet)? {
@@ -413,6 +455,8 @@ struct StructuredQueryRouter: Sendable {
         .photos: Set(photoNouns + videoNouns + [
             "library", "media", "metadata", "taken", "take", "took", "shot", "captured", "capture", "snapped",
         ]),
+        // "message threads": a conversation, not a topic, in Messages only.
+        .messages: ["thread", "threads"],
     ]
 
     /// Who the subject of a sending verb is, per connector.
@@ -531,9 +575,10 @@ struct StructuredQueryRouter: Sendable {
             "messages", "text", "texts", "imessage", "imessages", "sms", "conversation",
             "conversations", "chat", "chats", "reminder", "reminders", "todo", "todos", "dos",
             "task", "tasks", "note", "notes", "apple", "connected", "indexed", "items", "item",
-            "thread", "threads",
-            // verbs of counting
-            "exchanged", "exchange", "dated", "altogether", "overall",
+            // verbs of counting ("exchange" and "thread" can be topics:
+            // Messages reads "threads" via kindStructuralWords and "we
+            // exchange" as the verb; elsewhere they stay topics)
+            "exchanged", "dated", "altogether", "overall",
         ]
         return words
     }()

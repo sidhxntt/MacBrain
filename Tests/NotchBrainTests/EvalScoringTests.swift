@@ -558,17 +558,17 @@ final class EvalScoringTests: XCTestCase {
 
         XCTAssertEqual(EvalReportRenderer.fileStem(generatedAt: generatedAt, revision: "abc1234"), "20261220-090507-abc1234")
         XCTAssertEqual(table, """
-        | Group | n | hit@6 | hit@16 | MRR | Evidence hit | Answer correct | Answer correct (model) | Fallback | Leak failures | Semantic | Citation supported |
-        |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-        | overall | 2 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 2/2 (100%) | 2/2 (100%) | 0 | 0 | – | – |
-        | (none) | 1 | – | – | – | – | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – | – |
-        | appleNotes | 1 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – | – |
+        | Group | n | hit@6 | hit@16 | MRR | Evidence hit | Citation hit | Citation hit (expected item) | Answer correct | Answer correct (model) | Fallback | Leak failures | Semantic | Citation supported |
+        |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+        | overall | 2 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 2/2 (100%) | 2/2 (100%) | 0 | 0 | – | – |
+        | (none) | 1 | – | – | – | – | – | – | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – | – |
+        | appleNotes | 1 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – | – |
         """)
         XCTAssertEqual(categoryTable, """
-        | Group | n | hit@6 | hit@16 | MRR | Evidence hit | Answer correct | Answer correct (model) | Fallback | Leak failures | Semantic | Citation supported |
-        |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-        | lookup | 1 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – | – |
-        | public | 1 | – | – | – | – | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – | – |
+        | Group | n | hit@6 | hit@16 | MRR | Evidence hit | Citation hit | Citation hit (expected item) | Answer correct | Answer correct (model) | Fallback | Leak failures | Semantic | Citation supported |
+        |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+        | lookup | 1 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – | – |
+        | public | 1 | – | – | – | – | – | – | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – | – |
         """)
         XCTAssertTrue(markdown.hasPrefix("# NotchBrain eval 20261220-090507-abc1234\n"))
         XCTAssertTrue(markdown.contains("- Questions skipped: 3 (invalid 1, unfilled 2)"))
@@ -603,7 +603,7 @@ final class EvalScoringTests: XCTestCase {
         let expectedKeys: Set<String> = [
             "id", "category", "connector", "route", "terminal", "candidateCount", "evidenceCount",
             "latencyMs", "expectedRank", "hitAt6", "hitAt16", "evidenceHit", "citationHit",
-            "factsMatched", "leaked", "fallback", "answerCorrect", "answerCorrectModel",
+            "citationHitExpected", "citationHitBasis", "factsMatched", "leaked", "fallback", "answerCorrect", "answerCorrectModel",
             "semanticSearch", "semantic", "gate", "citationSupport", "derivedExpectation",
         ]
 
@@ -700,6 +700,225 @@ final class EvalScoringTests: XCTestCase {
         XCTAssertEqual(row.citationSupportedFinal, EvalRatio(hits: 2, total: 2))
     }
 
+    // MARK: Citation of a block holding the expected facts
+
+    func testPromptBlocksAreReadBackAsTheFormatterRendersThem() throws {
+        let evidence = [
+            promptEvidence("S1", title: "Offsite plan.md", kind: "folder", excerpt: "Venue: Larkspur Hall\nSee [S2] too.",
+                           path: "/Users/test/Offsite plan.md"),
+            promptEvidence("S2", title: "Re: offsite", kind: "appleMail", excerpt: "CONTENT\nAna booked it."),
+        ]
+        let prompt = "Answer from the blocks.\n\nSelected local evidence:\n"
+            + EvidencePromptFormatter(timeZone: .gmt).blocks(for: evidence)
+            + "\n\nRetrieval confidence: high"
+
+        let blocks = EvalPromptBlocks.parse([.system(prompt), .user("Where is the venue?")])
+
+        XCTAssertEqual(Set(blocks.keys), ["S1", "S2"])
+        let first = try XCTUnwrap(blocks["S1"])
+        XCTAssertTrue(first.header.hasPrefix("BEGIN SOURCE [S1] | Title: Offsite plan.md | Source type: folder"))
+        XCTAssertTrue(first.header.contains(EvidencePromptFormatter.referenceLabel))
+        XCTAssertEqual(first.content, "Venue: Larkspur Hall\nSee (S2) too.", "An excerpt's citation IDs are neutralised.")
+        XCTAssertEqual(blocks["S2"]?.content, "CONTENT\nAna booked it.", "Only the first CONTENT line is the label.")
+        XCTAssertTrue(EvalPromptBlocks.parse([.user("BEGIN SOURCE [S9] | Title: unterminated")]).isEmpty)
+    }
+
+    func testCitingAnotherSourceThatHoldsTheFactAndItsContextCounts() {
+        let question = messagesVenueQuestion
+        let shown = blockTrace([
+            ("S1", "Messages with Team on March 3, 2041", "messages",
+             "[10:30] Ana: The offsite venue is Larkspur Hall, booked for the March retreat"),
+            ("S2", "Re: offsite booking", "appleMail",
+             "Hi all, Ana booked Larkspur Hall as the venue for our March offsite retreat."),
+        ], answer: "The offsite is at Larkspur Hall. [S2]")
+
+        let score = EvalScoring.score(question, outcome: shown)
+
+        XCTAssertEqual(score.evidenceHit, true)
+        XCTAssertEqual(score.citationHitExpected, false)
+        XCTAssertEqual(score.citationHit, true)
+        XCTAssertEqual(score.citationHitBasis, .factBlock)
+        XCTAssertTrue(score.answerCorrect)
+
+        // The expected item need not be in the prompt: its fact line read
+        // from the index ties the duplicate to it just as well.
+        let mailOnly = blockTrace([
+            ("S1", "Re: offsite booking", "appleMail",
+             "Hi all, Ana booked Larkspur Hall as the venue for our March offsite retreat."),
+        ], answer: "The offsite is at Larkspur Hall. [S1]")
+        let lines = EvalFactBlock.factLines(
+            in: "Conversation: Team\n[10:30] Ana: The offsite venue is Larkspur Hall, booked for the March retreat\n[10:31] Bo: great",
+            facts: question.expectedFacts
+        )
+        XCTAssertEqual(lines.count, 1)
+        XCTAssertEqual(EvalScoring.score(question, outcome: mailOnly, expectedFactLines: lines).citationHitBasis, .factBlock)
+        XCTAssertEqual(
+            EvalScoring.score(question, outcome: mailOnly).citationHitBasis, .noHit,
+            "With one fact and no line of the expected item to compare with, a duplicate does not count."
+        )
+
+        // A wrong answer stays wrong whichever block it cites.
+        let wrong = blockTrace([
+            ("S1", "Re: offsite booking", "appleMail",
+             "Hi all, Ana booked Larkspur Hall as the venue for our March offsite retreat."),
+        ], answer: "The offsite is at the Harbour Inn. [S1]")
+        let wrongScore = EvalScoring.score(question, outcome: wrong, expectedFactLines: lines)
+        XCTAssertFalse(wrongScore.factsMatched)
+        XCTAssertFalse(wrongScore.answerCorrect)
+    }
+
+    func testAShortFactRecurringInAnUnrelatedBlockDoesNotCount() {
+        let question = EvalQuestion(
+            id: "messages-threshold", question: "What alert threshold did we agree on?", connector: "messages",
+            expectedItemTitle: "Messages with Ops on May 2, 2041", expectedFacts: ["85"], category: .lookup
+        )
+        let lines = EvalFactBlock.factLines(
+            in: "[09:12] Kai: let's set the disk alert threshold to 85 percent for the cluster",
+            facts: question.expectedFacts
+        )
+        let unrelated = blockTrace([
+            ("S1", "Gym membership", "appleMail", "Your locker 85 is booked until the renewal date."),
+        ], answer: "It is 85. [S1]")
+        let onTopic = blockTrace([
+            ("S1", "Cluster alerts", "appleMail", "Reminder: the cluster disk alert threshold is now 85 percent."),
+        ], answer: "It is 85. [S1]")
+
+        let unrelatedScore = EvalScoring.score(question, outcome: unrelated, expectedFactLines: lines)
+        XCTAssertEqual(unrelatedScore.citationHitBasis, EvalCitationBasis.noHit)
+        XCTAssertEqual(unrelatedScore.citationHit, false)
+        XCTAssertFalse(unrelatedScore.answerCorrect)
+        XCTAssertEqual(EvalScoring.score(question, outcome: onTopic, expectedFactLines: lines).citationHitBasis, .factBlock)
+
+        // One shared word is not enough, even on a short line.
+        XCTAssertEqual(
+            EvalFactBlock.bestContextOverlap(of: "disk is full", with: ["disk alert 85"], facts: ["85"]), 0
+        )
+        XCTAssertEqual(
+            EvalFactBlock.bestContextOverlap(of: "disk alert set", with: ["disk alert 85"], facts: ["85"]), 1
+        )
+        // Function words and numbers are not context.
+        XCTAssertNil(EvalFactBlock.bestContextOverlap(of: "the 85 and 10:30", with: ["[10:30] is 85 to the"], facts: ["85"]))
+    }
+
+    func testEveryFactMustBeInTheCitedBlockAndTwoFactsNeedNoContext() {
+        let question = EvalQuestion(
+            id: "messages-assigned", question: "Who took the migration and by when?", connector: "messages",
+            expectedItemTitle: "Messages with Team", expectedFacts: ["Fara Snow", "Friday"], category: .lookup
+        )
+        let both = blockTrace([
+            ("S1", "Sprint notes", "folder", "Owner: Fara Snow. Due Friday."),
+        ], answer: "Fara Snow, by Friday. [S1]")
+        let one = blockTrace([
+            ("S1", "Sprint notes", "folder", "Owner: Fara Snow."),
+        ], answer: "Fara Snow, by Friday. [S1]")
+        let uncitedHolder = blockTrace([
+            ("S1", "Sprint notes", "folder", "Owner: Fara Snow. Due Friday."),
+            ("S2", "Lunch", "appleMail", "Pizza on Friday."),
+        ], answer: "Fara Snow, by Friday. [S2]")
+
+        XCTAssertEqual(EvalScoring.score(question, outcome: both).citationHitBasis, .factBlock)
+        XCTAssertEqual(EvalScoring.score(question, outcome: one).citationHitBasis, EvalCitationBasis.noHit)
+        XCTAssertEqual(
+            EvalScoring.score(question, outcome: uncitedHolder).citationHitBasis, EvalCitationBasis.noHit,
+            "Only a block the answer cites counts."
+        )
+        // A fact in the block's header (who sent it) is what the model saw.
+        let header = blockTrace([
+            ("S1", "Fara Snow migration Friday", "appleMail", "I'll take it."),
+        ], answer: "Fara Snow, by Friday. [S1]")
+        XCTAssertEqual(EvalScoring.score(question, outcome: header).citationHitBasis, .factBlock)
+    }
+
+    func testAQuestionThatNamesASourceOnlyAcceptsDuplicatesFromIt() {
+        let named = EvalQuestion(
+            id: "messages-venue-named", question: "In my messages, where is the offsite?", connector: "messages",
+            expectedItemTitle: "Messages with Team", expectedFacts: ["Larkspur Hall", "March"], category: .lookup
+        )
+        let mail = blockTrace([
+            ("S1", "Re: offsite booking", "appleMail", "Ana booked Larkspur Hall for March."),
+        ], answer: "Larkspur Hall, in March. [S1]")
+        let otherDay = blockTrace([
+            ("S1", "Messages from Ana", "messages", "Larkspur Hall for March, booked."),
+        ], answer: "Larkspur Hall, in March. [S1]")
+
+        XCTAssertEqual(EvalScoring.score(named, outcome: mail).citationHitBasis, EvalCitationBasis.noHit)
+        XCTAssertEqual(EvalScoring.score(named, outcome: otherDay).citationHitBasis, .factBlock)
+        XCTAssertEqual(EvalFactBlock.namedSources(in: named.question), ["messages"])
+        XCTAssertNil(EvalFactBlock.namedSources(in: messagesVenueQuestion.question))
+    }
+
+    func testAlternateItemTitlesCountAsCitationHitsButNotAsTheExpectedItem() throws {
+        let question = EvalQuestion(
+            id: "messages-venue", question: "Where is the offsite?", connector: "messages",
+            expectedItemTitle: "Messages with Team", alternateItemTitles: ["offsite booking", " "],
+            expectedFacts: ["Larkspur Hall"], category: .lookup
+        )
+        let cited = blockTrace([
+            ("S1", "Re: Offsite Booking", "appleMail", "See the attachment."),
+        ], answer: "Larkspur Hall. [S1]")
+
+        let score = EvalScoring.score(question, outcome: cited)
+
+        XCTAssertEqual(score.citationHitBasis, .alternateItem)
+        XCTAssertEqual(score.citationHit, true)
+        XCTAssertEqual(score.citationHitExpected, false)
+        XCTAssertEqual(score.evidenceHit, false, "Retrieval metrics look for the expected item only.")
+        XCTAssertTrue(score.answerCorrect)
+        XCTAssertEqual(question.alternateTitles, ["offsite booking"])
+
+        let decoded = try EvalQuestionPlan.decode(Data("""
+            [{"id": "a", "question": "Q?", "connector": "messages", "expectedItemTitle": "T",
+              "expectedFacts": ["f"], "category": "lookup"},
+             {"id": "b", "question": "Q?", "connector": "messages", "expectedItemTitle": "T",
+              "alternateItemTitles": ["TODO"], "expectedFacts": ["f"], "category": "lookup"}]
+            """.utf8))
+        XCTAssertNil(decoded[0].alternateItemTitles)
+        XCTAssertFalse(decoded[0].isUnfilled)
+        XCTAssertTrue(decoded[1].isUnfilled)
+        XCTAssertEqual(
+            decoded[1].resolved(facts: ["g"], itemTitle: nil).alternateItemTitles, ["TODO"],
+            "A derived expectation keeps the alternates."
+        )
+    }
+
+    func testADayQualifiedTitleMatchesThatDayOnly() {
+        XCTAssertTrue(EvalText.titleMatches("Messages with Team on March 3, 2041", expected: "Team on March 3, 2041"))
+        XCTAssertTrue(EvalText.titleMatches("Messages with Team on March 3, 2041 (part 2)", expected: "team on march 3, 2041"))
+        XCTAssertFalse(EvalText.titleMatches("Messages with Team on March 30, 2041", expected: "Team on March 3, 2041"))
+        XCTAssertFalse(EvalText.titleMatches("Messages with Team on April 3, 2041", expected: "Team on March 3, 2041"))
+    }
+
+    func testFactLinesKeepOnlyLinesWithAFactAndCutLongOnesAroundIt() {
+        let filler = (1...60).map { "word\($0)" }.joined(separator: " ")
+        let lines = EvalFactBlock.factLines(
+            in: "no fact here\n\(filler) Larkspur Hall \(filler)\nLarkspur hall again",
+            facts: ["Larkspur Hall"]
+        )
+        XCTAssertEqual(lines.count, 2)
+        XCTAssertEqual(lines[0].split(separator: " ").count, 2 * EvalFactBlock.lineWindowTokens + 2)
+        XCTAssertTrue(lines[0].hasPrefix("word41 "))
+        XCTAssertEqual(lines[1], "larkspur hall again")
+    }
+
+    func testSummaryReportsBothCitationHits() {
+        var expected = score("a", connector: "messages", rank: 1, evidence: true, correct: true)
+        expected.citationHitBasis = .expectedItem
+        var duplicate = EvalQuestionScore(
+            id: "b", category: .lookup, connector: "messages", route: "evidence-search", terminal: "ready",
+            candidateCount: 4, evidenceCount: 2, latencyMilliseconds: 10, expectedRank: 1,
+            hitAt6: true, hitAt16: true, evidenceHit: true, citationHit: true,
+            factsMatched: true, leaked: nil, fallback: false, answerCorrect: true, answerCorrectModel: true
+        )
+        duplicate.citationHitExpected = false
+        duplicate.citationHitBasis = .factBlock
+        let untitled = score("c", connector: "messages", ranked: false, correct: true)
+
+        let row = EvalSummaryRow(group: "overall", scores: [expected, duplicate, untitled])
+
+        XCTAssertEqual(row.citationHit, EvalRatio(hits: 2, total: 2))
+        XCTAssertEqual(row.citationHitExpected, EvalRatio(hits: 1, total: 2))
+    }
+
     // MARK: Helpers
 
     private func item(title: String, kind: String) -> RetrievalTraceItem {
@@ -708,6 +927,48 @@ final class EvalScoringTests: XCTestCase {
 
     private func evidence(_ citationID: String, title: String, kind: String) -> RetrievalTraceEvidence {
         RetrievalTraceEvidence(citationID: citationID, item: item(title: title, kind: kind))
+    }
+
+    private var messagesVenueQuestion: EvalQuestion {
+        EvalQuestion(
+            id: "messages-venue", question: "Where is the offsite this year?", connector: "messages",
+            expectedItemTitle: "Messages with Team on March 3", expectedFacts: ["Larkspur Hall"], category: .lookup
+        )
+    }
+
+    private func promptEvidence(
+        _ citationID: String,
+        title: String,
+        kind: String,
+        excerpt: String,
+        path: String = ""
+    ) -> RetrievalEvidence {
+        RetrievalEvidence(
+            citationID: citationID, chunkID: UUID(), sourceTitle: title, sourceType: kind,
+            sourcePath: path, sourceDate: nil, excerpt: excerpt, startOffset: 0, endOffset: excerpt.count,
+            pageNumber: nil, score: 1
+        )
+    }
+
+    /// An answered question whose prompt showed `blocks` (citation ID,
+    /// title, kind, excerpt), rendered and read back as the harness does.
+    private func blockTrace(
+        _ blocks: [(String, String, String, String)],
+        answer: String
+    ) -> EvalAnswerOutcome {
+        let evidence = blocks.map { promptEvidence($0.0, title: $0.1, kind: $0.2, excerpt: $0.3) }
+        let trace = RetrievalTrace(
+            plan: .evidenceSearch(scope: nil),
+            route: "evidence-search",
+            rankedCandidates: [],
+            evidence: evidence,
+            terminal: "ready",
+            answer: answer
+        )
+        let prompt = EvidencePromptFormatter(timeZone: .gmt).blocks(for: evidence)
+        var outcome = EvalAnswerOutcome(trace: trace, answer: answer, terminalOverride: nil, latency: .zero)
+        outcome.promptBlocks = EvalPromptBlocks.parse([.system(prompt), .user("question")])
+        return outcome
     }
 
     private var publicQuestion: EvalQuestion {
@@ -777,7 +1038,9 @@ final class EvalScoringTests: XCTestCase {
             hitAt16: ranked ? rank.map { $0 <= 16 } ?? false : nil,
             evidenceHit: evidence, citationHit: evidence,
             factsMatched: correct, leaked: leaked, fallback: fallback,
-            answerCorrect: correct, answerCorrectModel: correct && !fallback
+            answerCorrect: correct, answerCorrectModel: correct && !fallback,
+            citationHitExpected: evidence,
+            citationHitBasis: evidence.map { $0 ? .expectedItem : .noHit }
         )
     }
 }

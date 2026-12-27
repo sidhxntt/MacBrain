@@ -167,6 +167,103 @@ final class RealDataEvalHarnessTests: XCTestCase {
         )
     }
 
+    func testAnswerCitingADuplicateOfTheFactInAnotherSourceCountsOnlyInTheLenientCitationHit() async throws {
+        let directory = try temporaryDirectory("data")
+        let database = try NotchBrainDatabase(url: directory.appendingPathComponent("macbrain.sqlite"))
+        let repository = LocalSourceRepository(
+            fileURL: directory.appendingPathComponent("local-sources.json"),
+            database: database
+        )
+        try await repository.bootstrap()
+        let documents: [(SourceConnectorKind, String, String)] = [
+            (.appleNotes, "Offsite plan", "Planning\nThe offsite venue is Larkspur Hall, booked by Ana for the March retreat.\nBudget later."),
+            (.appleMail, "Re: offsite booking", "Hi all, Ana booked Larkspur Hall as the offsite venue for our March retreat."),
+            (.appleMail, "Gym renewal", "Your Larkspur Hall locker renewal is due; the gym fee is separate."),
+        ]
+        for kind in [SourceConnectorKind.appleNotes, .appleMail] {
+            let record = ConnectorRecord(
+                kind: kind, displayName: kind.rawValue,
+                configuration: .init(initialSyncCompleted: true), status: .ready, lastSuccessfulSync: .now
+            )
+            _ = try await repository.commitSourceGeneration(
+                record: record,
+                documents: documents.enumerated().filter { $0.element.0 == kind }.map { index, document in
+                    ConnectorDocument(
+                        connectorID: record.id, externalID: "doc-\(index)", title: document.1,
+                        text: document.2, sourceLabel: kind.rawValue,
+                        createdAt: Date(timeIntervalSince1970: 2_200_000_000),
+                        modifiedAt: Date(timeIntervalSince1970: 2_240_000_000)
+                    )
+                }
+            )
+        }
+        let workspace = try temporaryDirectory("workspace")
+        let questionsFile = workspace.appendingPathComponent("questions.local.json")
+        try writeQuestions([
+            EvalQuestion(
+                id: "duplicate", question: "Use my notes and my mail. Where is the offsite venue booked?",
+                connector: "appleNotes", expectedItemTitle: "offsite plan",
+                expectedFacts: ["Larkspur Hall"], category: .lookup
+            ),
+            EvalQuestion(
+                id: "coincidence", question: "Use my notes and my mail. Which hall is the offsite venue?",
+                connector: "appleNotes", expectedItemTitle: "offsite plan",
+                expectedFacts: ["Larkspur Hall"], category: .lookup
+            ),
+        ], to: questionsFile)
+        let provider = BlockCitingEvalProvider(citing: [
+            "Where is the offsite venue booked?": "Re: offsite booking",
+            "Which hall is the offsite venue?": "Gym renewal",
+        ])
+
+        let result = try await RealDataEvalRunner(
+            configuration: configuration(
+                dataDirectory: directory,
+                questionsFile: questionsFile,
+                resultsDirectory: workspace.appendingPathComponent("results", isDirectory: true)
+            ),
+            provider: provider
+        ).run()
+
+        let scores = Dictionary(uniqueKeysWithValues: result.report.questions.map { ($0.id, $0) })
+        XCTAssertEqual(provider.citedTitles, ["Re: offsite booking", "Gym renewal"], "Both prompts showed the cited block.")
+        let duplicate = try XCTUnwrap(scores["duplicate"])
+        XCTAssertEqual(duplicate.terminal, "ready")
+        XCTAssertEqual(duplicate.citationHitExpected, false)
+        XCTAssertEqual(duplicate.citationHitBasis, .factBlock)
+        XCTAssertEqual(duplicate.citationHit, true)
+        XCTAssertTrue(duplicate.answerCorrect)
+        let coincidence = try XCTUnwrap(scores["coincidence"])
+        XCTAssertTrue(coincidence.factsMatched)
+        XCTAssertEqual(coincidence.citationHitBasis, .noHit, "The fact recurs, but the cited block is about something else.")
+        XCTAssertFalse(coincidence.answerCorrect)
+        let overall = try XCTUnwrap(result.report.summary.first)
+        XCTAssertEqual(overall.citationHit, EvalRatio(hits: 1, total: 2))
+        XCTAssertEqual(overall.citationHitExpected, EvalRatio(hits: 0, total: 2))
+        let written = try String(contentsOf: result.markdownURL, encoding: .utf8)
+            + String(contentsOf: result.jsonURL, encoding: .utf8)
+        for content in ["Larkspur", "offsite", "Gym", "Ana"] {
+            XCTAssertFalse(written.contains(content), "Results must not contain document or answer text.")
+        }
+        // The expected item's fact line, read from the index the way the
+        // runner reads it.
+        let lines = try EvalFactBlock.expectedFactLines(
+            for: EvalQuestion(
+                id: "duplicate", question: "Q?", connector: "appleNotes", expectedItemTitle: "OFFSITE PLAN",
+                expectedFacts: ["Larkspur Hall"], category: .lookup
+            ),
+            databaseURL: directory.appendingPathComponent("macbrain.sqlite")
+        )
+        XCTAssertEqual(lines, ["the offsite venue is larkspur hall booked by ana for the march retreat"])
+        XCTAssertEqual(try EvalFactBlock.expectedFactLines(
+            for: EvalQuestion(
+                id: "x", question: "Q?", connector: "appleMail", expectedItemTitle: "offsite plan",
+                expectedFacts: ["Larkspur Hall"], category: .lookup
+            ),
+            databaseURL: directory.appendingPathComponent("macbrain.sqlite")
+        ), [], "Only documents of the expected connector are read.")
+    }
+
     func testFallbackAnswerCountsOnlyInTheLenientColumn() async throws {
         let dataDirectory = try await seededDataDirectory()
         let workspace = try temporaryDirectory("fallback")
@@ -619,6 +716,49 @@ final class ScriptedEvalProvider: InferenceProvider, @unchecked Sendable {
         let prompt = messages.last?.content ?? ""
         lock.withLock { calls.append(messages) }
         let answer = answers.first { prompt.contains($0.key) }?.value ?? "I don't know."
+        return AsyncThrowingStream { continuation in
+            continuation.yield(answer)
+            continuation.finish()
+        }
+    }
+}
+
+/// Cites the block whose title contains the title scripted for the question,
+/// stating the fact the test looks for.
+final class BlockCitingEvalProvider: InferenceProvider, @unchecked Sendable {
+    private let lock = NSLock()
+    private let citing: [String: String]
+    private var cited = [String]()
+
+    init(citing: [String: String]) {
+        self.citing = citing
+    }
+
+    var citedTitles: [String] {
+        lock.withLock { cited }
+    }
+
+    func status() async -> InferenceProviderStatus {
+        .ready(models: [.init(name: "qwen3:8b", size: nil, parameterSize: "8B", quantization: "Q4_K_M")])
+    }
+
+    func embeddings(model: String, input: [String]) async throws -> [InferenceEmbedding] {
+        input.map { _ in .init(values: [1, 0]) }
+    }
+
+    func pull(model: String) -> AsyncThrowingStream<OllamaPullProgress, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+
+    func streamChat(model: String, messages: [InferenceChatMessage]) -> AsyncThrowingStream<String, Error> {
+        let prompt = messages.last?.content ?? ""
+        let blocks = messages.flatMap { EvalPromptBlocks.parse($0.content) }
+        var answer = "I don't know."
+        if let title = citing.first(where: { prompt.contains($0.key) })?.value,
+           let block = blocks.first(where: { $0.header.contains("Title: \(title) |") }) {
+            lock.withLock { cited.append(title) }
+            answer = "It is at Larkspur Hall. [\(block.citationID)]"
+        }
         return AsyncThrowingStream { continuation in
             continuation.yield(answer)
             continuation.finish()

@@ -33,7 +33,8 @@ Each entry:
 | `id` | Unique, stable name. It is the only per-question text written to results. |
 | `question` | Exactly what you would type in the chat. |
 | `connector` | Where the answer lives: `appleNotes`, `appleMail`, `calendar`, `reminders`, `contacts`, `browserProfile`, `messages`, `photos`, `books`, `folder`, `gitRepository`. Empty for public questions. |
-| `expectedItemTitle` | Part of the title of the item that holds the answer (case-insensitive substring). Empty for count, capability, and public questions. |
+| `expectedItemTitle` | Part of the title of the item that holds the answer (case-insensitive substring). Empty for count, capability, and public questions. A Messages document is one conversation day titled `Messages with <chat> on <Month d, yyyy>` (a long day adds ` (part n)`), so a chat name alone matches every day of that chat; to name the day that holds the answer, include the day: `Team on March 3, 2041`. |
+| `alternateItemTitles` | Optional list. Titles (case-insensitive substrings, any connector) of other items you know hold the same answer, such as a mail that repeats what a message said. Citing one counts as a citation hit; see "The citation check" below. A `TODO` entry skips the question; blank entries are ignored. |
 | `expectedFacts` | Strings that must all appear in the answer, e.g. a name, date, or number. Matching ignores case, accents, extra spaces, and punctuation (except inside numbers such as `3.5` or `2041-01-17`, and inside email addresses), and matches whole words. Keep each fact short. May be `[]`. |
 | `category` | `lookup` (find one item), `structured` (count, newest, next, …), `followUp`, or `public` (general knowledge). |
 | `followUpOf` | Optional. The `id` of the entry asked first in the same conversation. The parent must be runnable too. |
@@ -83,6 +84,41 @@ A `public` entry passes only when the answer comes from general knowledge alone
 (leak check): the question was planned as a general one (route `casual` or
 `evidence-search`), no local content was used for the answer, and the answer
 carries no citation ID.
+
+### The citation check
+
+With an `expectedItemTitle`, a correct answer must cite something that backs
+it. The harness checks, in this order, and records the first rule that held
+as `citationHitBasis`:
+
+1. `expected-item`: the answer cites the expected item (its title and
+   connector). This alone is `citationHitExpected`, the strict metric.
+2. `alternate-item`: the answer cites an item named in `alternateItemTitles`.
+3. `fact-block`: the answer cites a block that, as the prompt showed it to
+   the model (title line, dates, people and excerpt), holds every expected
+   fact. The same fact is often in several sources (a mail or a file
+   repeating a message), and a question that does not name a source is
+   answered correctly from any of them. To keep a short fact that merely
+   recurs somewhere else from counting:
+   - with one expected fact, the cited excerpt must also share at least 30%,
+     and at least 2, of the context words of a line of the expected item
+     that holds the fact. Context words leave out the fact itself, numbers,
+     times, dates, single letters and function words. The lines come from
+     the documents matching `expectedItemTitle` and `connector` in the index
+     under test (read through a read-only connection, at most 200 documents)
+     and from expected-item blocks in the prompt; a long line is cut to 20
+     words either side of the fact. With no such line, a single-fact
+     duplicate does not count;
+   - with two or more expected facts, all of them in the cited block is
+     enough;
+   - when the question names a source ("in my messages", "my files"), the
+     block must come from a named source or the expected connector.
+
+`citationHit` is true when any rule held (`none` otherwise). Every expected
+fact must still appear in the answer itself, so a duplicate never makes a
+wrong answer correct. The blocks are read back from the chat requests the
+pipeline sent (the last one that carried blocks), held in memory for
+scoring, and never written anywhere; the fact lines likewise.
 
 The rendered `### Sources` list is not part of the answer for fact matching, so a
 fact is not satisfied by a cited title alone. A count has no item: leave
@@ -277,7 +313,9 @@ per category. Both are also printed to the test log.
 | hit@6, hit@16 | The expected item (title and connector) is among the first 6 / 16 ranked retrieval candidates. |
 | MRR | Mean reciprocal rank of the expected item among the 16 traced candidates: 1 for rank 1, 0.5 for rank 2, 0 when it is not among them. |
 | Evidence hit | The expected item was among the local content the answer was built from: the evidence given to the model, or the file or items a direct answer shows. |
-| Answer correct | The pipeline delivered an answer, every expected fact appears in it, it cites the expected item when `expectedItemTitle` is set, and a public answer passed the leak check. |
+| Citation hit | The answer cites something that backs it: the expected item, an alternate item, or a block holding the expected facts (see "The citation check"). |
+| Citation hit (expected item) | Strict: the answer cites the expected item itself. |
+| Answer correct | The pipeline delivered an answer, every expected fact appears in it, it has a citation hit when `expectedItemTitle` is set, and a public answer passed the leak check. |
 | Answer correct (model) | The same, but an answer that fell back to raw evidence excerpts counts as wrong. |
 | Fallback | Answers that are raw evidence excerpts instead of a model answer (terminal `citation-fallback` or `lexical-fallback`). |
 | Leak failures | Public questions that failed the leak check. |
@@ -292,7 +330,7 @@ Which questions a column counts:
   JSON). A follow-up is ranked like any other question: it runs a fresh search
   for the earlier question plus the new one. Chunks carried over from its
   previous answer are not candidates; they count for Evidence hit only.
-- Evidence hit and the citation check: every question with an
+- Evidence hit and both citation hits: every question with an
   `expectedItemTitle`.
 - Questions with `derive` are scored like any other, against the computed
   facts; the summary says how many there were ("Expectations computed from
@@ -313,6 +351,8 @@ when a metric does not apply):
 | `latencyMs` | Time to the complete answer. |
 | `expectedRank` | 1-based rank of the expected item among the candidates; `null` when it is absent or ranking does not apply. |
 | `hitAt6`, `hitAt16`, `evidenceHit`, `citationHit` | As above. |
+| `citationHitExpected` | The answer cites the expected item itself (strict); `null` without an `expectedItemTitle`. |
+| `citationHitBasis` | Which rule made `citationHit` true: `expected-item`, `alternate-item`, `fact-block`, or `none`; `null` without an `expectedItemTitle`. |
 | `factsMatched` | Every expected fact appears in the answer. |
 | `leaked` | Public questions only. |
 | `fallback`, `answerCorrect`, `answerCorrectModel` | As above. |

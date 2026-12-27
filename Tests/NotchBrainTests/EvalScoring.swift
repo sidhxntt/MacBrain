@@ -100,6 +100,10 @@ struct EvalQuestionScore: Codable, Equatable, Sendable {
     let hitAt16: Bool?
     /// `nil` when the question has no `expectedItemTitle`.
     let evidenceHit: Bool?
+    /// The answer cites a block that backs it: the expected item, an
+    /// alternate item, or a block holding the expected facts
+    /// (`citationHitBasis`). `nil` when the question has no
+    /// `expectedItemTitle`.
     let citationHit: Bool?
     let factsMatched: Bool
     /// Public questions only: true unless the answer came from general
@@ -126,11 +130,18 @@ struct EvalQuestionScore: Codable, Equatable, Sendable {
     /// read from the database under test, replaced the written expected
     /// facts; `nil` when they came from the questions file.
     var derivedExpectation: String? = nil
+    /// Strict: the answer cites the expected item itself. `nil` when the
+    /// question has no `expectedItemTitle`.
+    var citationHitExpected: Bool? = nil
+    /// What made `citationHit` true, or `none`; `nil` when the question has
+    /// no `expectedItemTitle`.
+    var citationHitBasis: EvalCitationBasis? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, category, connector, route, terminal, candidateCount, evidenceCount
         case latencyMilliseconds = "latencyMs"
-        case expectedRank, hitAt6, hitAt16, evidenceHit, citationHit, factsMatched, leaked
+        case expectedRank, hitAt6, hitAt16, evidenceHit, citationHit, citationHitExpected, citationHitBasis
+        case factsMatched, leaked
         case fallback, answerCorrect, answerCorrectModel
         case semanticSearch, semantic, gate, citationSupport, derivedExpectation
     }
@@ -151,6 +162,8 @@ struct EvalQuestionScore: Codable, Equatable, Sendable {
         try container.encode(hitAt16, forKey: .hitAt16)
         try container.encode(evidenceHit, forKey: .evidenceHit)
         try container.encode(citationHit, forKey: .citationHit)
+        try container.encode(citationHitExpected, forKey: .citationHitExpected)
+        try container.encode(citationHitBasis, forKey: .citationHitBasis)
         try container.encode(factsMatched, forKey: .factsMatched)
         try container.encode(leaked, forKey: .leaked)
         try container.encode(fallback, forKey: .fallback)
@@ -162,6 +175,19 @@ struct EvalQuestionScore: Codable, Equatable, Sendable {
         try container.encode(citationSupport, forKey: .citationSupport)
         try container.encode(derivedExpectation, forKey: .derivedExpectation)
     }
+}
+
+/// Why an answer's citations count as a citation hit, in the order checked.
+enum EvalCitationBasis: String, Codable, Sendable {
+    /// It cites the expected item (title and connector).
+    case expectedItem = "expected-item"
+    /// It cites an item named in `alternateItemTitles`.
+    case alternateItem = "alternate-item"
+    /// It cites a block that, as the prompt showed it, holds the expected
+    /// facts and is tied to the expected item (`EvalFactBlock`).
+    case factBlock = "fact-block"
+    /// None of these.
+    case noHit = "none"
 }
 
 /// `CitationSupportTrace` as the results file writes it: numbers, flags and
@@ -343,6 +369,9 @@ struct EvalAnswerOutcome: Sendable {
     /// Index chunks the responder reported as cited, as `ChatStore` stores
     /// them with the assistant message for the next turn.
     var citedChunkIDs: [UUID] = []
+    /// The source blocks of the last chat request that carried any, by
+    /// citation ID, as the model saw them. Empty when no request did.
+    var promptBlocks: [String: EvalPromptBlock] = [:]
 }
 
 enum EvalScoring {
@@ -385,7 +414,15 @@ enum EvalScoring {
         rank(in: candidates, expectedTitle: expectedTitle, connector: connector).map { $0 <= k } ?? false
     }
 
-    static func score(_ question: EvalQuestion, outcome: EvalAnswerOutcome) -> EvalQuestionScore {
+    /// - Parameter expectedFactLines: Lines of the expected item that hold an
+    ///   expected fact (`EvalFactBlock.expectedFactLines`), read from the
+    ///   database under test. Lines of expected-item blocks in the prompt
+    ///   are added here.
+    static func score(
+        _ question: EvalQuestion,
+        outcome: EvalAnswerOutcome,
+        expectedFactLines: [String] = []
+    ) -> EvalQuestionScore {
         let trace = outcome.trace
         let candidates = trace?.candidates ?? []
         let evidence = (trace?.evidence ?? []).map(\.item)
@@ -409,9 +446,19 @@ enum EvalScoring {
 
         let evidenceHit = hasTitle ? evidence.contains(where: isExpected) : nil
         let listsDocumentsUncited = uncitedDocumentTerminals.contains(trace?.terminal ?? "")
-        let citationHit = hasTitle
-            ? citations.contains(where: isExpected) || (listsDocumentsUncited && evidenceHit == true)
+        // Documents a direct answer lists count as cited.
+        let cited = listsDocumentsUncited ? evidence : citations
+        let citationHitExpected = hasTitle ? cited.contains(where: isExpected) : nil
+        let citationHitBasis: EvalCitationBasis? = hasTitle
+            ? citationBasis(
+                question,
+                outcome: outcome,
+                citedExpected: citationHitExpected == true,
+                cited: cited,
+                expectedFactLines: expectedFactLines
+            )
             : nil
+        let citationHit = citationHitBasis.map { $0 != .noHit }
         let factsMatched = EvalText.containsEveryFact(
             question.expectedFacts,
             in: EvalText.prose(of: outcome.answer)
@@ -450,8 +497,48 @@ enum EvalScoring {
             semantic: trace?.semanticSearch.map { $0.matchCount > 0 },
             gate: trace?.gate.map(EvalGateReason.init),
             citationSupport: trace?.citationSupport.map(EvalCitationSupport.init),
-            derivedExpectation: question.derive?.operation
+            derivedExpectation: question.derive?.operation,
+            citationHitExpected: citationHitExpected,
+            citationHitBasis: citationHitBasis
         )
+    }
+
+    /// The first rule that makes the citations a hit: the expected item, an
+    /// alternate item, then a cited block holding the expected facts.
+    private static func citationBasis(
+        _ question: EvalQuestion,
+        outcome: EvalAnswerOutcome,
+        citedExpected: Bool,
+        cited: [RetrievalTraceItem],
+        expectedFactLines: [String]
+    ) -> EvalCitationBasis {
+        if citedExpected { return .expectedItem }
+        let alternates = question.alternateTitles
+        if cited.contains(where: { item in
+            alternates.contains { EvalText.titleMatches(item.documentTitle, expected: $0) }
+        }) {
+            return .alternateItem
+        }
+        guard let trace = outcome.trace, !question.expectedFacts.isEmpty, !outcome.promptBlocks.isEmpty else {
+            return .noHit
+        }
+        // Expected-item blocks the model was shown also tell what the fact
+        // line says.
+        let shownExpectedLines = trace.evidence
+            .filter { matches($0.item, expectedTitle: question.expectedItemTitle, connector: question.connector) }
+            .compactMap { outcome.promptBlocks[$0.citationID] }
+            .flatMap { EvalFactBlock.factLines(in: $0.content, facts: question.expectedFacts) }
+        let factLines = expectedFactLines + shownExpectedLines
+        let backed = trace.citations.contains { citation in
+            guard let block = outcome.promptBlocks[citation.citationID] else { return false }
+            return EvalFactBlock.supports(
+                block,
+                connectorKind: citation.item.connectorKind,
+                question: question,
+                expectedFactLines: factLines
+            )
+        }
+        return backed ? .factBlock : .noHit
     }
 
     /// True when nothing local reached the answer: the route is one a

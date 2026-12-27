@@ -1003,6 +1003,9 @@ struct StreamingChatResponder: ChatResponder {
                 request.activity?.report(.checking)
                 let checker = CitationSupportCheck(timeZone: timeZone)
                 var verdict = Self.verdict(on: answer, evidence: evidence, question: request.question, checker: checker)
+                // The blocks a failed reply cited lead a fallback: the model
+                // found its answer there, though it misquoted it.
+                var citedByModel = CitationValidator.citationIDs(in: answer)
                 if case .unsupported(let failed) = verdict {
                     support = CitationSupportTrace(first: .init(failed), retried: true)
                     Self.logSupport(failed, outcome: "retry")
@@ -1025,6 +1028,7 @@ struct StreamingChatResponder: ChatResponder {
                         request.activity?.report(.checking)
                         answer = retryAnswer
                         completion = retryCompletion
+                        citedByModel.formUnion(CitationValidator.citationIDs(in: retryAnswer))
                         verdict = Self.verdict(on: answer, evidence: evidence, question: request.question, checker: checker)
                         support?.retry = verdict.support.map(CitationSupportTrace.Attempt.init)
                     } catch let error as OllamaClientError where error.isContextOverflow {
@@ -1051,7 +1055,7 @@ struct StreamingChatResponder: ChatResponder {
                         returnedAnswer += "\n\n" + sources
                     }
                 case .unsupported, .rejected:
-                    returnedAnswer = Self.directEvidenceFallback(evidence)
+                    returnedAnswer = Self.directEvidenceFallback(evidence, leadingWith: citedByModel)
                     continuation.yield(returnedAnswer)
                     terminal = "citation-fallback"
                 }
@@ -1143,7 +1147,7 @@ struct StreamingChatResponder: ChatResponder {
         let isCited = CitationValidator.hasValidCitation(in: answer, evidence: evidence)
         if NotFoundSentinel.isReply(answer, isCited: isCited) { return .notFound }
         guard !CitationValidator.citationIDs(in: answer).isEmpty else { return .rejected }
-        let support = checker.check(answer, evidence: evidence)
+        let support = checker.check(answer, evidence: evidence, question: question)
         guard support.isSupported, isCited else { return .unsupported(support) }
         let isComplete = !requiresEveryLabeledFact(question) || includesEveryLabeledFact(answer, evidence: evidence)
         return isComplete ? .accepted(support) : .rejected
@@ -1195,8 +1199,17 @@ struct StreamingChatResponder: ChatResponder {
         grounding.record(evidence.filter { cited.contains($0.citationID) }.map(\.chunkID))
     }
 
-    private static func directEvidenceFallback(_ evidence: [RetrievalEvidence]) -> String {
-        let boundedEvidence = Array(evidence.prefix(3))
+    /// The raw evidence shown in place of a model reply: up to three blocks,
+    /// those whose IDs are in `cited` first, each group in retrieval order.
+    /// `cited` holds the IDs the failed reply cited; the blocks shown are
+    /// still only ones from `evidence`.
+    static func directEvidenceFallback(
+        _ evidence: [RetrievalEvidence],
+        leadingWith cited: Set<String> = []
+    ) -> String {
+        let ordered = evidence.filter { cited.contains($0.citationID) }
+            + evidence.filter { !cited.contains($0.citationID) }
+        let boundedEvidence = Array(ordered.prefix(3))
         let excerpts = boundedEvidence.map { evidence in
             "- [\(evidence.citationID)] \(evidence.sourceTitle): \(cleanedExcerpt(evidence.excerpt))"
         }.joined(separator: "\n\n")

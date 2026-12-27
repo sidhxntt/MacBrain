@@ -103,6 +103,85 @@ final class CitationSupportCheckTests: XCTestCase {
         XCTAssertEqual(unsupported("- **Booked by:** Arjun [S1]", venue), [], "A label's value opens a clause.")
     }
 
+    func testANameTheQuestionWritesIsNotTheModelsClaim() {
+        let quote = [evidence("S1", title: "Quote", "Harbor Plumbing quoted 480 dollars for the sink.")]
+        let question = "What did Dev Kapoor from Harbor Plumbing quote for the sink?"
+        func flagged(_ answer: String, asked: String = question) -> [String] {
+            checker.check(answer, evidence: quote, question: asked).unsupported.map(\.text)
+        }
+
+        XCTAssertEqual(flagged("The quote from Dev Kapoor was 480 dollars [S1]."), [])
+        XCTAssertEqual(
+            flagged("The quote from Dev Kapoor was 480 dollars [S1].", asked: ""), ["Dev", "Kapoor"],
+            "Without the question the names are the model's."
+        )
+        XCTAssertEqual(flagged("The quote from Arjun was 480 dollars [S1]."), ["Arjun"], "A name the question never wrote.")
+        XCTAssertEqual(
+            flagged("The quote from Dev Kapoor was 520 dollars [S1].", asked: "Was the quote 520 dollars, Dev Kapoor?"),
+            ["520"],
+            "Only names: a number the question writes still needs the cited block."
+        )
+        XCTAssertEqual(
+            flagged("The quote from Dev Arjun was 480 dollars [S1]."), ["Arjun"],
+            "Every part of a name must be held."
+        )
+    }
+
+    func testANameInsideAHostOrFileTokenOfTheCitedBlockHolds() {
+        let visit = [evidence(
+            "S1", title: "Board",
+            "Visited https://lumentrack.app/board/orbitplanner and saved ada@quillworks.io notes in harborchecklist.md."
+        )]
+        let other = [evidence("S1", title: "Board", "Visited the board yesterday.")]
+
+        XCTAssertEqual(unsupported("The board is on Lumentrack [S1].", visit), [])
+        XCTAssertEqual(unsupported("The board is on Lumen Track [S1].", visit), [], "Parts joined as the host writes them.")
+        XCTAssertEqual(unsupported("The page was Orbitplanner [S1].", visit), [], "A path segment of an address.")
+        XCTAssertEqual(unsupported("Ada works at Quillworks [S1].", visit), [], "The domain of an email.")
+        XCTAssertEqual(unsupported("The list is the Harbor checklist [S1].", visit), [], "Inside a file name.")
+        XCTAssertEqual(unsupported("The board is on Lumentrack [S1].", other), ["Lumentrack"])
+        XCTAssertEqual(unsupported("The board is on Zentrack [S1].", visit), ["Zentrack"])
+        XCTAssertEqual(
+            unsupported("The board was made by Lu [S1].", visit), ["Lu"],
+            "A short part does not match inside a host."
+        )
+        let tracked = [evidence("S1", title: "Board", "Opened lumentrack.app/board?ref=markzen#ellafold today.")]
+        XCTAssertEqual(unsupported("Lumentrack sent it [S1].", tracked), [])
+        XCTAssertEqual(
+            unsupported("The board was shared by Mark and Ella [S1].", tracked), ["Mark", "Ella"],
+            "A query or fragment is not searched for names."
+        )
+    }
+
+    func testANameFromTheQuestionStillNeedsTheBlockForEveryOtherClaim() {
+        let visit = [evidence("S1", title: "Visit", "Harbor Plumbing is booked for 23 December at nine.")]
+        let question = "Is Priya from Harbor Plumbing coming on 24 December at ten?"
+
+        XCTAssertEqual(
+            checker.check("Priya from Harbor Plumbing is booked for 24 December at 10 [S1].", evidence: visit, question: question)
+                .unsupported.map(\.text),
+            ["24 December", "10"],
+            "Dates and numbers the question writes are still the block's to hold."
+        )
+        XCTAssertTrue(
+            checker.check("Priya from Harbor Plumbing is booked for 23 December at nine [S1].", evidence: visit, question: question)
+                .isSupported
+        )
+        XCTAssertEqual(
+            checker.check("Priya is booked [S9].", evidence: visit, question: question).unknownCitationIDs, ["S9"],
+            "An ID no block has is still unsupported."
+        )
+    }
+
+    func testAddressTokens() {
+        for token in ["example.com", "lumentrack.app/board", "a@b.io", "plan.md", "foo/bar"] {
+            XCTAssertTrue(CitationSupportCheck.isAddressToken(token), token)
+        }
+        for token in ["1.50", "today.", "word", "a.", "/x", "4.5gb"] {
+            XCTAssertFalse(CitationSupportCheck.isAddressToken(token), token)
+        }
+    }
+
     // MARK: Addresses and identifiers
 
     func testEmailsURLsAndIdentifiersAreNormalised() {
@@ -265,6 +344,82 @@ final class CitationSupportResponderTests: XCTestCase {
         let support = try XCTUnwrap(trace.citationSupport)
         XCTAssertEqual(support.retry?.unsupportedKinds, ["name"])
         XCTAssertFalse(support.finalSupported)
+    }
+
+    func testANameRestatedFromTheQuestionIsAcceptedFirstTime() async throws {
+        let fixture = try await makeFixture(answers: [
+            "Harbor Plumbing quoted Meera 480 dollars for the kitchen sink [S1].",
+            "Never asked for.",
+        ])
+
+        let answer = try await fixture.ask("What did Harbor Plumbing quote Meera for the kitchen sink?")
+
+        let trace = try XCTUnwrap(fixture.traces.last)
+        XCTAssertEqual(trace.terminal, "ready")
+        XCTAssertFalse(trace.evidence.isEmpty, "The answer was checked against blocks.")
+        XCTAssertTrue(answer.hasPrefix("Harbor Plumbing quoted Meera 480 dollars"))
+        XCTAssertEqual(fixture.provider.chatCallCount, 1)
+        let support = try XCTUnwrap(trace.citationSupport)
+        XCTAssertFalse(support.retried)
+        XCTAssertTrue(support.finalSupported)
+    }
+
+    func testTheSameNameIsTheModelsClaimWhenTheQuestionNeverWroteIt() async throws {
+        let fixture = try await makeFixture(answers: [
+            "Harbor Plumbing quoted Meera 480 dollars for the kitchen sink [S1].",
+            "Harbor Plumbing quoted 480 dollars for the kitchen sink [S1].",
+        ])
+
+        let answer = try await fixture.ask("What did Harbor Plumbing quote for the kitchen sink?")
+
+        XCTAssertEqual(fixture.provider.chatCallCount, 2)
+        XCTAssertFalse(answer.contains("Meera"))
+        XCTAssertEqual(fixture.traces.last?.citationSupport?.first.unsupportedKinds, ["name"])
+    }
+
+    func testAFallbackAfterTwoUnsupportedRepliesLeadsWithTheBlockTheyCited() async throws {
+        let fixture = try await makeFixture(answers: [
+            "Harbor Plumbing quoted 520 dollars [S2].",
+            "The quote from Arjun was 480 dollars [S2].",
+            "Never asked for.",
+        ])
+
+        let answer = try await fixture.ask("What did Harbor Plumbing quote and when are they booked?")
+
+        let trace = try XCTUnwrap(fixture.traces.last)
+        XCTAssertEqual(trace.terminal, "citation-fallback")
+        XCTAssertEqual(trace.evidence.count, 2, "Both blocks reach the model.")
+        let shown = answer.split(separator: "\n").filter { $0.hasPrefix("- [S") }.map { String($0.prefix(6)) }
+        XCTAssertEqual(shown.first, "- [S2]", answer)
+        XCTAssertFalse(answer.contains("520"))
+        XCTAssertFalse(answer.contains("Arjun"))
+    }
+
+    func testTheFallbackLeadsWithTheBlocksTheFailedReplyCited() {
+        let evidence = (1...5).map { index in
+            RetrievalEvidence(
+                citationID: "S\(index)", chunkID: UUID(), sourceTitle: "Block \(index)",
+                sourceType: SourceConnectorKind.appleNotes.rawValue, sourcePath: "note-\(index)", sourceDate: nil,
+                excerpt: "Excerpt \(index).", startOffset: 0, endOffset: 11, pageNumber: nil, score: 1, metadata: [:]
+            )
+        }
+        func shown(_ text: String) -> [String] {
+            text.split(separator: "\n").filter { $0.hasPrefix("- [S") && $0.contains(": Excerpt") }
+                .map { String($0.dropFirst(3).prefix(2)) }
+        }
+
+        XCTAssertEqual(shown(StreamingChatResponder.directEvidenceFallback(evidence)), ["S1", "S2", "S3"])
+        XCTAssertEqual(
+            shown(StreamingChatResponder.directEvidenceFallback(evidence, leadingWith: ["S4"])), ["S4", "S1", "S2"]
+        )
+        XCTAssertEqual(
+            shown(StreamingChatResponder.directEvidenceFallback(evidence, leadingWith: ["S5", "S2", "Q9"])),
+            ["S2", "S5", "S1"],
+            "Cited blocks in retrieval order; an ID no block has adds nothing."
+        )
+        let text = StreamingChatResponder.directEvidenceFallback(evidence, leadingWith: ["S4"])
+        XCTAssertTrue(text.hasPrefix(StreamingChatResponder.evidenceFallbackOpening))
+        XCTAssertFalse(text.contains("Excerpt 3."), "Still at most three blocks.")
     }
 
     func testAnInventedCitationIDIsCorrectedWithTheValidOnes() async throws {

@@ -1369,13 +1369,58 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
         return documents
     }
 
+    /// Ranked keyword search for chunks that hold every significant word of
+    /// `required` and at least one of `anyOf`, best first by the same
+    /// field-weighted BM25 as `searchLexicalChunks`. The copies of one
+    /// recurring mail share their subject's words; this finds the ones
+    /// whose text holds a word of the question the subject does not
+    /// (`HybridEvidenceRetriever.probeRecurringInstances`). `sourceIDs`
+    /// restricts the search to those sources; `nil` searches all. Empty
+    /// when either list has no significant word.
+    func searchLexicalChunks(
+        requiring required: String,
+        anyOf optional: String,
+        limit: Int,
+        sourceIDs: Set<UUID>? = nil
+    ) throws -> [LexicalChunkMatch] {
+        try ensureMigrated()
+        if sourceIDs?.isEmpty == true { return [] }
+        let requiredTerms = LexicalQuery.terms(in: required)
+        let optionalTerms = LexicalQuery.terms(in: optional)
+        guard !requiredTerms.isEmpty, !optionalTerms.isEmpty, limit > 0 else { return [] }
+        let expression = LexicalQuery.matchExpression(for: requiredTerms, requiringAllTerms: true)
+            + " AND (" + LexicalQuery.matchExpression(for: optionalTerms, requiringAllTerms: false) + ")"
+        return try lexicalChunkMatches(
+            expression: expression,
+            termCount: requiredTerms.count + optionalTerms.count,
+            requiringAllTerms: false,
+            limit: limit,
+            sourceIDs: sourceIDs
+        )
+    }
+
     private func lexicalChunkMatches(
         terms: [String],
         requiringAllTerms: Bool,
         limit: Int,
         sourceIDs: Set<UUID>?
     ) throws -> [LexicalChunkMatch] {
-        let expression = LexicalQuery.matchExpression(for: terms, requiringAllTerms: requiringAllTerms)
+        try lexicalChunkMatches(
+            expression: LexicalQuery.matchExpression(for: terms, requiringAllTerms: requiringAllTerms),
+            termCount: terms.count,
+            requiringAllTerms: requiringAllTerms,
+            limit: limit,
+            sourceIDs: sourceIDs
+        )
+    }
+
+    private func lexicalChunkMatches(
+        expression: String,
+        termCount: Int,
+        requiringAllTerms: Bool,
+        limit: Int,
+        sourceIDs: Set<UUID>?
+    ) throws -> [LexicalChunkMatch] {
         let sourceBindings = (sourceIDs?.sorted { $0.uuidString < $1.uuidString } ?? [])
             .map { SQLiteValue.text($0.uuidString) }
 
@@ -1397,7 +1442,7 @@ actor NotchBrainDatabase: VectorStore, EmbeddingVectorSource {
             ranked: ranked,
             chunksByRowID: chunksByRowID,
             expression: expression,
-            termCount: terms.count,
+            termCount: termCount,
             requiringAllTerms: requiringAllTerms,
             limit: limit
         )

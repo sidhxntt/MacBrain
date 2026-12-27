@@ -28,6 +28,9 @@ actor HybridEvidenceRetriever {
     static let focusListWeight = 2.0
     /// Weight of graph-related chunks, when graph expansion is on.
     static let graphListWeight = 0.5
+    /// Recurring bulk documents whose further copies one search reads
+    /// (`probeRecurringInstances`), those ranked first.
+    static let maximumProbedGroups = 2
 
     init(database: NotchBrainDatabase, provider: (any InferenceProvider)? = nil, embeddingModel: String = "", configuration: RetrievalConfiguration = .init()) {
         self.database = database
@@ -130,7 +133,13 @@ actor HybridEvidenceRetriever {
             }
         }
 
-        var result = try await makeResult(from: fusion, limit: limit, documentsFirst: configuration.federatedRetrievalEnabled)
+        var result = try await makeResult(
+            from: fusion,
+            limit: limit,
+            query: query,
+            documentsFirst: configuration.federatedRetrievalEnabled,
+            probeScope: ProbeScope(sourceIDs: sourceIDs)
+        )
         result.semanticSearch = semanticSearchResult.summary
         result.topCosine = semanticSearchResult.matches.first.map { Double($0.cosineSimilarity) }
         // A source over the vector memory cap is a configured state, not
@@ -173,7 +182,7 @@ actor HybridEvidenceRetriever {
         var fusion = Fusion(rankConstant: configuration.fusionRankConstant)
         add(lexical, weight: 1, to: &fusion)
         add(focus, weight: Self.focusListWeight, to: &fusion, recordsSignals: false)
-        var result = try await makeResult(from: fusion, limit: limit)
+        var result = try await makeResult(from: fusion, limit: limit, query: query)
         result.keywordMatches = KeywordMatches(query: query, focusQuery: focusQuery, matches: lexical, focus: focus)
         return result
     }
@@ -354,40 +363,93 @@ actor HybridEvidenceRetriever {
     /// share (`select`), each document led by its strongest chunk and each
     /// recurring bulk mail cut to its share (`collapsingRecurringDocuments`).
     ///
-    /// - Parameter documentsFirst: Offer one chunk per document first and
-    ///   let second chunks fill only the slots left, so that federated lists
-    ///   that bring in more documents are not displaced by a document's
-    ///   second chunk. The result keeps the fused order. The keyword stage,
-    ///   whose evidence the relevance gate reads, does not use it.
+    /// - Parameters:
+    ///   - query: The question searched for; the share of its words each
+    ///     chunk holds (`rawCoverage`) decides which chunk of a document,
+    ///     and which copy of a recurring mail, takes its place.
+    ///   - documentsFirst: Offer one chunk per document first and let
+    ///     second chunks fill only the slots left, so that federated lists
+    ///     that bring in more documents are not displaced by a document's
+    ///     second chunk; only the leading record may offer its second chunk
+    ///     at once (`RetrievalConfiguration.leadingRecordChunks`). The
+    ///     result keeps the fused order. The keyword stage, whose evidence
+    ///     the relevance gate reads, does not use it.
+    ///   - probeScope: Read further copies of a recurring bulk document
+    ///     (`probeRecurringInstances`) within this scope; `nil` (the keyword
+    ///     stage) reads none.
     ///
     /// Documents are read here, not while the lists are fused: the titles
     /// of every candidate for the trace in one read, and whole documents
     /// only for the chunks chosen as evidence.
-    private func makeResult(from fusion: Fusion, limit: Int, documentsFirst: Bool = false) async throws -> EvidenceSearchResult {
+    private func makeResult(
+        from fusion: Fusion,
+        limit: Int,
+        query: String,
+        documentsFirst: Bool = false,
+        probeScope: ProbeScope? = nil
+    ) async throws -> EvidenceSearchResult {
         let fused = fusion.ranked
-        let titles = try await database.documentTitles(ids: Array(Set(fused.map(\.chunk.documentID))))
+        var titles = try await database.documentTitles(ids: Array(Set(fused.map(\.chunk.documentID))))
         var sources = [UUID: StoredSource]()
         for sourceID in Set(fused.map(\.chunk.sourceID)) {
             sources[sourceID] = try await database.source(id: sourceID)
         }
         // A chunk whose document or source is gone is no candidate.
-        let ranked = fused.compactMap { candidate -> Candidate? in
+        var ranked = fused.compactMap { candidate -> Candidate? in
             guard titles[candidate.chunk.documentID] != nil, let source = sources[candidate.chunk.sourceID] else { return nil }
             var candidate = candidate
             candidate.sourceKind = source.kind
             return candidate
         }
-        // Titles, senders and dates of bulk documents only, without their
-        // text, for the recurring-mail collapse.
-        let headers = configuration.maximumEvidencePerRecurringTitle > 0
-            ? try await database.documentHeaders(ids: ranked.filter { isBulk($0) }.map(\.chunk.documentID))
-            : [:]
+        // Titles, senders, dates and metadata, without the text: of bulk
+        // documents for the recurring-mail collapse, and of documents with
+        // more than one candidate chunk, whose shared title and metadata
+        // count toward each chunk's coverage alike.
+        var chunksPerDocument = [UUID: Int]()
+        for candidate in ranked { chunksPerDocument[candidate.chunk.documentID, default: 0] += 1 }
+        let headerIDs = ranked.filter { candidate in
+            (configuration.maximumEvidencePerRecurringTitle > 0 && isBulk(candidate))
+                || chunksPerDocument[candidate.chunk.documentID, default: 0] > 1
+        }.map(\.chunk.documentID)
+        var headers = headerIDs.isEmpty ? [:] : try await database.documentHeaders(ids: headerIDs)
+        let terms = EvidencePresentation.matchTerms(in: query)
+        for index in ranked.indices {
+            let documentID = ranked[index].chunk.documentID
+            ranked[index].rawCoverage = Self.rawCoverage(
+                of: terms,
+                title: titles[documentID] ?? "",
+                metadata: headers[documentID]?.metadata ?? [:],
+                text: ranked[index].chunk.text
+            )
+        }
+        let strongest = Self.leadingWithStrongestChunk(ranked, configuration: configuration)
+        let probed = probeScope == nil ? [] : await probeRecurringInstances(
+            among: strongest,
+            headers: &headers,
+            query: query,
+            terms: terms,
+            sourceIDs: probeScope?.sourceIDs
+        )
         let leading = Self.collapsingRecurringDocuments(
-            Self.leadingWithStrongestChunk(ranked, configuration: configuration),
+            strongest,
             headers: headers,
+            probed: probed,
             configuration: configuration
         )
-        var picked = select(from: documentsFirst ? Self.documentsFirst(leading) : leading, limit: limit)
+        // A probed copy that took a place is a candidate of this search.
+        let leadingIDs = Set(leading.map(\.chunk.id))
+        let probedKept = probed.filter { leadingIDs.contains($0.chunk.id) }
+        for candidate in probedKept {
+            titles[candidate.chunk.documentID] = headers[candidate.chunk.documentID]?.title
+        }
+        ranked += probedKept
+        let leadingRecord = documentsFirst ? leadingRecord(in: leading) : nil
+        var picked = select(
+            from: documentsFirst
+                ? Self.documentsFirst(leading, leadingRecord: leadingRecord, chunks: configuration.leadingRecordChunks)
+                : leading,
+            limit: limit
+        )
         if documentsFirst {
             let place = Dictionary(leading.enumerated().map { ($1.chunk.id, $0) }, uniquingKeysWith: min)
             picked.sort { place[$0.chunk.id, default: .max] < place[$1.chunk.id, default: .max] }
@@ -561,19 +623,24 @@ actor HybridEvidenceRetriever {
     /// first place is inside the slots.
     /// Strength: every keyword matched, then a confident keyword coverage
     /// or cosine (`confidentLexicalCoverage`, `confidentSemanticSimilarity`),
-    /// then neither. Among confident chunks the higher coverage, then the
-    /// higher cosine leads; otherwise fused order stands. Coverage is
-    /// compared first on purpose: a chunk holding most of the question's
-    /// own words (coverage 0.6, cosine 0.3) leads one only close in meaning
-    /// (coverage 0, cosine 0.9), since the words name what was asked and
-    /// a cosine only says the topic is near.
+    /// then neither. Then the higher coverage leads, and among confident
+    /// chunks the higher cosine; otherwise fused order stands. Coverage is
+    /// compared before the cosine on purpose: a chunk holding most of the
+    /// question's own words (coverage 0.6, cosine 0.3) leads one only close
+    /// in meaning (coverage 0, cosine 0.9), since the words name what was
+    /// asked and a cosine only says the topic is near.
+    ///
+    /// Coverage is the keyword list's, or the chunk's raw coverage
+    /// (`rawCoverage`) when that is higher: a chunk outside the keyword
+    /// list's top candidates has no keyword signals at all, though it may
+    /// hold the question's words the document's title does not (scale
+    /// diagnosis 3, RC5). The document's title and metadata count for all
+    /// its chunks alike, so between them only the words of their own text
+    /// make a difference.
     private static func leadingWithStrongestChunk(
         _ ranked: [Candidate],
         configuration: RetrievalConfiguration
     ) -> [Candidate] {
-        func strength(_ signals: RetrievalSignals) -> Int {
-            matchStrength(signals, configuration: configuration)
-        }
         var positions = [UUID: [Int]]()
         for (position, candidate) in ranked.enumerated() {
             positions[candidate.chunk.documentID, default: []].append(position)
@@ -581,17 +648,18 @@ actor HybridEvidenceRetriever {
         var result = ranked
         for places in positions.values where places.count > 1 {
             let strongestFirst = places.sorted { lhs, rhs in
-                let left = ranked[lhs].signals
-                let right = ranked[rhs].signals
-                let leftStrength = strength(left)
-                let rightStrength = strength(right)
+                let left = ranked[lhs]
+                let right = ranked[rhs]
+                let leftStrength = matchStrength(left, configuration: configuration)
+                let rightStrength = matchStrength(right, configuration: configuration)
                 if leftStrength != rightStrength { return leftStrength > rightStrength }
+                // Coverage decides at every strength: between chunks of one
+                // document it differs only by the question's words their
+                // own text holds.
+                if left.coverage != right.coverage { return left.coverage > right.coverage }
                 if leftStrength > 0 {
-                    let leftCoverage = left.lexicalCoverage ?? 0
-                    let rightCoverage = right.lexicalCoverage ?? 0
-                    if leftCoverage != rightCoverage { return leftCoverage > rightCoverage }
-                    let leftCosine = left.cosineSimilarity ?? -1
-                    let rightCosine = right.cosineSimilarity ?? -1
+                    let leftCosine = left.signals.cosineSimilarity ?? -1
+                    let rightCosine = right.signals.cosineSimilarity ?? -1
                     if leftCosine != rightCosine { return leftCosine > rightCosine }
                 }
                 return lhs < rhs
@@ -606,12 +674,32 @@ actor HybridEvidenceRetriever {
     /// `ordered` with each document's first chunk in order, then every
     /// further chunk in order: `select` offers a document's second chunk a
     /// slot only once every document had the chance of one.
-    private static func documentsFirst(_ ordered: [Candidate]) -> [Candidate] {
+    ///
+    /// The leading record is the exception: its first `chunks` chunks are
+    /// offered together, at its first chunk's place. A note or a message
+    /// day is one of the user's own records, and when it leads the
+    /// question's answer is often in its next chunk, which ranks below
+    /// every other document's first (scale diagnosis 3, RC5).
+    private static func documentsFirst(
+        _ ordered: [Candidate],
+        leadingRecord: UUID? = nil,
+        chunks: Int = 1
+    ) -> [Candidate] {
         var seen = Set<UUID>()
         var firsts = [Candidate]()
         var rest = [Candidate]()
+        let leadingChunks = leadingRecord.map { record in
+            Array(ordered.filter { $0.chunk.documentID == record }.prefix(max(1, chunks)))
+        } ?? []
         for candidate in ordered {
-            if seen.insert(candidate.chunk.documentID).inserted {
+            let documentID = candidate.chunk.documentID
+            if documentID == leadingRecord, !leadingChunks.isEmpty {
+                if seen.insert(documentID).inserted {
+                    firsts += leadingChunks
+                } else if !leadingChunks.contains(where: { $0.chunk.id == candidate.chunk.id }) {
+                    rest.append(candidate)
+                }
+            } else if seen.insert(documentID).inserted {
                 firsts.append(candidate)
             } else {
                 rest.append(candidate)
@@ -620,15 +708,157 @@ actor HybridEvidenceRetriever {
         return firsts + rest
     }
 
+    /// The document whose further chunks `documentsFirst` offers at once:
+    /// the first candidate when it is of a non-bulk kind, or else the first
+    /// non-bulk document whose strongest chunk is competitive. `nil` when
+    /// there is none, or `leadingRecordChunks` turns this off.
+    private func leadingRecord(in ordered: [Candidate]) -> UUID? {
+        guard configuration.leadingRecordChunks > 1, configuration.maximumEvidencePerDocument > 1,
+              let first = ordered.first else { return nil }
+        if !isBulk(first) { return first.chunk.documentID }
+        return ordered.first { !isBulk($0) && isCompetitive($0) }?.chunk.documentID
+    }
+
     /// Every keyword matched (2), a confident keyword coverage or cosine
-    /// (1), or neither (0).
-    private static func matchStrength(_ signals: RetrievalSignals, configuration: RetrievalConfiguration) -> Int {
-        if signals.matchedAllTerms { return 2 }
-        if (signals.lexicalCoverage ?? 0) >= configuration.confidentLexicalCoverage
+    /// (1), or neither (0). Coverage is the candidate's `coverage`: the
+    /// keyword list's, or its raw coverage when that is higher.
+    private static func matchStrength(_ candidate: Candidate, configuration: RetrievalConfiguration) -> Int {
+        let signals = candidate.signals
+        if signals.matchedAllTerms || candidate.rawCoverage == 1 { return 2 }
+        if candidate.coverage >= configuration.confidentLexicalCoverage
             || (signals.cosineSimilarity ?? -1) >= configuration.confidentSemanticSimilarity {
             return 1
         }
         return 0
+    }
+
+    /// Share of `terms` (`EvidencePresentation.matchTerms` of the question)
+    /// that a chunk's document title, metadata or text holds, folded as
+    /// `EvidencePresentation.matchKey` folds words: the coverage keyword
+    /// search would give the chunk, computed for any candidate, also one
+    /// the keyword lists did not rank. `nil` when there are no terms.
+    static func rawCoverage(
+        of terms: Set<String>,
+        title: String,
+        metadata: [String: String],
+        text: String
+    ) -> Double? {
+        guard !terms.isEmpty else { return nil }
+        var remaining = terms
+        for part in [title, text] + metadata.values {
+            remaining.subtract(wordKeys(of: part))
+            if remaining.isEmpty { break }
+        }
+        return Double(terms.count - remaining.count) / Double(terms.count)
+    }
+
+    /// The words of `text`, folded as `EvidencePresentation.matchKey`.
+    static func wordKeys(of text: String) -> Set<String> {
+        Set(text.split { !$0.isLetter && !$0.isNumber }.map { EvidencePresentation.matchKey(String($0)) })
+    }
+
+    /// Further copies of each recurring bulk document among `ordered`,
+    /// read by one keyword search per group, for `collapsingRecurringDocuments`
+    /// to weigh beside the copies already there.
+    ///
+    /// A notification sent a hundred times under one subject puts several
+    /// copies among the candidates, all matching the question's words by
+    /// their subject, while the copy that holds the fact is often not a
+    /// candidate at all (scale diagnosis 3, RC5: mail-preview-app). So for
+    /// each of the first `maximumProbedGroups` groups (by their first
+    /// place) of two or more documents of which no copy holds every word
+    /// of the question, chunks holding every word of the group's title and
+    /// any word of the question that its title and sender do not hold are
+    /// searched for within the group's sources (and `sourceIDs`, never
+    /// beyond them), up to `recurringInstanceProbeLimit` chunks. A
+    /// chunk found that belongs to a copy of the group (same kind, sender
+    /// and folded title) and holds more of the question's words than any
+    /// copy among the candidates joins them, with the keyword signals of
+    /// that search and its raw coverage. It can only take one of the
+    /// group's places: the collapse keeps the group's places and fills
+    /// them with its strongest copies, so no other document loses a slot.
+    /// A search that fails reads nothing.
+    private func probeRecurringInstances(
+        among ordered: [Candidate],
+        headers: inout [UUID: StoredDocument],
+        query: String,
+        terms: Set<String>,
+        sourceIDs: Set<UUID>?
+    ) async -> [Candidate] {
+        let limit = configuration.recurringInstanceProbeLimit
+        guard limit > 0, configuration.maximumEvidencePerRecurringTitle > 0, !terms.isEmpty else { return [] }
+        struct Group {
+            var kind = ""
+            var title = ""
+            var shared = Set<String>()
+            var documents = Set<UUID>()
+            var sources = Set<UUID>()
+            var bestCoverage = 0.0
+            var weakestScore = Double.infinity
+            var firstPlace = 0
+        }
+        var groups = [String: Group]()
+        for (place, candidate) in ordered.enumerated() {
+            let header = headers[candidate.chunk.documentID]
+            guard let key = Self.recurrenceKey(of: candidate, header: header, configuration: configuration),
+                  let header else { continue }
+            var group = groups[key] ?? Group(
+                kind: candidate.sourceKind,
+                title: header.title,
+                shared: Self.wordKeys(of: header.title).union(Self.wordKeys(of: header.metadata["sender"] ?? "")),
+                firstPlace: place
+            )
+            group.documents.insert(candidate.chunk.documentID)
+            group.sources.insert(candidate.chunk.sourceID)
+            group.bestCoverage = max(group.bestCoverage, candidate.coverage)
+            group.weakestScore = min(group.weakestScore, candidate.score)
+            groups[key] = group
+        }
+        let known = Set(ordered.map(\.chunk.id))
+        let questionTerms = LexicalQuery.terms(in: query)
+        var probed = [Candidate]()
+        var searches = 0
+        // The groups that rank first, so the extra searches stay bounded.
+        for (key, group) in groups.sorted(by: { $0.value.firstPlace < $1.value.firstPlace })
+        where searches < Self.maximumProbedGroups && group.documents.count > 1 && group.bestCoverage < 1 {
+            let words = questionTerms.filter { !group.shared.contains(EvidencePresentation.matchKey($0)) }
+            let scope = sourceIDs.map { $0.intersection(group.sources) } ?? group.sources
+            guard !words.isEmpty, !scope.isEmpty,
+                  let matches = try? await database.searchLexicalChunks(
+                      requiring: group.title,
+                      anyOf: words.joined(separator: " "),
+                      limit: limit,
+                      sourceIDs: scope
+                  )
+            else { continue }
+            searches += 1
+            let fresh = matches.filter { !known.contains($0.chunk.id) && scope.contains($0.chunk.sourceID) }
+            guard !fresh.isEmpty,
+                  let found = try? await database.documentHeaders(ids: fresh.map(\.chunk.documentID))
+            else { continue }
+            for match in fresh {
+                guard let header = found[match.chunk.documentID], !header.isDeleted else { continue }
+                var candidate = Candidate(chunk: match.chunk, order: ordered.count + probed.count)
+                candidate.sourceKind = group.kind
+                guard Self.recurrenceKey(of: candidate, header: header, configuration: configuration) == key,
+                      let coverage = Self.rawCoverage(of: terms, title: header.title, metadata: header.metadata, text: match.chunk.text),
+                      coverage > group.bestCoverage
+                else { continue }
+                candidate.rawCoverage = coverage
+                // The fused score of the group's weakest copy: it was
+                // found only by this search.
+                candidate.score = group.weakestScore.isFinite ? group.weakestScore : 0
+                candidate.signals.lexicalScore = match.bm25
+                candidate.signals.lexicalScorer = match.scorer
+                candidate.signals.queryTermCount = questionTerms.count
+                candidate.signals.lexicalCoverage = coverage
+                candidate.signals.matchedAllTerms = coverage == 1
+                candidate.signals.titleOrMetadataMatched = !group.shared.isDisjoint(with: terms)
+                headers[match.chunk.documentID] = header
+                probed.append(candidate)
+            }
+        }
+        return probed
     }
 
     /// `ordered` with each recurring bulk document cut to
@@ -646,37 +876,52 @@ actor HybridEvidenceRetriever {
     /// older copy gives a different value, the current one is read first
     /// (scale diagnosis 3, RC2).
     ///
-    /// Strongest: the higher `matchStrength`, then the higher keyword
-    /// coverage, then the higher cosine to two decimals (copies of one mail
-    /// differ further down only by noise), then the newest document, then
-    /// fused order. Documents of other kinds, without a sender or a title,
-    /// or under a title of their own are left as they are, and so is a
-    /// group of one document, which the per-document cap already bounds.
-    /// A limit of 0 or less turns this off.
+    /// Strongest: the higher `matchStrength`, then the higher coverage (the
+    /// keyword list's, or the raw coverage when higher, so the copy whose
+    /// own text holds more of the question's words wins whichever copy
+    /// fusion ranked first), then the higher cosine to two decimals (copies
+    /// of one mail differ further down only by noise), then the newest
+    /// document, then fused order. Documents of other kinds, without a
+    /// sender or a title, or under a title of their own are left as they
+    /// are, and so is a group of one document, which the per-document cap
+    /// already bounds. A limit of 0 or less turns this off.
     ///
-    /// - Parameter headers: The candidates' documents without their text,
-    ///   by ID; a candidate whose document is missing is left as it is.
+    /// - Parameters:
+    ///   - headers: The candidates' documents without their text, by ID; a
+    ///     candidate whose document is missing is left as it is.
+    ///   - probed: Further copies of the groups that are not among `ordered`
+    ///     (`probeRecurringInstances`). They compete for a group's places
+    ///     and add none; one of a group not among `ordered` is dropped.
     private static func collapsingRecurringDocuments(
         _ ordered: [Candidate],
         headers: [UUID: StoredDocument],
+        probed: [Candidate] = [],
         configuration: RetrievalConfiguration
     ) -> [Candidate] {
         let keep = configuration.maximumEvidencePerRecurringTitle
         guard keep > 0 else { return ordered }
+        // Places in `ordered` first, then the probed copies, so fused order
+        // stays the last tie-breaker.
+        let pool = ordered + probed
         var groups = [String: [Int]]()
-        for (position, candidate) in ordered.enumerated() {
+        var extra = [String: [Int]]()
+        for (index, candidate) in pool.enumerated() {
             guard let key = recurrenceKey(of: candidate, header: headers[candidate.chunk.documentID], configuration: configuration)
             else { continue }
-            groups[key, default: []].append(position)
+            if index < ordered.count {
+                groups[key, default: []].append(index)
+            } else {
+                extra[key, default: []].append(index)
+            }
         }
         func isStronger(_ lhs: Int, than rhs: Int) -> Bool {
-            let left = ordered[lhs]
-            let right = ordered[rhs]
-            let leftStrength = matchStrength(left.signals, configuration: configuration)
-            let rightStrength = matchStrength(right.signals, configuration: configuration)
+            let left = pool[lhs]
+            let right = pool[rhs]
+            let leftStrength = matchStrength(left, configuration: configuration)
+            let rightStrength = matchStrength(right, configuration: configuration)
             if leftStrength != rightStrength { return leftStrength > rightStrength }
-            let leftCoverage = left.signals.lexicalCoverage ?? 0
-            let rightCoverage = right.signals.lexicalCoverage ?? 0
+            let leftCoverage = left.coverage
+            let rightCoverage = right.coverage
             if leftCoverage != rightCoverage { return leftCoverage > rightCoverage }
             let leftCosine = ((left.signals.cosineSimilarity ?? -1) * 100).rounded()
             let rightCosine = ((right.signals.cosineSimilarity ?? -1) * 100).rounded()
@@ -687,15 +932,15 @@ actor HybridEvidenceRetriever {
             return lhs < rhs
         }
         func date(of place: Int) -> Date {
-            let header = headers[ordered[place].chunk.documentID]
+            let header = headers[pool[place].chunk.documentID]
             return header?.modifiedAt ?? header?.createdAt ?? .distantPast
         }
         var replacement = [Int: Candidate]()
         var removed = Set<Int>()
-        for places in groups.values {
+        for (key, places) in groups {
             var bestOfDocument = [UUID: Int]()
-            for place in places {
-                let documentID = ordered[place].chunk.documentID
+            for place in places + extra[key, default: []] {
+                let documentID = pool[place].chunk.documentID
                 if let best = bestOfDocument[documentID], !isStronger(place, than: best) { continue }
                 bestOfDocument[documentID] = place
             }
@@ -710,7 +955,7 @@ actor HybridEvidenceRetriever {
             }.map { strongest[$0] }
             for (index, place) in places.enumerated() {
                 if index < kept.count {
-                    replacement[place] = ordered[kept[index]]
+                    replacement[place] = pool[kept[index]]
                 } else {
                     removed.insert(place)
                 }
@@ -859,6 +1104,23 @@ private struct Candidate: Sendable {
     var sourceKind = ""
     var score: Double = 0
     var signals = RetrievalSignals.none
+    /// Share of the question's words its document's title, metadata or
+    /// its own text holds (`HybridEvidenceRetriever.rawCoverage`), set once
+    /// the titles are read; `nil` when unknown. Used only to choose among
+    /// a document's chunks and among a recurring mail's copies; never a
+    /// signal the relevance gate reads.
+    var rawCoverage: Double?
+
+    /// The keyword list's coverage, or the raw coverage when higher.
+    var coverage: Double {
+        max(signals.lexicalCoverage ?? 0, rawCoverage ?? 0)
+    }
+}
+
+/// Where `HybridEvidenceRetriever.probeRecurringInstances` may read: the
+/// search's own source scope (`nil`: every source).
+private struct ProbeScope: Sendable {
+    let sourceIDs: Set<UUID>?
 }
 
 /// Reciprocal rank fusion over any number of ranked lists.

@@ -418,6 +418,23 @@ struct RetrievalConfiguration: Sendable, Equatable {
     /// take a slot (`HybridEvidenceRetriever.collapsingRecurringDocuments`).
     /// Documents without a sender (files, pages) are never collapsed.
     var maximumEvidencePerRecurringTitle: Int
+    /// Chunks the leading record may offer before other documents' first
+    /// chunks, when the hybrid search offers one chunk per document first
+    /// (`HybridEvidenceRetriever.documentsFirst`). The leading record is
+    /// the first candidate when it is of a non-bulk kind, or else the first
+    /// non-bulk document whose strongest chunk matches the question in its
+    /// own right. A note's answer is often in its second chunk while its
+    /// first fills the note's one slot (scale diagnosis 3, RC5). Still
+    /// bounded by `maximumEvidencePerDocument`; 1 or less turns this off.
+    var leadingRecordChunks: Int
+    /// Chunks of a recurring bulk document's copies that one extra keyword
+    /// search reads when no copy among the candidates holds every word of
+    /// the question: the words the copies' shared title and sender do not
+    /// hold, searched within the copies' sources
+    /// (`HybridEvidenceRetriever.probeRecurringInstances`). Over a hundred
+    /// copies of one notification, the one or two holding the fact are
+    /// often not candidates at all. 0 turns this off.
+    var recurringInstanceProbeLimit: Int
 
     /// Chunks one document may contribute by default.
     static let standardMaximumEvidencePerDocument = 2
@@ -448,7 +465,9 @@ struct RetrievalConfiguration: Sendable, Equatable {
         federatedKeywordTotalShare: Double = 0.25,
         bulkSourceKinds: Set<String> = Set(SourceConnectorKind.allCases.filter(\.holdsBulkArchive).map(\.rawValue)),
         bulkEvidenceShare: Double = 0.5,
-        maximumEvidencePerRecurringTitle: Int = 2
+        maximumEvidencePerRecurringTitle: Int = 2,
+        leadingRecordChunks: Int = 2,
+        recurringInstanceProbeLimit: Int = 64
     ) {
         self.candidateLimit = candidateLimit
         self.contextCharacterBudget = contextCharacterBudget
@@ -468,6 +487,8 @@ struct RetrievalConfiguration: Sendable, Equatable {
         self.bulkSourceKinds = bulkSourceKinds
         self.bulkEvidenceShare = bulkEvidenceShare
         self.maximumEvidencePerRecurringTitle = maximumEvidencePerRecurringTitle
+        self.leadingRecordChunks = leadingRecordChunks
+        self.recurringInstanceProbeLimit = recurringInstanceProbeLimit
     }
 
     static let standard = RetrievalConfiguration()

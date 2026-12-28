@@ -116,6 +116,11 @@ struct EvalRunReport: Codable, Equatable, Sendable {
     /// Which preparation ran on the copy, the prepared-cache key, and the
     /// embedding coverage the questions were asked against.
     let preparation: EvalPreparationReport
+    /// Questions whose expected-item fact lines could not be read from the
+    /// index under test (`EvalFactBlock.expectedFactLines`). Each was scored
+    /// with the stricter rule: no duplicate with a single fact counts.
+    /// `nil` in a report written before this count existed.
+    let factLineReadFailures: Int?
 
     /// - Parameter preparation: `nil` records that no preparation ran, with
     ///   no coverage counted.
@@ -126,8 +131,10 @@ struct EvalRunReport: Codable, Equatable, Sendable {
         embeddingModel: String,
         skipped: [String: EvalQuestionPlan.SkipReason],
         questions: [EvalQuestionScore],
-        preparation: EvalPreparationReport? = nil
+        preparation: EvalPreparationReport? = nil,
+        factLineReadFailures: Int = 0
     ) {
+        self.factLineReadFailures = factLineReadFailures
         self.generatedAt = generatedAt
         self.revision = revision
         self.chatModel = chatModel
@@ -257,6 +264,7 @@ enum EvalReportRenderer {
         - Questions run: \(report.questions.count)
         - Questions skipped: \(report.skipped.count)\(skippedDetail.isEmpty ? "" : " (\(skippedDetail))")
         - Expectations computed from this index: \(derivedLine(report))
+        - Fact-line reads failed: \(report.factLineReadFailures ?? 0)\((report.factLineReadFailures ?? 0) > 0 ? " (those questions were scored with the stricter citation rule)" : "")
 
         hit@6, hit@16 and MRR count only questions with an `expectedItemTitle` for which retrieval ran; evidence hit and both citation hits count every question with an `expectedItemTitle`. "Citation hit" counts an answer citing the expected item, an alternate item, or a block that holds the expected facts and is tied to the expected item; "Citation hit (expected item)" counts only the expected item. "Answer correct (model)" counts a raw-evidence fallback as wrong. "Semantic" counts questions where vector search contributed at least one candidate, out of those for which a semantic step ran. "Citation supported" counts model answers whose every cited sentence its blocks backed the first time, out of those checked. Per-question metrics are in the sibling `.json`.
 

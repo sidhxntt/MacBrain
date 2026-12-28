@@ -108,9 +108,13 @@ as `citationHitBasis`:
      under test (read through a read-only connection, at most 200 documents)
      and from expected-item blocks in the prompt; a long line is cut to 20
      words either side of the fact. With no such line, a single-fact
-     duplicate does not count;
-   - with two or more expected facts, all of them in the cited block is
-     enough;
+     duplicate does not count. If the lines cannot be read, the question is
+     scored without them and the summary counts it under "Fact-line reads
+     failed";
+   - with two or more expected facts, all of them in the cited excerpt is
+     enough. When one of them is only in the block's title line, dates or
+     people (a sender, a weekday), the excerpt needs the context check
+     above too;
    - when the question names a source ("in my messages", "my files"), the
      block must come from a named source or the expected connector.
 

@@ -85,8 +85,10 @@ enum EvalPromptBlocks {
 /// - with one expected fact, the block's excerpt also shares at least
 ///   `minimumContextOverlap` of the context words, and at least
 ///   `minimumContextWords` of them, of a line of the expected item that
-///   holds the fact (`expectedFactLines`). With two or more facts
-///   all present, the coincidence is already unlikely.
+///   holds the fact (`expectedFactLines`). With two or more facts all in
+///   the excerpt, the coincidence is already unlikely. A fact the excerpt
+///   lacks and only the header holds (the sender, a weekday) says nothing
+///   about the content, so such a block needs the context check too.
 enum EvalFactBlock {
     /// Share of an expected fact line's context words the cited excerpt
     /// must hold.
@@ -112,7 +114,7 @@ enum EvalFactBlock {
            !named.contains(connectorKind), connectorKind != question.connector {
             return false
         }
-        if facts.count >= 2 { return true }
+        if facts.count >= 2, EvalText.containsEveryFact(facts, in: block.content) { return true }
         return (bestContextOverlap(of: block.content, with: expectedFactLines, facts: facts) ?? 0)
             >= minimumContextOverlap
     }
@@ -160,27 +162,22 @@ enum EvalFactBlock {
     /// Fact lines of the documents that match the expected title and
     /// connector, read from the database under test through a read-only
     /// connection. Empty for a question without a title or facts.
-    static func expectedFactLines(for question: EvalQuestion, databaseURL: URL) throws -> [String] {
+    ///
+    /// - Parameter titles: The run's list of live documents per connector,
+    ///   read once and reused by every question; `nil` reads it for this
+    ///   question alone.
+    static func expectedFactLines(
+        for question: EvalQuestion,
+        databaseURL: URL,
+        titles: EvalDocumentTitles? = nil
+    ) throws -> [String] {
         let title = question.expectedItemTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty, !question.expectedFacts.isEmpty else { return [] }
-        let kindFilter = question.connector.isEmpty ? "" : " AND s.kind = ?"
-        var matching = [String]()
-        try EvalIndexQueries.rows(
-            """
-            SELECT d.id, d.title FROM documents d JOIN sources s ON s.id = d.source_id
-            WHERE d.is_deleted = 0\(kindFilter)
-            ORDER BY COALESCE(d.modified_at, d.created_at) DESC, d.id ASC
-            """,
-            bindings: question.connector.isEmpty ? [] : [question.connector],
-            in: databaseURL
-        ) { statement in
-            guard matching.count < maximumExpectedDocuments else { return }
-            let documentTitle = sqlite3_column_text(statement, 1).map { String(cString: $0) } ?? ""
-            if EvalText.titleMatches(documentTitle, expected: title),
-               let id = sqlite3_column_text(statement, 0).map({ String(cString: $0) }) {
-                matching.append(id)
-            }
-        }
+        let documents = try (titles ?? EvalDocumentTitles(databaseURL: databaseURL)).documents(connector: question.connector)
+        let matching = documents.lazy
+            .filter { EvalText.titleMatches($0.title, expected: title) }
+            .prefix(maximumExpectedDocuments)
+            .map(\.id)
         var lines = [String]()
         for id in matching where lines.count < maximumFactLines {
             try EvalIndexQueries.rows("SELECT text FROM documents WHERE id = ?", bindings: [id], in: databaseURL) { statement in
@@ -229,6 +226,47 @@ enum EvalFactBlock {
         "hai", "hain", "ka", "ki", "ke", "ko", "se", "bhi", "na", "nahi", "toh", "to", "ho", "tha", "thi",
         "kya", "ye", "yeh", "wo", "woh", "aur", "par", "mein", "main",
     ]
+}
+
+/// The live documents of the database under test, as ID and title, newest
+/// first, one list per connector kind ("" for every kind). Each list is read
+/// once, the first time a question asks for it, so the fact-line read of an
+/// eval run scans the documents table once per connector rather than once
+/// per question. Titles only, held in memory for the run, never written.
+/// Not shared across tasks: the runner asks its questions one at a time.
+final class EvalDocumentTitles {
+    struct Document: Equatable {
+        let id: String
+        let title: String
+    }
+
+    let databaseURL: URL
+    private var byConnector = [String: [Document]]()
+
+    init(databaseURL: URL) {
+        self.databaseURL = databaseURL
+    }
+
+    func documents(connector: String) throws -> [Document] {
+        if let cached = byConnector[connector] { return cached }
+        let kindFilter = connector.isEmpty ? "" : " AND s.kind = ?"
+        var documents = [Document]()
+        try EvalIndexQueries.rows(
+            """
+            SELECT d.id, d.title FROM documents d JOIN sources s ON s.id = d.source_id
+            WHERE d.is_deleted = 0\(kindFilter)
+            ORDER BY COALESCE(d.modified_at, d.created_at) DESC, d.id ASC
+            """,
+            bindings: connector.isEmpty ? [] : [connector],
+            in: databaseURL
+        ) { statement in
+            guard let id = sqlite3_column_text(statement, 0).map({ String(cString: $0) }) else { return }
+            let title = sqlite3_column_text(statement, 1).map { String(cString: $0) } ?? ""
+            documents.append(Document(id: id, title: title))
+        }
+        byConnector[connector] = documents
+        return documents
+    }
 }
 
 /// Passes every call to `base` and hands the source blocks of each chat

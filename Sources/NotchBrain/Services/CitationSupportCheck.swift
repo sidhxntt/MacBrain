@@ -28,8 +28,12 @@ import Foundation
 ///   colon, dash, bracket or quote, and common words (`commonWords`,
 ///   weekdays, months) are not names. A name also holds when the user's
 ///   question writes it (the model restating what it was asked about), or
-///   when a part of four or more letters is inside a host, address or file
-///   token of the cited block ("Lumen" in `lumentrack.app/board`).
+///   when a part of four or more letters starts a segment of a host,
+///   address or file token of the cited block ("Lumen" in
+///   `lumentrack.app/board`). A part that ends a segment needs five or more
+///   letters ("Track"), and one in the middle of a segment six or more, so a
+///   short name does not hold by chance inside a longer word ("Mark" in
+///   `trademark.io` or `bookmarks.html`).
 ///
 /// A sentence that cites an ID no block has (`[Q3]`, `[S9]` with eight
 /// blocks, an ID copied from an earlier answer) is unsupported too.
@@ -341,10 +345,17 @@ struct CitationSupportCheck: Sendable {
         Set(folded(text).split(whereSeparator: { !($0.isLetter || $0.isNumber) }).map(String.init))
     }
 
-    /// The shortest name part matched inside a host, address or file token
-    /// rather than as a whole word: shorter parts sit by chance inside
-    /// unrelated hosts ("al" in `calendar.com`).
+    /// The shortest name part matched at the start of a segment of a host,
+    /// address or file token rather than as a whole word: shorter parts sit
+    /// by chance inside unrelated hosts ("al" in `calendar.com`).
     static let minimumAddressNameLength = 4
+    /// The shortest name part matched at the end of such a segment ("track"
+    /// in `lumentrack`): a four-letter ending is most often part of another
+    /// word ("mark" in `trademark`).
+    static let minimumTrailingAddressNameLength = 5
+    /// The shortest name part matched in the middle of such a segment
+    /// ("mark" in `bookmarks` is chance; "harbor" in `myharborplan` is not).
+    static let minimumInnerAddressNameLength = 6
 
     /// One block, normalised for each kind of claim.
     struct Support: Sendable {
@@ -353,10 +364,14 @@ struct CitationSupportCheck: Sendable {
         /// `lowered` with only letters and digits.
         let compact: String
         let words: Set<String>
-        /// The host, address and file tokens of the block (`lumentrack.app/board`,
-        /// `ada@lumen.io`, `plan-q3.md`), without a query or fragment, each
-        /// with only letters and digits.
-        let addressTokens: [String]
+        /// The block's host, address and file tokens, without a query or
+        /// fragment, each with only its letters and digits
+        /// (`lumentrackappboard`), followed by its segments, the runs of
+        /// letters and digits between separators (`lumentrack`, `app`,
+        /// `board`). A name part matched at the start of one is at a word
+        /// boundary of the address; the whole token lets a name the address
+        /// writes across separators hold ("LumenTrack" in `lumen-track.app`).
+        let addressSegments: [String]
         let numbers: Set<String>
         /// Days the block names: (year, month, day).
         let days: [DayKey]
@@ -372,11 +387,14 @@ struct CitationSupportCheck: Sendable {
             self.words = Set(words)
             // Without a query or fragment: their values are machine-made
             // and hold letter runs by chance (`?id=a8kmarkz`).
-            addressTokens = lowered
+            addressSegments = lowered
                 .split(whereSeparator: { $0.isWhitespace || "<>()[]{}\"'`,;|".contains($0) })
                 .map { $0.prefix(while: { $0 != "?" && $0 != "#" }) }
                 .filter(CitationSupportCheck.isAddressToken)
-                .map { String($0.filter { $0.isLetter || $0.isNumber }) }
+                .flatMap { token in
+                    let segments = token.split(whereSeparator: { !($0.isLetter || $0.isNumber) }).map(String.init)
+                    return [segments.joined()] + (segments.count > 1 ? segments : [])
+                }
             var numbers = Set<String>()
             for match in CitationSupportCheck.ranges(of: CitationSupportCheck.numberPattern, in: lowered) {
                 numbers.insert(CitationSupportCheck.normalizedNumber(String(lowered[match])))
@@ -431,11 +449,18 @@ struct CitationSupportCheck: Sendable {
             }
         }
 
-        /// `part` (letters and digits) is inside one of the block's host,
-        /// address or file tokens.
+        /// `part` (letters and digits) is a segment of one of the block's
+        /// host, address or file tokens, starts one, or, when it is long
+        /// enough, ends one or sits inside one.
         private func insideAddress(_ part: String) -> Bool {
-            part.count >= CitationSupportCheck.minimumAddressNameLength
-                && addressTokens.contains { $0.contains(part) }
+            guard part.count >= CitationSupportCheck.minimumAddressNameLength else { return false }
+            let trailing = part.count >= CitationSupportCheck.minimumTrailingAddressNameLength
+            let inner = part.count >= CitationSupportCheck.minimumInnerAddressNameLength
+            return addressSegments.contains { segment in
+                segment.hasPrefix(part)
+                    || (trailing && segment.hasSuffix(part))
+                    || (inner && segment.contains(part))
+            }
         }
     }
 

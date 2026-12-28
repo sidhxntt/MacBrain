@@ -6,7 +6,7 @@ The codebase contains the native sidebar and activation policy, SQLite/migration
 
 ## Answer-accuracy work (December 2026)
 
-Delivered on the `answer-accuracy` branch (plan: `docs/plans/2026-12-20-answer-accuracy.md`). The branch is not yet merged into `main`; merging is the user's call.
+Delivered and merged into `main` (plan: `docs/plans/2026-12-20-answer-accuracy.md`).
 
 - Real-data eval harness (`make eval`, `make eval-prepared`) with a gitignored questions file. It scores retrieval (hit@6, hit@16, MRR, evidence hit) and answers.
 - Retrieval: structural chunker v2, BM25F keyword ranking, Matryoshka 256-dimension vectors with task prefixes and headers, reciprocal rank fusion of keyword and vector candidates, batched and retried embedding with backfill and coverage. Each vector carries an index identifier, so a change of embedding model or format re-embeds.

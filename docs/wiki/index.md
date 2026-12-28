@@ -12,7 +12,7 @@ The [architecture page](architecture.md) uses its own per-layer status words (Do
 
 ## Current state
 
-- The answer-accuracy work of December 2026 is on the `answer-accuracy` branch. It is not yet merged into `main`.
+- The answer-accuracy work of December 2026 is merged into `main`.
 - It added a real-data eval harness, hybrid keyword and vector retrieval with rank fusion, a local intent check in front of the relevance gate, typed queries for dates, people and status, and a citation support check. See [Roadmap: answer-accuracy work](roadmap.md#answer-accuracy-work-december-2026).
 - On 55 real-data questions at full scale, the round-5 head (53f708c) answers 47/55 correctly in two runs, 43/55 when only citations of the expected item count. The questions are silver ground truth written by Claude, not by the user. See [Features](features.md#evidence-grounded-retrieval--implemented-foundation).
 - The main open risk: the relevance gate fails the unseen held-out v4 set (general-question leaks 19/130, generic-"I" 8/20). Held-out v1 and v2 are unchanged. See [Intent check and relevance gate](retrieval-citations-memory.md#intent-check-and-relevance-gate).

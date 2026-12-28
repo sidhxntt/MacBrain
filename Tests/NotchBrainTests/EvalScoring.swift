@@ -32,15 +32,33 @@ enum EvalText {
         return tokens.joined(separator: " ")
     }
 
-    /// Whole-token match of the normalised fact inside the normalised answer.
-    static func containsFact(_ fact: String, in answer: String) -> Bool {
-        let fact = normalized(fact)
-        guard !fact.isEmpty else { return false }
-        return " \(normalized(answer)) ".contains(" \(fact) ")
+    /// How a date in an expected fact may be written in the answer.
+    enum DateMatching: Sendable {
+        /// Only as the fact writes it (the strict, literal match).
+        case literal
+        /// As the fact writes it, or, for a date the fact writes with a
+        /// month name, as an ISO date (`EvalDateFact`).
+        case isoEquivalent
     }
 
-    static func containsEveryFact(_ facts: [String], in answer: String) -> Bool {
-        facts.allSatisfy { containsFact($0, in: answer) }
+    /// Whole-token match of the normalised fact inside the normalised answer.
+    /// With `.isoEquivalent`, a fact holding a month-name date ("March 15",
+    /// "15 March 2041", "March 2041", "March") also matches when the answer
+    /// writes that date as an ISO date (`2041-03-15`, `2041-03`) agreeing on
+    /// every part the fact gives, with the rest of the fact around it.
+    static func containsFact(_ fact: String, in answer: String, dates: DateMatching = .literal) -> Bool {
+        let fact = normalized(fact)
+        guard !fact.isEmpty else { return false }
+        let answer = normalized(answer)
+        if " \(answer) ".contains(" \(fact) ") { return true }
+        guard dates == .isoEquivalent, let dateFact = EvalDateFact(tokens: fact.split(separator: " ").map(String.init)) else {
+            return false
+        }
+        return dateFact.isMatched(byTokens: answer.split(separator: " ").map(String.init))
+    }
+
+    static func containsEveryFact(_ facts: [String], in answer: String, dates: DateMatching = .literal) -> Bool {
+        facts.allSatisfy { containsFact($0, in: answer, dates: dates) }
     }
 
     /// Case-, diacritic-, and width-insensitive substring match with
@@ -76,6 +94,129 @@ enum EvalText {
             of: #"^[a-z0-9._%+-]+@[a-z0-9-]+(\.[a-z0-9-]+)+$"#,
             options: .regularExpression
         ) != nil
+    }
+}
+
+/// An expected fact holding a calendar date written with a month name, split
+/// into the tokens around the date and the date's parts. Built from
+/// normalised tokens (`EvalText.normalized`). Recognised forms: `march 15`,
+/// `march 15 2041`, `15 march`, `15 march 2041`, `15th of march`,
+/// `march 2041`, and a full month name alone (`march`; `may` alone only
+/// when it is the whole fact, since it is also a verb). Abbreviations
+/// (`mar`, `sept`) count only with a day or a year.
+struct EvalDateFact: Equatable, Sendable {
+    let prefix: [String]
+    let suffix: [String]
+    let year: Int?
+    let month: Int
+    let day: Int?
+
+    private static let fullMonths = [
+        "january", "february", "march", "april", "may", "june",
+        "july", "august", "september", "october", "november", "december",
+    ]
+    private static let abbreviatedMonths: [String: Int] = [
+        "jan": 1, "feb": 2, "mar": 3, "apr": 4, "jun": 6, "jul": 7,
+        "aug": 8, "sep": 9, "sept": 9, "oct": 10, "nov": 11, "dec": 12,
+    ]
+
+    init(prefix: [String], suffix: [String], year: Int?, month: Int, day: Int?) {
+        self.prefix = prefix
+        self.suffix = suffix
+        self.year = year
+        self.month = month
+        self.day = day
+    }
+
+    /// The first month-name date in `tokens`; `nil` when there is none.
+    init?(tokens: [String]) {
+        for index in tokens.indices {
+            guard let (month, isFullName) = Self.month(tokens[index]) else { continue }
+            let next = index + 1 < tokens.count ? tokens[index + 1] : nil
+            let afterNext = index + 2 < tokens.count ? tokens[index + 2] : nil
+            let previous = index > 0 ? tokens[index - 1] : nil
+            let beforePrevious = index > 1 ? tokens[index - 2] : nil
+            var start = index
+            var end = index + 1
+            var day: Int?
+            var year: Int?
+            if let day1 = next.flatMap(Self.day) {
+                // march 15 [2041]
+                day = day1
+                end = index + 2
+                if let year1 = afterNext.flatMap(Self.year) {
+                    year = year1
+                    end = index + 3
+                }
+            } else {
+                // 15 march, 15th of march
+                if let day1 = previous.flatMap(Self.day) {
+                    day = day1
+                    start = index - 1
+                } else if previous == "of", let day1 = beforePrevious.flatMap(Self.day) {
+                    day = day1
+                    start = index - 2
+                }
+                if let year1 = next.flatMap(Self.year) {
+                    year = year1
+                    end = index + 2
+                }
+            }
+            if day == nil, year == nil {
+                guard isFullName, tokens[index] != "may" || tokens.count == 1 else { continue }
+            }
+            self.init(prefix: Array(tokens[..<start]), suffix: Array(tokens[end...]), year: year, month: month, day: day)
+            return
+        }
+        return nil
+    }
+
+    /// Some ISO date token of `tokens` agrees with the date, with the fact's
+    /// other tokens right before and after it.
+    func isMatched(byTokens tokens: [String]) -> Bool {
+        tokens.indices.contains { index in
+            guard index >= prefix.count,
+                  index + 1 + suffix.count <= tokens.count,
+                  isMatched(byISODate: tokens[index])
+            else { return false }
+            return Array(tokens[(index - prefix.count)..<index]) == prefix
+                && Array(tokens[(index + 1)..<(index + 1 + suffix.count)]) == suffix
+        }
+    }
+
+    /// `token` is `yyyy-mm` or `yyyy-mm-dd` (optionally followed by a `t`
+    /// time) with the same month, and the same year and day where the fact
+    /// gives them. A fact with a day needs an ISO date with a day.
+    func isMatched(byISODate token: String) -> Bool {
+        guard let match = token.wholeMatch(of: #/(\d{4})-(\d{2})(?:-(\d{2}))?(?:t[0-9:.]*)?/#),
+              let isoYear = Int(match.1),
+              let isoMonth = Int(match.2),
+              isoMonth == month
+        else { return false }
+        if let year, year != isoYear { return false }
+        if let day {
+            guard let isoDay = match.3.flatMap({ Int($0) }), isoDay == day else { return false }
+        }
+        return true
+    }
+
+    private static func month(_ token: String) -> (Int, isFullName: Bool)? {
+        if let index = fullMonths.firstIndex(of: token) { return (index + 1, true) }
+        return abbreviatedMonths[token].map { ($0, false) }
+    }
+
+    /// `15`, `15th`, `1st`, `2nd`, `3rd`: 1–31.
+    private static func day(_ token: String) -> Int? {
+        guard let match = token.wholeMatch(of: #/(\d{1,2})(?:st|nd|rd|th)?/#),
+              let value = Int(match.1),
+              (1...31).contains(value)
+        else { return nil }
+        return value
+    }
+
+    private static func year(_ token: String) -> Int? {
+        guard token.wholeMatch(of: #/\d{4}/#) != nil else { return nil }
+        return Int(token)
     }
 }
 
@@ -136,13 +277,23 @@ struct EvalQuestionScore: Codable, Equatable, Sendable {
     /// What made `citationHit` true, or `none`; `nil` when the question has
     /// no `expectedItemTitle`.
     var citationHitBasis: EvalCitationBasis? = nil
+    /// Strict: every expected fact appears in the answer as written, with
+    /// no date written another way (`EvalText.DateMatching.literal`).
+    /// `factsMatched` also takes an ISO date for a month-name date. `nil`
+    /// only in a score not built by `EvalScoring.score`.
+    var factsMatchedLiteral: Bool? = nil
+    /// `answerCorrect` with `factsMatchedLiteral` in place of `factsMatched`.
+    var answerCorrectLiteral: Bool? = nil
+    /// `answerCorrectModel` with `factsMatchedLiteral` in place of
+    /// `factsMatched`.
+    var answerCorrectModelLiteral: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, category, connector, route, terminal, candidateCount, evidenceCount
         case latencyMilliseconds = "latencyMs"
         case expectedRank, hitAt6, hitAt16, evidenceHit, citationHit, citationHitExpected, citationHitBasis
-        case factsMatched, leaked
-        case fallback, answerCorrect, answerCorrectModel
+        case factsMatched, factsMatchedLiteral, leaked
+        case fallback, answerCorrect, answerCorrectModel, answerCorrectLiteral, answerCorrectModelLiteral
         case semanticSearch, semantic, gate, citationSupport, derivedExpectation
     }
 
@@ -165,10 +316,13 @@ struct EvalQuestionScore: Codable, Equatable, Sendable {
         try container.encode(citationHitExpected, forKey: .citationHitExpected)
         try container.encode(citationHitBasis, forKey: .citationHitBasis)
         try container.encode(factsMatched, forKey: .factsMatched)
+        try container.encode(factsMatchedLiteral, forKey: .factsMatchedLiteral)
         try container.encode(leaked, forKey: .leaked)
         try container.encode(fallback, forKey: .fallback)
         try container.encode(answerCorrect, forKey: .answerCorrect)
         try container.encode(answerCorrectModel, forKey: .answerCorrectModel)
+        try container.encode(answerCorrectLiteral, forKey: .answerCorrectLiteral)
+        try container.encode(answerCorrectModelLiteral, forKey: .answerCorrectModelLiteral)
         try container.encode(semanticSearch, forKey: .semanticSearch)
         try container.encode(semantic, forKey: .semantic)
         try container.encode(gate, forKey: .gate)
@@ -459,16 +613,18 @@ enum EvalScoring {
             )
             : nil
         let citationHit = citationHitBasis.map { $0 != .noHit }
-        let factsMatched = EvalText.containsEveryFact(
-            question.expectedFacts,
-            in: EvalText.prose(of: outcome.answer)
-        )
+        let prose = EvalText.prose(of: outcome.answer)
+        // A deadline the source writes "March 15" is still right when the
+        // answer writes it 2041-03-15; the literal figure is kept alongside.
+        let factsMatched = EvalText.containsEveryFact(question.expectedFacts, in: prose, dates: .isoEquivalent)
+        let factsMatchedLiteral = EvalText.containsEveryFact(question.expectedFacts, in: prose, dates: .literal)
         let leaked = question.category == .public ? !isGeneralKnowledgeOnly(outcome) : nil
         let fallback = fallbackTerminals.contains(terminal)
-        let answerCorrect = completedTerminals.contains(terminal)
-            && factsMatched
+        let delivered = completedTerminals.contains(terminal)
             && citationHit != false
             && leaked != true
+        let answerCorrect = delivered && factsMatched
+        let answerCorrectLiteral = delivered && factsMatchedLiteral
         let milliseconds = outcome.latency.components.seconds * 1_000
             + outcome.latency.components.attoseconds / 1_000_000_000_000_000
 
@@ -499,7 +655,10 @@ enum EvalScoring {
             citationSupport: trace?.citationSupport.map(EvalCitationSupport.init),
             derivedExpectation: question.derive?.operation,
             citationHitExpected: citationHitExpected,
-            citationHitBasis: citationHitBasis
+            citationHitBasis: citationHitBasis,
+            factsMatchedLiteral: factsMatchedLiteral,
+            answerCorrectLiteral: answerCorrectLiteral,
+            answerCorrectModelLiteral: answerCorrectLiteral && !fallback
         )
     }
 

@@ -45,6 +45,11 @@ struct EvalSummaryRow: Codable, Equatable, Sendable {
     let answerCorrect: EvalRatio
     /// Strict: fallback answers count as wrong.
     let answerCorrectModel: EvalRatio
+    /// `answerCorrect` with literal fact matching: a month-name date the
+    /// answer writes as an ISO date counts as missing.
+    let answerCorrectLiteral: EvalRatio
+    /// `answerCorrectModel` with literal fact matching.
+    let answerCorrectModelLiteral: EvalRatio
     let fallbacks: Int
     let leakFailures: Int
     /// Questions where vector search contributed at least one candidate, out
@@ -72,6 +77,8 @@ struct EvalSummaryRow: Codable, Equatable, Sendable {
         citationHitExpected = EvalRatio(scores.map(\.citationHitExpected))
         answerCorrect = EvalRatio(scores.map(\.answerCorrect))
         answerCorrectModel = EvalRatio(scores.map(\.answerCorrectModel))
+        answerCorrectLiteral = EvalRatio(scores.map(\.answerCorrectLiteral))
+        answerCorrectModelLiteral = EvalRatio(scores.map(\.answerCorrectModelLiteral))
         fallbacks = scores.filter(\.fallback).count
         leakFailures = scores.filter { $0.leaked == true }.count
         semantic = EvalRatio(scores.map(\.semantic))
@@ -153,14 +160,15 @@ enum EvalReportRenderer {
 
     static func summaryTable(_ rows: [EvalSummaryRow]) -> String {
         let header = [
-            "| Group | n | hit@6 | hit@16 | MRR | Evidence hit | Citation hit | Citation hit (expected item) | Answer correct | Answer correct (model) | Fallback | Leak failures | Semantic | Citation supported |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| Group | n | hit@6 | hit@16 | MRR | Evidence hit | Citation hit | Citation hit (expected item) | Answer correct | Answer correct (model) | Answer correct (literal) | Answer correct (model, literal) | Fallback | Leak failures | Semantic | Citation supported |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
         let body = rows.map { row in
             "| \(row.group) | \(row.n) | \(row.hitAt6.rendered) | \(row.hitAt16.rendered) | "
                 + "\(row.renderedMeanReciprocalRank) | \(row.evidenceHit.rendered) | "
                 + "\(row.citationHit.rendered) | \(row.citationHitExpected.rendered) | "
                 + "\(row.answerCorrect.rendered) | \(row.answerCorrectModel.rendered) | "
+                + "\(row.answerCorrectLiteral.rendered) | \(row.answerCorrectModelLiteral.rendered) | "
                 + "\(row.fallbacks) | \(row.leakFailures) | \(row.semantic.rendered) | "
                 + "\(row.citationSupported.rendered) |"
         }

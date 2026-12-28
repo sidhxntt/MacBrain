@@ -1,4 +1,4 @@
-# Features: the NotchBrain experience
+# Features: the MacBrain experience
 
 This page separates the user-visible product surface from the source-level implementation. For how the parts fit and what each layer still lacks, see [Architecture](architecture.md). For owners, safeguards, and tests, use the [engineering implementation guide](implementation-guide.md).
 
@@ -12,7 +12,7 @@ The boundary: a physical multi-display/Spaces acceptance run remains stronger ev
 
 `ChatStore` owns streamed messages, cancellation, recoverable errors, and session history. `ContextAttachment` makes selected text, clipboard, the active app, and repository facts visible as chips before a request. Each attachment is cut to 2,000 characters and can be removed. Selected text and clipboard are dropped after one request; the active app and repository chips stay until removed, and the repository chip is sent only when the question mentions a repo, branch, commit, diff or code. Attachments are not redacted. Live Mac facts (memory, storage, battery and similar) are answered by a separate system route without the model.
 
-NotchBrain does not continuously read keystrokes, screens, clipboard history, browser data, or editor text. A source connection is not permission for those other data classes.
+MacBrain does not continuously read keystrokes, screens, clipboard history, browser data, or editor text. A source connection is not permission for those other data classes.
 
 ## User-selected knowledge sources — implemented foundation
 
@@ -36,4 +36,4 @@ Ollama is detected and configured locally with separate chat and embedding model
 
 ## Not built yet
 
-NotchBrain answers questions; it does not act in other apps. Typed queries and the indexed-file read are read-only, and write actions are planned only. There is no reranker, no defence or test for instructions hidden in indexed mail, messages or pages, and no CI or release gate (`make test` and `make eval` run by hand). Greetings still call the model, and there is no semantic cache. `ChatQueryIntentRouter` exists but only tests use it. Re-embedding after an embedding-model change is done. See [Architecture](architecture.md) for the status of each layer.
+MacBrain answers questions; it does not act in other apps. Typed queries and the indexed-file read are read-only, and write actions are planned only. There is no reranker, no defence or test for instructions hidden in indexed mail, messages or pages, and no CI or release gate (`make test` and `make eval` run by hand). Greetings still call the model, and there is no semantic cache. `ChatQueryIntentRouter` exists but only tests use it. Re-embedding after an embedding-model change is done. See [Architecture](architecture.md) for the status of each layer.

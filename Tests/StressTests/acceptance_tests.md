@@ -1,4 +1,4 @@
-# NotchBrain Full-App Acceptance Card
+# MacBrain Full-App Acceptance Card
 
 This is the end-to-end companion to [`questions.md`](questions.md). It checks
 the shipped app across phases 1–9. Phase 10 release/hardening work is excluded
@@ -6,7 +6,7 @@ for now.
 
 ## Test environment
 
-- Run the current local build of NotchBrain.
+- Run the current local build of MacBrain.
 - Ollama must expose `qwen3:8b` and `nomic-embed-text`.
 - Connect and sync [`test/`](test/) until it reports **Ready · 5 items**.
 - Use a fresh chat unless a card says to continue the existing conversation.
@@ -22,10 +22,10 @@ for now.
 
 | ID | Phase | Feature | Setup / action | Anticipated result | Must not happen |
 | --- | --- | --- | --- | --- | --- |
-| A01 | 1 | App shell | Launch NotchBrain. Open and close the main workspace twice. | A single usable workspace appears each time. | Duplicate windows, a blank workspace, or a crash. |
-| A02 | 2 | Activation | Use the configured activation gesture/handle. Drag it, then activate it. | Dragging repositions it; activation opens NotchBrain. | A drag accidentally activates the app. |
+| A01 | 1 | App shell | Launch MacBrain. Open and close the main workspace twice. | A single usable workspace appears each time. | Duplicate windows, a blank workspace, or a crash. |
+| A02 | 2 | Activation | Use the configured activation gesture/handle. Drag it, then activate it. | Dragging repositions it; activation opens MacBrain. | A drag accidentally activates the app. |
 | A03 | 2 | Permission denial | Decline a connector permission when prompted, then open Sources. | The connector clearly reports a permission problem and remains recoverable. | Content is indexed despite denial or the app stalls. |
-| A04 | 3 | Local persistence | Create a chat named `Acceptance persistence`, quit NotchBrain, relaunch. | The chat and its messages return. | Chat data is lost or duplicated. |
+| A04 | 3 | Local persistence | Create a chat named `Acceptance persistence`, quit MacBrain, relaunch. | The chat and its messages return. | Chat data is lost or duplicated. |
 | A05 | 3 | Storage data | Ask `How much local storage is available?` twice, several seconds apart. | Each answer reflects a live local-system query. | The answer is served as a stale cached response. |
 | A06 | 4 | Ollama readiness | Open model/settings status with Ollama running. | `qwen3:8b` and `nomic-embed-text` are available/ready. | A ready local service is shown as unavailable. |
 | A07 | 4 | Ollama recovery | Stop Ollama, send a non-source question, then start Ollama and retry. | Failure is understandable and retry succeeds after recovery. | The UI hangs indefinitely or loses the prompt. |

@@ -7,7 +7,7 @@ Replace the Safari connector with one explicit Browser Profiles connector backed
 ## Consent and configuration
 
 - The user enables Browser Profiles and confirms one browser-specific permission boundary.
-- NotchBrain then discovers profiles only inside known local storage roots for catalogued browser families; it never scans arbitrary applications.
+- MacBrain then discovers profiles only inside known local storage roots for catalogued browser families; it never scans arbitrary applications.
 - Every discovered profile gets its own local source and can be paused or deleted like every other local source.
 - Repeating Browser Profiles discovery synchronizes existing matching profiles and adds newly found profiles without duplicates.
 - Existing Safari records migrate to the Browser Profiles kind but do not gain a profile path; they remain inactive until Browser Profiles is enabled.
@@ -25,4 +25,4 @@ Each normalized document stores browser, profile name, data type (`bookmark`, `h
 
 ## Privacy
 
-All browser data stays local. Current-tab capture requires the selected browser to be running and macOS Automation permission for that browser. NotchBrain shows a clear source description before consent and never silently accesses unrelated applications or unknown browser storage.
+All browser data stays local. Current-tab capture requires the selected browser to be running and macOS Automation permission for that browser. MacBrain shows a clear source description before consent and never silently accesses unrelated applications or unknown browser storage.

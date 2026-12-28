@@ -234,7 +234,7 @@ The full write-up is `.superpowers/sdd/2026-12-20-answer-accuracy/scale4-latency
 
 ### Browser profile drop
 
-The full write-up is `.superpowers/sdd/2026-12-20-answer-accuracy/scale4-browser.md` (aggregates, IDs and timestamps only). **Verdict: this is not a bug. Chrome's own history and download list for this profile were cleared on the browser side, and NotchBrain mirrored that as designed.**
+The full write-up is `.superpowers/sdd/2026-12-20-answer-accuracy/scale4-browser.md` (aggregates, IDs and timestamps only). **Verdict: this is not a bug. Chrome's own history and download list for this profile were cleared on the browser side, and MacBrain mirrored that as designed.**
 
 - **Which source:** `BE6A83F7`, Chrome, the `Default` profile. Its configuration is identical to the relaunch2 snapshot's. It is ready, with no error.
 - **When:** between the relaunch2 snapshot (2026-12-23 04:51 IST) and the first new visit (2026-12-24 08:12Z).
@@ -466,7 +466,7 @@ Round 1 (two sections down) left the final head at 32/55 on the full index, agai
 | `lane/s5` (ba9d557) | RC4 | Messages day documents stay one per conversation and day (same titles and IDs) but are chunked into windows of whole consecutive messages, about 400 UTF-16 units, with one message repeated between windows. Messages chunker version 201; every other kind stays at 2, so only Messages is re-chunked and re-embedded. The embedding header already carries the chat and day, so no other vector changes | Approved | c75bd6d |
 | `lane/s6` (4fd810c) | RC5 + RC3 minor | Bulk mails that share a normalised title and sender hold at most 2 evidence slots (their strongest matches). The bulk-share confidence guard runs first, so the only confident bulk chunk is never held back | Approved | 41f28cb |
 
-Integration: the four lanes were merged with `--no-ff` in that order. s6 conflicted with s1 in `HybridEvidenceRetriever.makeResult`; the resolution added a batched header read (`NotchBrainDatabase.documentHeaders(ids:)`, no text column) for bulk candidates only, and kept both lanes' ordering (strongest chunk first, recurring-title collapse, then documents first). 63e5c92 bumps the response cache pipeline version from 7 to 8. No lane adds a migration and none was reverted. `make test` at 63e5c92: XCTest 543 tests, 0 failures (8 skipped); Swift Testing 734 tests, failing only the two known load-sensitive tests, which pass alone.
+Integration: the four lanes were merged with `--no-ff` in that order. s6 conflicted with s1 in `HybridEvidenceRetriever.makeResult`; the resolution added a batched header read (`MacBrainDatabase.documentHeaders(ids:)`, no text column) for bulk candidates only, and kept both lanes' ordering (strongest chunk first, recurring-title collapse, then documents first). 63e5c92 bumps the response cache pipeline version from 7 to 8. No lane adds a migration and none was reverted. `make test` at 63e5c92: XCTest 543 tests, 0 failures (8 skipped); Swift Testing 734 tests, failing only the two known load-sensitive tests, which pass alone.
 
 ### Results
 
@@ -523,7 +523,7 @@ Held-out v1 (270 rows, real nomic-embed-text, production qwen3:8b intent check w
   - s4: the fused top 3 can sit behind up to 3 promoted dated records, so a tight prompt budget can drop a top-3 candidate first; the `.dateRange` acceptance path still promotes dated records without the topic check or per-kind cap.
   - s5: a long group-chat header is not counted toward the first window's 400-unit budget; the one-message overlap can spend prompt budget on duplicate text.
   - s6: placeholder titles and senders ("No subject", "Unknown sender") form one recurring group; dropped copies can leave fewer than 6 evidence blocks.
-  - s1: with an embed faster than about 20 ms the grouped keyword pass is on the critical path (up to +48 ms, synthetic); the latency figures are synthetic, not from the real index; duplicated vector-pass and revision-parsing code in `NotchBrainDatabase`.
+  - s1: with an embed faster than about 20 ms the grouped keyword pass is on the critical path (up to +48 ms, synthetic); the latency figures are synthetic, not from the real index; duplicated vector-pass and revision-parsing code in `MacBrainDatabase`.
 - **Latency.** Median 3.2 s at full scale against 2.2 s on the snapshot. Measure with the app quit and in a release build before tuning.
 - **Not re-measured:** the round-2 head on the small snapshot, and held-out v3 (used once, by design).
 
@@ -807,7 +807,7 @@ Notes about the relaunch:
 
 No section-7 guarantee suite was modified. These are `SourceAccessRetrievalTests` (tests only added), `ConnectorAdversarialE2ETests`, `LexicalFirstRetrievalTests`, `EvidenceAcceptancePolicyTests`, `ProductionPromptBarrageTests`, `SourceIndexCommitTests` and `ConnectorLifecycleTests`. The whole-branch review confirmed this. Existing assertions that changed, by task (full detail in each task report under `.superpowers/sdd/2026-12-20-answer-accuracy/`):
 
-- **Schema version literals.** Several tests (`NotchBrainDatabaseIndexHealthTests`, `EmbeddingBackfillTests` upgrade tests, `NotchBrainDatabaseTests` chunk-ID migration test, `SourceFingerprintStorageTests`, `ChunkerUpgradeTests` fixture) moved from literal schema 13 to `currentSchemaVersion` or to the new applied-migration lists, because migrations 14, 15, 23–25 and 28–30 were added.
+- **Schema version literals.** Several tests (`MacBrainDatabaseIndexHealthTests`, `EmbeddingBackfillTests` upgrade tests, `MacBrainDatabaseTests` chunk-ID migration test, `SourceFingerprintStorageTests`, `ChunkerUpgradeTests` fixture) moved from literal schema 13 to `currentSchemaVersion` or to the new applied-migration lists, because migrations 14, 15, 23–25 and 28–30 were added.
 - **Task 1 (eval).** The `EvalScoringTests` fixture counts and table strings changed for the new columns. Tasks E2, 8 and 11 then added the `semantic`, `gate`, `intent*` and `citationSupport` keys and columns. These tests encode the report format.
 - **Task 2 (follow-ups, attached context).**
   - `testGroundedShortFollowUpReusesPersistedSourceCardsWithoutEmbedding` became a fresh-retrieval test, and `QueryPlanResponderTests` follow-up embedding calls went from 0 to 1. The handoff named both as encoding the old behaviour.
@@ -878,7 +878,7 @@ No section-7 guarantee suite was modified. These are `SourceAccessRetrievalTests
   - Now that the intent check decides most questions, the rule gate is the fallback, yet it still holds eight rounds of phrasing patches.
 - **Leftover TODO.** `ResponseCachePolicy.unreusableMarkers` still matches text substrings instead of the typed terminal outcome that Task 8 made available. It also refuses genuine answers that quote those phrases.
 - **Docs drift.** `docs/privacy.md` and `docs/wiki/privacy-and-permissions.md` list what the cache never stores but leave out answers decided without an intent label. `docs/privacy.md` now names incomplete-index answers; the wiki page does not yet.
-- **Makefile.** `NOTCHBRAIN_EVAL_PREPARE` and `NOTCHBRAIN_EVAL_PREPARED_CACHE` set in the shell still reach plain `make eval`.
+- **Makefile.** `MACBRAIN_EVAL_PREPARE` and `MACBRAIN_EVAL_PREPARED_CACHE` set in the shell still reach plain `make eval`.
 - **Load-sensitive tests.** `FreshInstallConnectorE2ETests` "Semantic timeout..." (250 ms wall-clock bound, 2.7 s under parallel load), `EmbeddingVectorIndexTests` (search deadline), `ChatStoreTests` burst and `EmbeddingCoverageWiringTests` should get injected clocks or wider bounds.
 - **Deferred minors carried in the ledger.** These are the lists for Tasks 1, C2, 7, 5, C3, 3, E2, 4 and C4 (`progress.md` lines 61, 80, 97, 108, 149, 177, 188, 204, 215), the C1 items deferred to C5 (line 165), the Task 6 items deferred to Task 8 (line 169) and the Task 9 items deferred to Task 10 (line 194). The originally deferred C5 items (read connection during long commits, batched source removal; a 100,000-chunk source removal measured 18.9 s) were never dispatched; the C5 lane that ran instead did Git-ignore-aware folder indexing. None of these was re-verified as fixed.
 - **Extension eval set.** No questions were written for Calendar, folder or full mail bodies.
@@ -899,12 +899,12 @@ Claude has not pushed, opened a pull request, merged into `main` or changed `mai
 5. **`make test` at 53f708c is green**, apart from one known load-sensitive timing test that passes alone. If you want a clean run, re-run it on a quiet machine.
 6. **`test/node_modules/ignored.txt` is deleted in the working tree.** It was deleted before this work's final round, and nobody here staged or committed the deletion. Restore it with `git checkout -- test/node_modules/ignored.txt`, or commit the deletion, as you prefer.
 7. **Decide the 9.2 scope question** (see [Things not done](#things-not-done)). When the intent check labels a request about your own records general, for example a birthday message for a relative, should it get the deterministic not-found reply instead of a general answer?
-8. **Your Chrome history clear (round 4).** Chrome's own history and downloads for the `Default` profile were cleared on 2026-12-24, and NotchBrain mirrors that. If you meant to clear them, the deleted history is still in the eval snapshots and the prepared eval cache (step 10).
+8. **Your Chrome history clear (round 4).** Chrome's own history and downloads for the `Default` profile were cleared on 2026-12-24, and MacBrain mirrors that. If you meant to clear them, the deleted history is still in the eval snapshots and the prepared eval cache (step 10).
 9. **Permissions.** Nothing needs granting now: every connector is ready. Keep the existing Full Disk Access, Automation (Mail, Notes) and Calendar/Reminders/Contacts/Photos grants. A rebuilt or re-signed app may make macOS ask again. Add a Git repository source if you want Git covered.
 10. **Clean up when satisfied.**
     - **The pre-relaunch backup** `~/Library/Application Support/MacBrain/backup-pre-answer-accuracy-20261223/` (about 11 GB) can be deleted once you trust the live index.
     - Worktrees: only the eval worktree `~/Library/Caches/notchbrain-worktrees/evalrun` remains. The round-5 lane worktrees were removed, and their branches (`lane/d1` to `lane/d6`, `abl/no-b1` and the earlier `lane/*` and `eval/*` branches) were kept. Delete them with `git branch -D` after the merge.
-    - Eval snapshots under `eval/snapshots/` (gitignored): `prerelaunch-20261223` (4.8 GB), `relaunch2-20261223`, `relaunch-20261223` and `relaunch-20261223-noevalfiles` (1.9 GB each) and the small baseline copies. Keep `relaunch2-20261223` and `~/Library/Caches/notchbrain-evalcache/prepcache-s5` (1.9 GB) if you want to re-run the full-scale eval.
+    - Eval snapshots under `eval/snapshots/` (gitignored): `prerelaunch-20261223` (4.8 GB), `relaunch2-20261223`, `relaunch-20261223` and `relaunch-20261223-noevalfiles` (1.9 GB each) and the small baseline copies. Keep `relaunch2-20261223` and `~/Library/Caches/macbrain-evalcache/prepcache-s5` (1.9 GB) if you want to re-run the full-scale eval.
     - Questions-file backups: `eval/questions.local.json.bak-20261223`, `.bak2-20261223`, `.bak3-20261223` and `eval/questions.local.backup-20261228.json`.
     - Held-out harness folders under `.superpowers/sdd/2026-12-20-answer-accuracy/` (gitignored) hold exported source trees of about 0.5 GB each. The v4 resolved corpus in the session scratchpad holds document text, and it is cleared with the scratchpad.
-11. **Optional.** Run the 9.4 comparison with a larger local model via `NOTCHBRAIN_LIVE_CHAT_MODEL`.
+11. **Optional.** Run the 9.4 comparison with a larger local model via `MACBRAIN_LIVE_CHAT_MODEL`.

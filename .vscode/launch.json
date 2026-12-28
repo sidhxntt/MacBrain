@@ -5,40 +5,40 @@
             "request": "launch",
             "args": [],
             "cwd": "${workspaceFolder:NotchBrain}",
-            "name": "Debug NotchBrain",
-            "target": "NotchBrain",
+            "name": "Debug MacBrain",
+            "target": "MacBrain",
             "configuration": "debug",
-            "preLaunchTask": "swift: Build Debug NotchBrain"
+            "preLaunchTask": "swift: Build Debug MacBrain"
         },
         {
             "type": "swift",
             "request": "launch",
             "args": [],
             "cwd": "${workspaceFolder:NotchBrain}",
-            "name": "Release NotchBrain",
-            "target": "NotchBrain",
+            "name": "Release MacBrain",
+            "target": "MacBrain",
             "configuration": "release",
-            "preLaunchTask": "swift: Build Release NotchBrain"
+            "preLaunchTask": "swift: Build Release MacBrain"
         },
         {
             "type": "swift",
             "request": "launch",
             "args": [],
             "cwd": "${workspaceFolder:NotchBrain}",
-            "name": "Debug NotchBrain",
-            "target": "NotchBrain",
+            "name": "Debug MacBrain",
+            "target": "MacBrain",
             "configuration": "debug",
-            "preLaunchTask": "swift: Build Debug NotchBrain"
+            "preLaunchTask": "swift: Build Debug MacBrain"
         },
         {
             "type": "swift",
             "request": "launch",
             "args": [],
             "cwd": "${workspaceFolder:NotchBrain}",
-            "name": "Release NotchBrain",
-            "target": "NotchBrain",
+            "name": "Release MacBrain",
+            "target": "MacBrain",
             "configuration": "release",
-            "preLaunchTask": "swift: Build Release NotchBrain"
+            "preLaunchTask": "swift: Build Release MacBrain"
         }
     ]
 }

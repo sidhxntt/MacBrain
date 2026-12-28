@@ -1,4 +1,4 @@
-# NotchBrain Test Report
+# MacBrain Test Report
 
 Date: 2026-08-26
 
@@ -6,14 +6,14 @@ Date: 2026-08-26
 
 The deterministic connector, query, system, onboarding, and persistence suites pass on the current worktree. Coverage includes a fresh-install connect → immediate verified sync → natural question → structured count → restart journey with zero source mutation, plus all 11 connector kinds across 198 adversarial cases.
 
-Real Apple permission prompts and personal source answers were not exercised automatically. The current-tree local Ollama suite passed with controlled synthetic content; answer-path telemetry distinguishes model-authored output from NotchBrain's verified-evidence fallback. A metadata-only production run also verified migration, restart, the five-minute scheduler, and index health without inspecting personal document bodies.
+Real Apple permission prompts and personal source answers were not exercised automatically. The current-tree local Ollama suite passed with controlled synthetic content; answer-path telemetry distinguishes model-authored output from MacBrain's verified-evidence fallback. A metadata-only production run also verified migration, restart, the five-minute scheduler, and index health without inspecting personal document bodies.
 
 ## Verification evidence
 
 ### Focused connector core
 
 ```sh
-swift test --filter 'ConnectorIndexHealthTests|SourceIndexCommitTests|LocalSourceBootstrapTests|ConnectorLifecycleTests|ConnectorRefreshSchedulerTests|SourcePresentationStateTests|SourceConnectorTests|NotchBrainDatabaseTests|SourceAccessRetrievalTests'
+swift test --filter 'ConnectorIndexHealthTests|SourceIndexCommitTests|LocalSourceBootstrapTests|ConnectorLifecycleTests|ConnectorRefreshSchedulerTests|SourcePresentationStateTests|SourceConnectorTests|MacBrainDatabaseTests|SourceAccessRetrievalTests'
 ```
 
 Result: 81 XCTest cases and 40 Swift Testing cases passed with zero failures. This includes atomic verified generations, verified empty sources, split-store repair, SQLite-only restart authority, stale-JSON resurrection prevention, five-minute scheduling, bounded concurrency, shared-sync coalescing, cancellation, crash-safe batched recovery, permission revocation isolation, deletion, and all connector adapters.
@@ -71,16 +71,16 @@ swift build -c release
 ./script/build_and_run.sh --verify
 ```
 
-Result: the release product built successfully. The app bundle was rebuilt, re-signed, launched, and the process check printed `NotchBrain launched successfully`.
+Result: the release product built successfully. The app bundle was rebuilt, re-signed, launched, and the process check printed `MacBrain launched successfully`.
 
 Latest local rerun: the Swift build and bundle signing completed, but sandboxed Launch Services returned `kLSNoExecutableErr`; an elevated launch verification did not complete before its process check. The new Photos-count behavior is therefore verified through the production responder with controlled SQLite records, not through a live personal-library UI session in this environment.
 
 ### Live Ollama
 
 ```sh
-env NOTCHBRAIN_LIVE_OLLAMA=1 \
-  CLANG_MODULE_CACHE_PATH=/private/tmp/notchbrain-live-clang-cache \
-  SWIFTPM_MODULECACHE_OVERRIDE=/private/tmp/notchbrain-live-swiftpm-cache \
+env MACBRAIN_LIVE_OLLAMA=1 \
+  CLANG_MODULE_CACHE_PATH=/private/tmp/macbrain-live-clang-cache \
+  SWIFTPM_MODULECACHE_OVERRIDE=/private/tmp/macbrain-live-swiftpm-cache \
   swift test --filter OllamaLiveIntegrationTests
 ```
 

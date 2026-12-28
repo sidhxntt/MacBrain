@@ -1,8 +1,8 @@
-# Notch Brain and Siri AI
+# MacBrain and Siri AI
 
 ## Positioning
 
-Notch Brain is not intended to be a general-purpose operating-system assistant. It is a local-first, user-controlled work-memory product: it helps people search selected work sources, see the evidence behind answers, and manage what is remembered.
+MacBrain is not intended to be a general-purpose operating-system assistant. It is a local-first, user-controlled work-memory product: it helps people search selected work sources, see the evidence behind answers, and manage what is remembered.
 
 Siri AI is Apple’s broad personal assistant. It operates across Apple devices and system experiences, using personal context, onscreen awareness, app actions, and general world knowledge.
 
@@ -12,7 +12,7 @@ The distinction is therefore not “AI in a sidebar.” The distinction is a ded
 
 ## Comparison
 
-| Area | Notch Brain | Siri AI |
+| Area | MacBrain | Siri AI |
 | --- | --- | --- |
 | Primary job | Remember, search, and cite selected work sources. | Assist across Apple devices, apps, personal context, and the web. |
 | Data scope | Only sources the user explicitly selects or captures. | System-level personal context plus application-provided context. |
@@ -22,9 +22,9 @@ The distinction is therefore not “AI in a sidebar.” The distinction is a ded
 | Interface | An always-available, edge-attached macOS work sidebar with its own chat tabs and local history. | A system-wide Siri, Spotlight, and context-menu experience across Apple devices. |
 | Current implementation | A polished local sidebar and chat UI with mock local replies and in-memory chat tabs. | Apple’s production assistant platform. |
 
-## The Notch Brain differentiator
+## The MacBrain differentiator
 
-Notch Brain is intended to provide all of the following together:
+MacBrain is intended to provide all of the following together:
 
 - User-selected source indexing rather than silent whole-Mac indexing.
 - Local SQLite-backed search, retrieval, conversations, and memory controls.
@@ -33,7 +33,7 @@ Notch Brain is intended to provide all of the following together:
 - Explicit save, inspect, edit, delete, forget, and export controls for durable memories.
 - A persistent, system-level work surface that remains beside the application the user is working in.
 
-Apple Intelligence and Siri AI can be more general and more deeply integrated with the operating system. Notch Brain should instead be more inspectable and intentional for work: its value is that a user can see what was searched, what evidence supports an answer, what is stored, and how to remove it.
+Apple Intelligence and Siri AI can be more general and more deeply integrated with the operating system. MacBrain should instead be more inspectable and intentional for work: its value is that a user can see what was searched, what evidence supports an answer, what is stored, and how to remove it.
 
 ## Current product boundary
 
@@ -41,9 +41,9 @@ The current codebase implements the sidebar shell, local chat UI, local tab/hist
 
 ## References
 
-- [Notch Brain PRD](./PRD.md)
-- [Notch Brain architecture](./architecture.md)
-- [Notch Brain privacy and security](./privacy.md)
+- [MacBrain PRD](./PRD.md)
+- [MacBrain architecture](./architecture.md)
+- [MacBrain privacy and security](./privacy.md)
 - [Apple introduces Siri AI](https://www.apple.com/newsroom/2026/06/apple-introduces-siri-ai-a-profoundly-more-capable-and-personal-assistant/)
 - [Apple Intelligence developer overview](https://developer.apple.com/apple-intelligence/)
 - [Apple Intelligence privacy](https://support.apple.com/guide/iphone/apple-intelligence-and-privacy-iphe3f499e0e/ios)

@@ -2,11 +2,11 @@
 
 ## Decision
 
-Custom integrations are feasible but not current work. They must extend NotchBrain's explicit local-connector model: no cloud relay, no silent data access, and no active connector until user installs, configures, and confirms it.
+Custom integrations are feasible but not current work. They must extend MacBrain's explicit local-connector model: no cloud relay, no silent data access, and no active connector until user installs, configures, and confirms it.
 
 ## Possible connector types
 
-1. **File-based** — user selects a folder, database, export, or package; NotchBrain indexes only that scoped location.
+1. **File-based** — user selects a folder, database, export, or package; MacBrain indexes only that scoped location.
 2. **Apple Events / Automation** — documented scripting dictionaries, Shortcuts, or App Intents with exact target-app permission.
 3. **Local API** — user-enabled localhost API, Unix socket, or app extension with local authentication only.
 4. **Plugin / extension** — signed plugin emits validated documents over an authenticated local channel.
@@ -23,13 +23,13 @@ Custom integrations are feasible but not current work. They must extend NotchBra
 
 - [ ] Define signed manifest fields: identity, requested capabilities, data categories, retention, sync modes, schema.
 - [ ] Publish Swift SDK for protocols, validation, checkpoints, logging, cancellation, fixtures.
-- [ ] Prevent plugins from accessing NotchBrain database or other connector scopes.
+- [ ] Prevent plugins from accessing MacBrain database or other connector scopes.
 
 ## Lifecycle and security
 
 - [ ] User reads disclosure, chooses scope, and confirms before first sync.
 - [ ] Validate manifest and permission; retain local checkpoint after initial sync.
-- [ ] Refresh only while NotchBrain is open, on declared interval or local change signal.
+- [ ] Refresh only while MacBrain is open, on declared interval or local change signal.
 - [ ] Show health, last success, changes, and actionable errors.
 - [ ] Store credentials/bookmarks in Keychain or scoped storage, never chat data/logs.
 - [ ] Validate schema, paths, MIME types, response size; rate/time-limit work; cancel on pause, deletion, quit.

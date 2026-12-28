@@ -24,6 +24,6 @@ Still open: there is no release gate (no CI, no git hooks, no script that blocks
 
 ## Verification and boundary
 
-Use `make test` for the local regression suite (it wraps `swift test --disable-sandbox`). At 53f708c it has 594 XCTest functions and 769 Swift Testing `@Test` declarations. The last full run had 0 XCTest failures and 1 Swift Testing issue, the known load-sensitive FreshInstall "Semantic timeout" case, which passes alone. The barrage's routing asserts check `ChatQueryIntentRouter`, which the app does not use. `make verify` builds, launches, and checks the process. `NOTCHBRAIN_LIVE_OLLAMA=1 swift test --filter OllamaLiveIntegrationTests` runs the opt-in local-model tests.
+Use `make test` for the local regression suite (it wraps `swift test --disable-sandbox`). At 53f708c it has 594 XCTest functions and 769 Swift Testing `@Test` declarations. The last full run had 0 XCTest failures and 1 Swift Testing issue, the known load-sensitive FreshInstall "Semantic timeout" case, which passes alone. The barrage's routing asserts check `ChatQueryIntentRouter`, which the app does not use. `make verify` builds, launches, and checks the process. `MACBRAIN_LIVE_OLLAMA=1 swift test --filter OllamaLiveIntegrationTests` runs the opt-in local-model tests.
 
 Then perform the scenario-based acceptance in `Tests/StressTests/` and the MVP documents. Packaging, distribution signing, notarization, and broad hardware/performance qualification remain release-engineering work outside a unit-test result. See [Development and verification](../development.md).

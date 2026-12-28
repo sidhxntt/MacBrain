@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Prevent NotchBrain from taking focus during app launch and background work, while preserving focus when the user explicitly opens or clicks its sidebar.
+**Goal:** Prevent MacBrain from taking focus during app launch and background work, while preserving focus when the user explicitly opens or clicks its sidebar.
 
 **Architecture:** App activation remains a responsibility of the sidebar panel controller and click handler, which are invoked by explicit user gestures. The SwiftUI app delegate and startup coordinator become non-activating so source synchronization cannot foreground the app.
 
@@ -14,18 +14,18 @@
 
 **Files:**
 
-- Modify: `Sources/NotchBrain/App/NotchBrainApp.swift:24-29`
-- Modify: `Sources/NotchBrain/App/AppCoordinator.swift:67-77`
-- Test: `Tests/NotchBrainTests/ActivationPolicyTests.swift`
+- Modify: `Sources/MacBrain/App/MacBrainApp.swift:24-29`
+- Modify: `Sources/MacBrain/App/AppCoordinator.swift:67-77`
+- Test: `Tests/MacBrainTests/ActivationPolicyTests.swift`
 
 - [ ] **Step 1: Write the failing test**
 
 Add a source-level regression test that asserts neither normal launch method contains an application-activation call:
 
 ```swift
-func testStartupDoesNotForceNotchBrainToForeground() throws {
-    let appSource = try String(contentsOf: sourceURL("Sources/NotchBrain/App/NotchBrainApp.swift"))
-    let coordinatorSource = try String(contentsOf: sourceURL("Sources/NotchBrain/App/AppCoordinator.swift"))
+func testStartupDoesNotForceMacBrainToForeground() throws {
+    let appSource = try String(contentsOf: sourceURL("Sources/MacBrain/App/MacBrainApp.swift"))
+    let coordinatorSource = try String(contentsOf: sourceURL("Sources/MacBrain/App/AppCoordinator.swift"))
 
     XCTAssertFalse(appSource.contains("applicationDidFinishLaunching(_ notification: Notification) {\n        NSApp.setActivationPolicy(OverlayWindowPolicy.applicationActivationPolicy)\n        NSApp.activate"))
     XCTAssertFalse(coordinatorSource.contains("await Task.yield()\n            NSApp.activate"))
@@ -34,7 +34,7 @@ func testStartupDoesNotForceNotchBrainToForeground() throws {
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `swift test --filter ActivationPolicyTests/testStartupDoesNotForceNotchBrainToForeground`
+Run: `swift test --filter ActivationPolicyTests/testStartupDoesNotForceMacBrainToForeground`
 
 Expected: FAIL because launch and startup currently call `NSApp.activate(ignoringOtherApps: true)`.
 

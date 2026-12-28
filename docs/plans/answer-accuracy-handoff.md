@@ -1,10 +1,10 @@
-# NotchBrain: answer-accuracy handoff
+# MacBrain: answer-accuracy handoff
 
 Written 2026-12-20 from a full read of the repo (branch `rename-notchbrain`, HEAD `db44dcf` plus an uncommitted rename, since committed as `7f0c7ff`). Nothing was built or run while writing this; every finding below comes from reading the code. Items marked **Suspected** have not been measured and must be confirmed before you fix them.
 
 ## 1. The job
 
-NotchBrain is a native macOS app (Swift 6, SwiftUI/AppKit, SwiftPM, macOS 14+) that answers questions from the user's own data using a local Ollama model. Connectors, indexing and the chat UI all work. **The problem is that answers about the user's real data are frequently wrong.** The job is to make them accurate.
+MacBrain is a native macOS app (Swift 6, SwiftUI/AppKit, SwiftPM, macOS 14+) that answers questions from the user's own data using a local Ollama model. Connectors, indexing and the chat UI all work. **The problem is that answers about the user's real data are frequently wrong.** The job is to make them accurate.
 
 Done means:
 
@@ -17,22 +17,22 @@ Done means:
 ## 2. Before you change anything
 
 1. (Done) The rename was committed as `7f0c7ff`.
-2. **Leave the remaining `MacBrain` identifiers alone.** Bundle ID `com.macbrain.app`, the logger subsystem, the UserDefaults keys `MacBrain.Ollama.*`, the signing identity, and the data directory `Application Support/MacBrain/macbrain.sqlite` still use the old name. Changing the bundle ID resets macOS permissions; changing the path orphans the user's index.
+2. **Leave the remaining `MacBrain` identifiers alone.** Bundle ID `com.macbrain.app`, the logger subsystem, the UserDefaults keys `MacBrain.Ollama.*`, the signing identity, and the data directory `Application Support/MacBrain/macbrain.sqlite` already match the product name. Changing the bundle ID resets macOS permissions; changing the path orphans the user's index.
 3. `make test` wraps `swift test --disable-sandbox` with cache env vars. Baseline on 2026-12-20: build OK, 280 XCTest with 1 failure (`ChatStoreTests.testBurstStreamingCoalescesPublishedTranscriptUpdates`, `("25") is greater than ("8")`, appears timing-sensitive), 94 Swift Testing tests passed.
 4. **The live database holds the user's real mail, messages and notes.** Aggregate queries (counts, job states) are fine. Do not dump document text into logs or the transcript.
 
-Useful commands: `make start`, `make build`, `make test`, `make telemetry` (streams the `com.macbrain.app` log subsystem: route, `lexical_count`, acceptance reason, terminal state and timings, never content). Live Ollama tests: `NOTCHBRAIN_LIVE_OLLAMA=1 swift test --filter OllamaLiveIntegrationTests`.
+Useful commands: `make start`, `make build`, `make test`, `make telemetry` (streams the `com.macbrain.app` log subsystem: route, `lexical_count`, acceptance reason, terminal state and timings, never content). Live Ollama tests: `MACBRAIN_LIVE_OLLAMA=1 swift test --filter OllamaLiveIntegrationTests`.
 
 ## 3. How a question is answered today
 
-All paths below are under `Sources/NotchBrain/`.
+All paths below are under `Sources/MacBrain/`.
 
 1. `Stores/ChatStore.swift` `sendDraft()` builds `requestPrompt` and calls the responder.
 2. `Services/ResponseCachingResponder.swift` may return a cached answer.
 3. `Services/StreamingChatResponder.swift` `stream(to:conversation:)` is the pipeline:
    - `Services/LocalQueryPlanner.swift` picks a `LocalQueryPlan` (`Models/LocalQueryPlan.swift`): `restricted`, `system`, `connectorCapability`, `connector(operation)`, `evidenceSearch(scope)`, or `casual`. Routing is phrase lists; source scope comes from `Services/SourceVocabulary.swift`.
    - For `evidenceSearch`: optional follow-up inheritance → lexical search → `Services/EvidenceAcceptancePolicy.swift` → hybrid enrichment via `Services/HybridEvidenceRetriever.swift` (only if lexical already found something) → prompt assembly in `messages(...)` → Ollama → `Services/CitationValidator.swift` → answer, or `directEvidenceFallback` (a raw excerpt dump).
-4. Storage and search live in `Services/NotchBrainDatabase.swift` (SQLite, FTS5 table `chunks_fts`, `embeddings` table, migrations 1–13 at the bottom of the file).
+4. Storage and search live in `Services/MacBrainDatabase.swift` (SQLite, FTS5 table `chunks_fts`, `embeddings` table, migrations 1–13 at the bottom of the file).
 5. Indexing: connectors → `Services/DocumentChunker.swift` → FTS rows at commit time → `Services/IndexingJobCoordinator.swift` runs embedding and graph jobs afterwards.
 6. Model calls: `Services/OllamaClient.swift`. Defaults are `qwen3:8b` for chat and `nomic-embed-text` for embeddings (`Stores/InferenceStore.swift`).
 
@@ -40,7 +40,7 @@ All paths below are under `Sources/NotchBrain/`.
 
 ## 4. Step 0: measure first
 
-The current tests pass while real answers fail, because the fixtures use unique tokens such as `AUR-LOCAL-042` that keyword search always finds, and `Tests/NotchBrainTests/RealBackendQuestionAcceptanceTests.swift` only asserts that a response is non-empty and didn't time out.
+The current tests pass while real answers fail, because the fixtures use unique tokens such as `AUR-LOCAL-042` that keyword search always finds, and `Tests/MacBrainTests/RealBackendQuestionAcceptanceTests.swift` only asserts that a response is non-empty and didn't time out.
 
 **4a. Index diagnostics on the real database (counts only).** Chunks vs embeddings; `indexing_jobs` by kind/state; the same per source. If embeddings cover only a fraction of chunks, finding 6.1 is confirmed. (2026-12-20: could not run — no populated database exists on this machine yet.)
 
@@ -64,7 +64,7 @@ Also record the route and terminal category for each question, and bypass the re
 `SystemProfile.promptContext` (`Models/SystemProfile.swift`) includes locale and time zone but no current date or time. Add local date, weekday and time. Then make sure time-relative answers aren't served from the cache on a later day (5.6).
 
 **5.3 Answers are capped at 256 tokens.**
-`OllamaChatOptions.notchBrainDefaults` in `OllamaClient.swift`: temperature 0.2, `num_ctx` 8192, `num_predict` 256. Long answers are cut off, sometimes before the citation, which triggers the excerpt-dump fallback. Raise it (around 1,024). `OllamaClientTests` asserts `"num_predict":256`.
+`OllamaChatOptions.macBrainDefaults` in `OllamaClient.swift`: temperature 0.2, `num_ctx` 8192, `num_predict` 256. Long answers are cut off, sometimes before the citation, which triggers the excerpt-dump fallback. Raise it (around 1,024). `OllamaClientTests` asserts `"num_predict":256`.
 Also check the context budget: `PromptBudgetPolicy.boundedHistory` (`Models/ContextAttachment.swift`) limits history to 8 messages but not by size, so long history plus 6,000 characters of evidence can exceed `num_ctx`. Bound history by characters.
 
 **5.4 At most two excerpts per connector.**
@@ -81,11 +81,11 @@ Also check the context budget: `PromptBudgetPolicy.boundedHistory` (`Models/Cont
 Several items here change the index format. Land the format changes together so the user re-indexes and re-embeds once.
 
 **6.1 Suspected: most chunks may have no embedding.**
-`IndexingJobCoordinator.enqueue` creates one job per sync containing every changed chunk ID. `process` sends all of those texts in a single `/api/embed` request. `OllamaClient.makeRequest` sets a 30-second timeout. On failure the job is marked `.failed`, and `NotchBrainDatabase.pendingIndexingJobs()` only selects `pending` and `processing`, so failed jobs are never retried. A first sync of a large mailbox would therefore fail once and leave that source with no vectors.
+`IndexingJobCoordinator.enqueue` creates one job per sync containing every changed chunk ID. `process` sends all of those texts in a single `/api/embed` request. `OllamaClient.makeRequest` sets a 30-second timeout. On failure the job is marked `.failed`, and `MacBrainDatabase.pendingIndexingJobs()` only selects `pending` and `processing`, so failed jobs are never retried. A first sync of a large mailbox would therefore fail once and leave that source with no vectors.
 *Fix:* embed in batches (for example 32–64 chunks per request), persist progress, retry failures with backoff, add a backfill for chunks with no embedding or with an `index_identifier` that differs from the current model, and surface embedding coverage in source health.
 
 **6.2 Suspected: vector search is too slow to finish inside its timeout.**
-`NotchBrainDatabase.nearestChunks` loads every embedding row, JSON-decodes each vector (vectors are stored as JSON inside a BLOB, see `insert(_ embedding:)`), and computes cosine similarity in Swift, on every query. `StreamingChatResponder.retrieveEvidence` gives the whole hybrid step, including embedding the query, 3 seconds (`retrievalTimeout`), then falls back to keyword results.
+`MacBrainDatabase.nearestChunks` loads every embedding row, JSON-decodes each vector (vectors are stored as JSON inside a BLOB, see `insert(_ embedding:)`), and computes cosine similarity in Swift, on every query. `StreamingChatResponder.retrieveEvidence` gives the whole hybrid step, including embedding the query, 3 seconds (`retrievalTimeout`), then falls back to keyword results.
 *Fix:* store vectors as raw Float32, normalised at write time; keep an in-memory matrix cached per source revision; use Accelerate for the dot products; filter by `index_identifier`. The package has zero third-party dependencies; keep it that way unless justified.
 
 **6.3 `nomic-embed-text` is called without task prefixes.**
@@ -124,7 +124,7 @@ If a fix requires changing what one of these tests asserts, stop and report why.
 
 Today only five structured operations exist (`ConnectorQueryOperation`: count, newest, oldest, nextEvent, firstDueReminder). Everything else, including "what meetings do I have on Friday" and "emails from Riya last week", becomes a text search over blobs. Scope detection also needs literal phrases such as "my calendar" or "calendar event"; "meetings on Friday" gets no scope at all.
 
-What exists to build on: `NotchBrainDatabase.documents(sourceIDs:metadataDateKey:after:metadataEquals:ascending:limit:)` already filters on metadata with `json_extract`, and `ConnectorQueryService` already takes an injectable `now`.
+What exists to build on: `MacBrainDatabase.documents(sourceIDs:metadataDateKey:after:metadataEquals:ascending:limit:)` already filters on metadata with `json_extract`, and `ConnectorQueryService` already takes an injectable `now`.
 
 Metadata keys by connector: Calendar `start`, `end`, `location`, `attendees`, `calendar`; Reminders `due`, `completed`, `completedAt`, `priority`, `list`; Mail `sender`, `recipients`, `sentDate`, `threadID`, `mailbox`; Messages `senderOrHandle`, `date`, `chat`; Notes `modified`, `folder`, `account`; browser `url`, `timestamp`, `dataType`; Git `commit`, `author`, `date`, `branches`.
 
@@ -140,4 +140,4 @@ Add: date-range operations (before, after, between), person filters (sender, att
 
 **9.3 Grounded answers don't stream.** `StreamingChatResponder.forward` buffers the entire answer whenever evidence exists. Latency, not accuracy; fix only if cheap after 9.1.
 
-**9.4 Model size, last.** After retrieval is fixed, run the eval with a larger local model via `NOTCHBRAIN_LIVE_CHAT_MODEL` and compare (M5 Pro, 24 GB). Recommend a change only if the eval shows a clear gain.
+**9.4 Model size, last.** After retrieval is fixed, run the eval with a larger local model via `MACBRAIN_LIVE_CHAT_MODEL` and compare (M5 Pro, 24 GB). Recommend a change only if the eval shows a clear gain.

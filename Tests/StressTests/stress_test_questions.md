@@ -1,6 +1,6 @@
 # Stress Overview
 
-This is a rigorous manual acceptance card for NotchBrain's full local-work
+This is a rigorous manual acceptance card for MacBrain's full local-work
 surface—not just a folder. It tests whether the app can find, combine, update,
 cite, isolate, and forget information across a user's Mac while respecting
 permission and privacy boundaries.

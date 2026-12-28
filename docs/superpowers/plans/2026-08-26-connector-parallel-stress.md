@@ -13,8 +13,8 @@
 ### Task 1: Prove and implement parallel source refresh
 
 **Files:**
-- Modify: `Tests/NotchBrainTests/SourceConnectorTests.swift`
-- Modify: `Sources/NotchBrain/Stores/SourceLibraryStore.swift`
+- Modify: `Tests/MacBrainTests/SourceConnectorTests.swift`
+- Modify: `Sources/MacBrain/Stores/SourceLibraryStore.swift`
 
 - [ ] Write a barrier-probe test with one record per `SourceConnectorKind` plus multiple browser profiles; invoke due refresh and assert every probe starts before release.
 - [ ] Run the focused test and verify it fails because refresh awaits sources serially.
@@ -24,8 +24,8 @@
 ### Task 2: Bound every sync and preserve terminal outcomes
 
 **Files:**
-- Modify: `Tests/NotchBrainTests/SourceConnectorTests.swift`
-- Modify: `Sources/NotchBrain/Services/LocalSourceCoordinator.swift`
+- Modify: `Tests/MacBrainTests/SourceConnectorTests.swift`
+- Modify: `Sources/MacBrain/Services/LocalSourceCoordinator.swift`
 
 - [ ] Write a hanging-connector test asserting a configurable short test deadline marks the record failed and clears syncing state.
 - [ ] Run the focused test and verify it fails because no deadline exists.
@@ -35,11 +35,11 @@
 ### Task 3: Make successful syncs incrementally indexable and jobs terminal
 
 **Files:**
-- Modify: `Tests/NotchBrainTests/SourceConnectorTests.swift`
-- Modify: `Tests/NotchBrainTests/IndexingJobCoordinatorTests.swift`
-- Modify: `Sources/NotchBrain/Services/LocalSourceCoordinator.swift`
-- Modify: `Sources/NotchBrain/Services/IndexingJobCoordinator.swift`
-- Modify: `Sources/NotchBrain/Stores/SourceLibraryStore.swift`
+- Modify: `Tests/MacBrainTests/SourceConnectorTests.swift`
+- Modify: `Tests/MacBrainTests/IndexingJobCoordinatorTests.swift`
+- Modify: `Sources/MacBrain/Services/LocalSourceCoordinator.swift`
+- Modify: `Sources/MacBrain/Services/IndexingJobCoordinator.swift`
+- Modify: `Sources/MacBrain/Stores/SourceLibraryStore.swift`
 
 - [ ] Write failing tests for generic and batched connector syncs queuing changed chunks, no-change resyncs queuing none, and missing-source jobs reaching cancelled.
 - [ ] Run focused tests and verify the expected missing queue/terminal-state failures.
@@ -49,9 +49,9 @@
 ### Task 4: Correct incremental cache and batched finalization
 
 **Files:**
-- Modify: `Tests/NotchBrainTests/SourceConnectorTests.swift`
-- Modify: `Sources/NotchBrain/Services/LocalSourceCoordinator.swift`
-- Modify: `Sources/NotchBrain/Services/LocalSourceRepository.swift`
+- Modify: `Tests/MacBrainTests/SourceConnectorTests.swift`
+- Modify: `Sources/MacBrain/Services/LocalSourceCoordinator.swift`
+- Modify: `Sources/MacBrain/Services/LocalSourceRepository.swift`
 
 - [ ] Write failing tests for exact-boundary batches, no-change cache reuse, and add/edit/delete after a simulated five-minute resync.
 - [ ] Implement final search-index reconciliation even when the final batch is empty, plus stale-document pruning where the connector supplies a full snapshot.
@@ -60,7 +60,7 @@
 ### Task 5: Connector-specific stress verification
 
 **Files:**
-- Modify: `Tests/NotchBrainTests/SourceConnectorTests.swift`
+- Modify: `Tests/MacBrainTests/SourceConnectorTests.swift`
 - Modify: `Tests/StressTests/test_report.md`
 
 - [ ] Run table-driven simulated stress for Notes, Mail, Calendar, Reminders, Contacts, Browser Profiles, Messages, Photos, Books, Folder, and Git.

@@ -1,12 +1,12 @@
-# Engineering challenges: how NotchBrain earns trust locally
+# Engineering challenges: how MacBrain earns trust locally
 
-NotchBrain may look like a sidebar, but its difficult work happens between a user granting narrowly scoped access and a model rendering a claim with a citation. The app must keep macOS desktop behavior predictable, personal data consentful, local search internally consistent, and model output tied to evidence.
+MacBrain may look like a sidebar, but its difficult work happens between a user granting narrowly scoped access and a model rendering a claim with a citation. The app must keep macOS desktop behavior predictable, personal data consentful, local search internally consistent, and model output tied to evidence.
 
 Each section states the user-facing failure first, then the underlying engineering problem, the repository treatment, evidence, and the boundary that remains. The [implementation guide](implementation-guide.md) maps these claims to the owning code and tests. The [architecture](architecture.md) page shows how the pieces fit, layer by layer, with a status for each.
 
 ## Useful terms
 
-| Term | Meaning in NotchBrain |
+| Term | Meaning in MacBrain |
 | --- | --- |
 | Connector | An opt-in adapter that translates one local source family into normalized documents. |
 | Committed generation | A complete, transactionally stored view of a source that retrieval is allowed to use. |
@@ -28,7 +28,7 @@ A panel must be reachable beside any application without stealing focus at the w
 
 SwiftUI is appropriate for the changing chat surface but does not own `NSPanel` lifecycle, window level, display frames, focus, Spaces, or global activation. Treating those as view-state details couples rendering to window-manager behavior that cannot be reliably unit-tested from a view hierarchy.
 
-### How NotchBrain handles it
+### How MacBrain handles it
 
 `SidebarPanelController` owns AppKit construction and presentation. `OverlayWindowPolicy`, `SidebarGeometry`, `ActivationBarGeometry`, screen-provider abstractions, and click-shield policy make the rules explicit. SwiftUI views receive presentation state rather than deciding their own window level or coordinates. The activation bar and panel are independent surfaces with focused interaction policies.
 
@@ -50,9 +50,9 @@ A folder or connector scan may be slow, denied access, cancelled, interrupted, o
 
 File discovery, hashing, chunking, embedding, graph extraction, FTS maintenance, stale pruning, and connector-health updates are separate operations. A source may also be deleted while an actor has yielded to SQLite. “Just replace the index” is unsafe when an interruption falls between document and chunk writes.
 
-### How NotchBrain handles it
+### How MacBrain handles it
 
-`LocalSourceCoordinator`, `IndexingJobCoordinator`, `LocalSourceRepository`, and `NotchBrainDatabase` normalize source data then commit a reconciled generation in SQLite transactions. Unchanged items stay local; changed and missing external IDs are reconciled only after a completed scan. A reentrancy check prevents an in-flight commit from resurrecting a source removed by the user. Health records last verified state and errors, so a failed refresh preserves prior verified search rather than presenting partial content as current. A sync with no progress for 120 seconds fails and keeps the last verified generation. Every vector carries an embedding index identifier, so a model change re-embeds old vectors. Each document stores its chunker version, so a chunker change re-chunks only the affected sources.
+`LocalSourceCoordinator`, `IndexingJobCoordinator`, `LocalSourceRepository`, and `MacBrainDatabase` normalize source data then commit a reconciled generation in SQLite transactions. Unchanged items stay local; changed and missing external IDs are reconciled only after a completed scan. A reentrancy check prevents an in-flight commit from resurrecting a source removed by the user. Health records last verified state and errors, so a failed refresh preserves prior verified search rather than presenting partial content as current. A sync with no progress for 120 seconds fails and keeps the last verified generation. Every vector carries an embedding index identifier, so a model change re-embeds old vectors. Each document stores its chunker version, so a chunker change re-chunks only the affected sources.
 
 ### How it is verified
 
@@ -72,7 +72,7 @@ The five-minute refresh scheduler is a deliberate MVP trade-off, not low-latency
 
 Semantic matches can feel plausible while overlooking identifiers; lexical results can over-rank repeated boilerplate. Returning too much context also consumes unified memory and increases the chance that a model treats weak material as proof. Search always returns a "best" match, even for a general question such as "what is Kubernetes?", so rank alone cannot say whether local data belongs in the answer.
 
-### How NotchBrain handles it
+### How MacBrain handles it
 
 `HybridEvidenceRetriever` runs the FTS5 (BM25F) and vector lists in parallel and fuses them by reciprocal rank fusion. It also gathers candidates per connector kind, so a small source is not crowded out. A timed-out vector search falls back to keywords. Hand-tuned orderings then cap results per document, thin near-duplicate passages and recurring bulk mail, and promote records inside a date range. `EvidenceAcceptancePolicy` is the relevance gate: it uses raw BM25 and cosine scores, the question's wording, and the intent check's PERSONAL/GENERAL label, never rank. Source eligibility is enforced before this, in `LocalSourceRepository`. `DeterministicGraphExtractor` still builds a local graph at index time, but graph expansion in retrieval is off by default.
 
@@ -94,7 +94,7 @@ A local model can generate polished prose that is unsupported, misattribute a so
 
 The model only sees a prompt, while the UI needs a stable source card, safe location, excerpt, and citation identifier. Streaming means the app must handle partial text, cancellation, failure, and source availability without fabricating a completed answer.
 
-### How NotchBrain handles it
+### How MacBrain handles it
 
 `StreamingChatResponder` builds a bounded evidence/context prompt and streams through `ChatStore`. `EvidencePromptFormatter` writes each excerpt as a delimited source block with sanitised headers. The grounded prompt asks the model to answer only from those blocks, name conflicting values, and reply `NOT_IN_SOURCES` when the blocks lack the answer; that token becomes a fixed not-found reply. `CitationValidator` maps citations to accepted `RetrievalEvidence`; `ChatCitationCard` renders source metadata. `CitationSupportCheck` then requires each cited sentence's numbers, dates, emails, identifiers, URLs, and names to appear in its blocks. A failing answer gets one corrective request; if that fails too, the raw evidence is shown. `LocalKnowledgeResponder` and search-only routes remain useful when generation cannot run. `LocalMemoryRepository` is a distinct persistence path, so memories cannot automatically become evidence.
 
@@ -110,13 +110,13 @@ Citation validation proves a shown citation resolves to an accepted excerpt; it 
 
 ### The problem
 
-On Apple silicon, macOS, active applications, model weights, token cache, embedding work, and NotchBrain share one memory pool. A model that loads successfully can still make the desktop feel unusable or fail mid-response.
+On Apple silicon, macOS, active applications, model weights, token cache, embedding work, and MacBrain share one memory pool. A model that loads successfully can still make the desktop feel unusable or fail mid-response.
 
 ### Why it was difficult
 
 Provider setup, chat streaming, embeddings, connection retries, timeouts, model roles, and system-profile questions all cross a local HTTP boundary. A local-only product cannot quietly fall back to a hosted provider when this fails.
 
-### How NotchBrain handles it
+### How MacBrain handles it
 
 `InferenceProvider`, `OllamaClient`, `OllamaProvider`, `InferenceStore`, and `StreamingChatResponder` keep provider behavior behind typed status and error models. Chat and embedding models are selected separately (`qwen3:8b` and `nomic-embed-text` by default); `PromptBudgetPolicy` fits each prompt into an 8,192-token window. The intent check reuses the chat model with the same `num_ctx`, so Ollama does not reload between the check and the answer. `InferenceStore` warns when a model may leave too little unified memory. Streaming supports cancellation, a `ChatStore` watchdog, and two transient local-connection retries. If Ollama is absent or unavailable, the app reports recovery guidance and keeps evidence/search paths available. See [architecture](architecture.md) Layers 1 and 5.
 
@@ -138,7 +138,7 @@ Clipboard, active-app, browser, selected-text, and screen features can improve a
 
 macOS authorization is fragmented: folders, Accessibility/Automation, Full Disk Access, contacts, photos, calendars, and browser storage each fail differently. A connector that has permission to read one source must not become broad permission to inspect the rest of the Mac.
 
-### How NotchBrain handles it
+### How MacBrain handles it
 
 `ContextSafeguards`, `LocalLiveMacContextProvider`, `SourceVocabulary` (the planner's source scope), `SecurityScopedLocalAccess`, and connector-specific status make consent and data category explicit. Attachments are visible, bounded, and removable. Clipboard and selected text expire after one request; other chips stay until removed. Attachments are never searched or routed on. Nothing in them is redacted. Connectors start disconnected; permission failure becomes recoverable health. Browser profile discovery is explicit, source selection is separate from other live-context capabilities, and query scope excludes unauthorized sources.
 
@@ -160,7 +160,7 @@ TCC prompts and Full Disk Access cannot be fully simulated in unit tests. A perm
 
 Date phrases are relative to the clock and time zone. A typed query must stay read-only, scoped to eligible sources, and must not let the model write SQL. A mixed question needs both a filter and a topic.
 
-### How NotchBrain handles it
+### How MacBrain handles it
 
 `LocalQueryPlanner` sends date, person, status, and folder questions to `StructuredQueryRouter`. It calls typed read-only functions on `LocalSourceRepository` for events, mail, messages, reminders, notes, and photos. Each can list, count, or take the newest, oldest, or next. `DatePhraseResolver` turns phrases into ranges with an injected clock. These routes answer without the model. An empty result falls back to evidence search.
 
@@ -182,7 +182,7 @@ Unit tests can pass while real answers are wrong. Tuning against one question se
 
 The real index holds private data, so it cannot go into the repository or CI. Ground truth has to be written by someone, and the local model is too slow to rerun hundreds of questions after every change.
 
-### How NotchBrain handles it
+### How MacBrain handles it
 
 `make eval` runs the production pipeline over a private copy of the index. It scores retrieval (hit@6, hit@16, MRR, evidence hit) apart from answers, with exact checks and a leak check for general questions. Separate held-out gate sets, written by an author who never saw the code, measure general-question leaks and personal recall. Prompt and pipeline changes bump the response cache's `pipelineVersion` (now 11). Results are recorded in the [answer-accuracy report](../plans/2026-12-20-answer-accuracy-report.md).
 

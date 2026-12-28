@@ -4,7 +4,7 @@
 
 ## Goal
 
-Prove, for every NotchBrain connector, that grounded answers are factually supported, identify the correct source type, render accurate citations, reflect source changes, respect authorization, and never borrow facts from a colliding source. Any failure becomes a regression test and a production fix before the audit can pass.
+Prove, for every MacBrain connector, that grounded answers are factually supported, identify the correct source type, render accurate citations, reflect source changes, respect authorization, and never borrow facts from a colliding source. Any failure becomes a regression test and a production fix before the audit can pass.
 
 ## Scope
 

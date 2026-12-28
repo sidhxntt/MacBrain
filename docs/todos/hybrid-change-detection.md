@@ -14,7 +14,7 @@ Keep local context current without repeatedly rebuilding unchanged indexes or po
 
 ## Current behavior
 
-NotchBrain refreshes connected sources every five minutes while it is open. The refresh detects additions, modifications, and deletions. Unchanged documents retain their stored index entries and are not rebuilt.
+MacBrain refreshes connected sources every five minutes while it is open. The refresh detects additions, modifications, and deletions. Unchanged documents retain their stored index entries and are not rebuilt.
 
 ## Guardrails
 

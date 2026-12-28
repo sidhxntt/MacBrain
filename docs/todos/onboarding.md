@@ -1,14 +1,14 @@
-# NotchBrain onboarding phase
+# MacBrain onboarding phase
 
 ## Goal
 
-Make first launch feel like a guided Mac setup, not a developer checklist. Users should understand what NotchBrain needs, why it needs it, what remains optional, and what is already working.
+Make first launch feel like a guided Mac setup, not a developer checklist. Users should understand what MacBrain needs, why it needs it, what remains optional, and what is already working.
 
 ## First-launch experience
 
 - [x] Add dedicated onboarding before chat.
 - [x] Explain selected context stays on-device.
-- [ ] Present one **Set up NotchBrain** action before source management.
+- [ ] Present one **Set up MacBrain** action before source management.
 - [ ] Request Contacts, Calendar, Reminders, Photos, then Apple Events for Notes and Mail.
 - [x] Show sync progress without private source content.
 - [x] Allow **Continue with limited context** for every optional step.
@@ -21,7 +21,7 @@ Messages and some browser libraries can need Full Disk Access; macOS requires us
 - [ ] Detect missing access before protected browser-library or Messages indexing.
 - [ ] Explain what access enables and why macOS requires it.
 - [ ] Add **Open Full Disk Access Settings**.
-- [ ] Display exact NotchBrain bundle to add, with copy-path.
+- [ ] Display exact MacBrain bundle to add, with copy-path.
 - [ ] Recheck access and begin sync automatically when user returns.
 - [x] Keep Notes, Mail, Calendar, Reminders, Contacts, and Photos usable without it.
 

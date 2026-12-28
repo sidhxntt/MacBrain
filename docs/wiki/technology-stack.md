@@ -1,6 +1,6 @@
 # Technology stack
 
-NotchBrain’s stack is chosen for a local, responsive, evidence-first macOS app. It is not a hosted knowledge service. For how the parts fit together, and the status of each layer, see [Architecture](architecture.md).
+MacBrain’s stack is chosen for a local, responsive, evidence-first macOS app. It is not a hosted knowledge service. For how the parts fit together, and the status of each layer, see [Architecture](architecture.md).
 
 | Layer | Technology | Role and trade-off |
 | --- | --- | --- |
@@ -22,7 +22,7 @@ NotchBrain’s stack is chosen for a local, responsive, evidence-first macOS app
 
 ## Why hybrid retrieval
 
-Personal knowledge mixes exact nouns and fuzzy recollection. FTS5 finds `PR-482`, path fragments, and literal quotes. Embeddings find a decision written in different words. NotchBrain runs both together, plus a list per connector kind so a small source is not crowded out by mail and code. It fuses them by reciprocal rank fusion, using ranks because BM25 and cosine scores are not comparable. Then it applies source scope, the relevance gate, deduplication, a per-document cap, and an evidence budget. The result is smaller than “everything that matched” on purpose: a local model needs defensible evidence, not a corpus dump.
+Personal knowledge mixes exact nouns and fuzzy recollection. FTS5 finds `PR-482`, path fragments, and literal quotes. Embeddings find a decision written in different words. MacBrain runs both together, plus a list per connector kind so a small source is not crowded out by mail and code. It fuses them by reciprocal rank fusion, using ranks because BM25 and cosine scores are not comparable. Then it applies source scope, the relevance gate, deduplication, a per-document cap, and an evidence budget. The result is smaller than “everything that matched” on purpose: a local model needs defensible evidence, not a corpus dump.
 
 At the final full-scale measurement (53f708c) this pipeline answers 47/55 real-data questions correctly (43/55 counting only the expected item), with 0 leaks on that eval, hit@6 32/35 and MRR 0.76. The relevance gate still fails the unseen held-out v4 set: 19/130 general questions (14.6%) and 8/20 generic-“I” questions used local content, against targets of 5% and 2/20. Personal recall was 0.84. Held-out v1 and v2 were unchanged. See the [answer accuracy report](../plans/2026-12-20-answer-accuracy-report.md#final-verification-and-round-5) and [Retrieval, citations, and memory](retrieval-citations-memory.md).
 

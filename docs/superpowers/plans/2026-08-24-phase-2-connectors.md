@@ -2,7 +2,7 @@
 
 ## Goal
 
-Let NotchBrain index explicitly selected local work sources and answer from that evidence without a cloud service.
+Let MacBrain index explicitly selected local work sources and answer from that evidence without a cloud service.
 
 ## Boundaries
 

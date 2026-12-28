@@ -1,4 +1,4 @@
-# Notch Brain Beta Metrics and Release Gates
+# MacBrain Beta Metrics and Release Gates
 
 Metrics are collected locally or from opt-in exported test reports. No personal content is required for measurement; fixtures and redacted metadata are preferred.
 

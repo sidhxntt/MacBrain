@@ -31,11 +31,11 @@ Still not done from these phases:
 - Memories are stored but never sent to the model.
 - `ChatQueryIntentRouter` and the `LiveMacQueryRouter` it calls are used only by tests. The planner routes live questions.
 - Greetings still call the chat model.
-- The active-app chip holds the app name and bundle ID, not the window title. The repository chip looks from NotchBrain's own working folder, not from the app the user is in.
+- The active-app chip holds the app name and bundle ID, not the window title. The repository chip looks from MacBrain's own working folder, not from the app the user is in.
 - Nothing marks indexed text as data, not instructions, and no test indexes hostile text. See [Layer 7](../architecture.md#layer-7-guardrails).
 
 ## Verification and boundary
 
 Focused suites cover each part: `HybridEvidenceRetrieverTests`, `FederatedRetrievalTests`, `HybridRelevanceGateTests`, `EvidenceAcceptancePolicyTests`, `QuestionIntentGateTests`, `CitationSupportTests`, `StructuredOperationsTests`, `StreamingChatResponderTests`, `ChatStoreTests`, `FollowUpRetrievalTests`, `KnowledgeGraphTests` (4 tests), `MemoryStoreTests` (2), `ContextSafeguardsTests` (3) and `LiveMacContextTests` (1). The leak barrages are `ProductionPromptBarrageTests` and `PublicQuestionLeakBarrageTests`. At 53f708c, `make test` ran 594 XCTest tests with 0 failures and 769 Swift Testing tests with 1 known load-sensitive issue.
 
-Live checks are opt-in: `NOTCHBRAIN_LIVE_OLLAMA=1`, `NOTCHBRAIN_REAL_BACKEND_QUESTIONS=1`, and `make eval`. No release gate runs them ([Layer 9](../architecture.md#layer-9-observability-and-evals)). No suite can prove every model sentence correct or every corpus relevant. Opening the original source stays the final check.
+Live checks are opt-in: `MACBRAIN_LIVE_OLLAMA=1`, `MACBRAIN_REAL_BACKEND_QUESTIONS=1`, and `make eval`. No release gate runs them ([Layer 9](../architecture.md#layer-9-observability-and-evals)). No suite can prove every model sentence correct or every corpus relevant. Opening the original source stays the final check.

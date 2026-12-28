@@ -1,7 +1,7 @@
 # Real-data eval
 
 `make eval` asks the real answer pipeline your own questions over a copy of your
-NotchBrain index and scores two things separately: did retrieval find the right
+MacBrain index and scores two things separately: did retrieval find the right
 item, and did the answer state the right facts with a citation to it.
 
 Your questions, the results, and any data snapshots stay on this Mac. All are
@@ -161,7 +161,7 @@ markers; the items it lists count as cited, so you can set `expectedItemTitle`.
 
 ## 2. Run
 
-Quit NotchBrain first so the index isn't mid-write, have Ollama running with
+Quit MacBrain first so the index isn't mid-write, have Ollama running with
 your chat model, then:
 
 ```sh
@@ -176,7 +176,7 @@ questions file has no filled entries, or Ollama isn't ready.
 
 How the database is copied:
 
-- When its write-ahead log (`-wal`) holds data — NotchBrain is running, or it
+- When its write-ahead log (`-wal`) holds data — MacBrain is running, or it
   did not exit cleanly — the harness reads it through a read-only SQLite
   connection and the online backup API, which gives one consistent snapshot.
   The database and its log are not changed; SQLite may refresh the `-shm`
@@ -189,20 +189,20 @@ next run.
 
 | Variable | Default |
 |---|---|
-| `NOTCHBRAIN_EVAL_DATA_DIR` | `~/Library/Application Support/MacBrain` |
-| `NOTCHBRAIN_EVAL_QUESTIONS` | `eval/questions.local.json` in this checkout |
-| `NOTCHBRAIN_EVAL_RESULTS_DIR` | `eval/results` in this checkout |
-| `NOTCHBRAIN_LIVE_CHAT_MODEL` | `qwen3:8b` |
-| `NOTCHBRAIN_LIVE_EMBEDDING_MODEL` | `nomic-embed-text` |
-| `NOTCHBRAIN_EVAL_PREPARE` | empty (no preparation); `rechunk`, `embed`, or `rechunk,embed` — see below |
-| `NOTCHBRAIN_EVAL_PREPARE_BUDGET_MIN` | `30` (minutes the `embed` step may run) |
-| `NOTCHBRAIN_EVAL_PREPARED_CACHE` | `0`; `1` keeps the prepared copy for the next run |
-| `NOTCHBRAIN_EVAL_PREPARED_CACHE_DIR` | `eval/snapshots` in this checkout |
-| `NOTCHBRAIN_EVAL_INTENT` | on (the app's intent check, asked with `NOTCHBRAIN_LIVE_CHAT_MODEL`, in front of the rule gate); `off` measures the rule gate alone |
+| `MACBRAIN_EVAL_DATA_DIR` | `~/Library/Application Support/MacBrain` |
+| `MACBRAIN_EVAL_QUESTIONS` | `eval/questions.local.json` in this checkout |
+| `MACBRAIN_EVAL_RESULTS_DIR` | `eval/results` in this checkout |
+| `MACBRAIN_LIVE_CHAT_MODEL` | `qwen3:8b` |
+| `MACBRAIN_LIVE_EMBEDDING_MODEL` | `nomic-embed-text` |
+| `MACBRAIN_EVAL_PREPARE` | empty (no preparation); `rechunk`, `embed`, or `rechunk,embed` — see below |
+| `MACBRAIN_EVAL_PREPARE_BUDGET_MIN` | `30` (minutes the `embed` step may run) |
+| `MACBRAIN_EVAL_PREPARED_CACHE` | `0`; `1` keeps the prepared copy for the next run |
+| `MACBRAIN_EVAL_PREPARED_CACHE_DIR` | `eval/snapshots` in this checkout |
+| `MACBRAIN_EVAL_INTENT` | on (the app's intent check, asked with `MACBRAIN_LIVE_CHAT_MODEL`, in front of the rule gate); `off` measures the rule gate alone |
 
 To score against a fixed copy of your data (for example one taken before an
 index-format change), put the copy in `eval/snapshots/<name>/` and set
-`NOTCHBRAIN_EVAL_DATA_DIR` to that directory.
+`MACBRAIN_EVAL_DATA_DIR` to that directory.
 
 ### Measure the index the user gets after relaunch: `make eval-prepared`
 
@@ -214,12 +214,12 @@ search at all. `make eval-prepared` first brings the copy to the format the
 current build produces, then asks the questions:
 
 ```sh
-make eval-prepared NOTCHBRAIN_EVAL_DATA_DIR="$PWD/eval/snapshots/<name>"
+make eval-prepared MACBRAIN_EVAL_DATA_DIR="$PWD/eval/snapshots/<name>"
 ```
 
-It sets `NOTCHBRAIN_EVAL_PREPARE=rechunk,embed` and
-`NOTCHBRAIN_EVAL_PREPARED_CACHE=1` (override either on the command line, e.g.
-`make eval-prepared NOTCHBRAIN_EVAL_PREPARE=rechunk`). The steps only ever run
+It sets `MACBRAIN_EVAL_PREPARE=rechunk,embed` and
+`MACBRAIN_EVAL_PREPARED_CACHE=1` (override either on the command line, e.g.
+`make eval-prepared MACBRAIN_EVAL_PREPARE=rechunk`). The steps only ever run
 on the temporary copy; the data directory is never written to.
 
 - `rechunk`: every source the app re-syncs after an upgrade — it holds
@@ -232,12 +232,12 @@ on the temporary copy; the data directory is never written to.
 - `embed`: runs the app's embedding backfill (the same batches, retries and
   set-aside rules as the app, current index identifier, Ollama at
   `127.0.0.1`) until every live chunk has a vector, the budget
-  (`NOTCHBRAIN_EVAL_PREPARE_BUDGET_MIN`, default 30 minutes) runs out, or the
+  (`MACBRAIN_EVAL_PREPARE_BUDGET_MIN`, default 30 minutes) runs out, or the
   backfill stops making progress (`stalled`), or no vector exists under the
   current index identifier while vectors exist under another one
   (`identifierMismatch`, e.g. the model returned an unexpected output size;
   both identifiers are logged). It needs the embedding model installed
-  (`NOTCHBRAIN_LIVE_EMBEDDING_MODEL`); otherwise the eval skips. Progress is
+  (`MACBRAIN_LIVE_EMBEDDING_MODEL`); otherwise the eval skips. Progress is
   printed as counts every 30 seconds, and the final coverage per connector
   kind is printed and written to the results.
 
@@ -264,7 +264,7 @@ results mark them:
   so does the test log.
 
 The kinds come from a short explicit table (`EvalConnectorRebuild.kinds` in
-`Tests/NotchBrainTests/EvalPreparation.swift`). Any connector that is not
+`Tests/MacBrainTests/EvalPreparation.swift`). Any connector that is not
 file-backed and changes how it builds documents belongs in it. Mail and
 Messages can only be measured as the user gets them on a data directory the
 new build has synced: snapshot `Application Support/MacBrain` after the new
@@ -309,16 +309,16 @@ directory. A snapshot next to its prepared copies (`eval/snapshots/<name>`
 with the default `eval/snapshots`) is the intended layout. Like the snapshot, the cache is your personal
 data: it is gitignored and readable by you only; delete the
 `*-prepared-*` directories whenever you like. When comparing commits from
-several worktrees, point `NOTCHBRAIN_EVAL_PREPARED_CACHE_DIR` at one shared
+several worktrees, point `MACBRAIN_EVAL_PREPARED_CACHE_DIR` at one shared
 directory so commits with the same index format reuse one prepared copy.
 
 To score an older commit, check it out in a worktree and point it at this
 checkout's questions and results:
 
 ```sh
-NOTCHBRAIN_EVAL_QUESTIONS="$PWD/eval/questions.local.json" \
-NOTCHBRAIN_EVAL_RESULTS_DIR="$PWD/eval/results" \
-make -C ../notchbrain-baseline eval
+MACBRAIN_EVAL_QUESTIONS="$PWD/eval/questions.local.json" \
+MACBRAIN_EVAL_RESULTS_DIR="$PWD/eval/results" \
+make -C ../macbrain-baseline eval
 ```
 
 ### What the pipeline under test does

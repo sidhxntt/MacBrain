@@ -1,15 +1,15 @@
-# NotchBrain: a beginner’s guide
+# MacBrain: a beginner’s guide
 
-NotchBrain is a local-first macOS memory and work assistant. It opens from a system-level sidebar, searches a user-approved local knowledge library, and uses a local model to answer with citations. Its promise is simple: **your Mac remembers; ask from the sidebar.**
+MacBrain is a local-first macOS memory and work assistant. It opens from a system-level sidebar, searches a user-approved local knowledge library, and uses a local model to answer with citations. Its promise is simple: **your Mac remembers; ask from the sidebar.**
 
 ## The problem it addresses
 
 Useful work context lives across repositories, files, PDFs, Apple data, browser profiles, and fragments such as copied terminal output. Finding an answer often means remembering which application owns the fact, locating it with the right words, and then judging whether the result is current.
 
-NotchBrain makes that retrieval path explicit:
+MacBrain makes that retrieval path explicit:
 
 1. The user opens the sidebar and may attach temporary context: selected text, the clipboard, the active app, or a repository.
-2. `LocalQueryPlanner` routes the question as a restricted request, a greeting or thanks, a live Mac question, a question about what NotchBrain can access, a typed source query (dates, people, status, counts), or a knowledge question. Restricted, live Mac, access and typed answers need no model.
+2. `LocalQueryPlanner` routes the question as a restricted request, a greeting or thanks, a live Mac question, a question about what MacBrain can access, a typed source query (dates, people, status, counts), or a knowledge question. Restricted, live Mac, access and typed answers need no model.
 3. A knowledge question searches only connected, locally committed sources. Keyword (BM25F) and meaning (vector) search run together and are fused.
 4. An intent check labels the question personal or general, and a relevance gate decides which evidence may be used. A personal question with nothing found gets a fixed "not found" reply, not a guess.
 5. Local Ollama streams an answer from a bounded evidence set. A citation support check tests each cited sentence; after one failed retry the app shows the excerpts instead. If the model is not running, the app shows the matching excerpts directly.
@@ -56,4 +56,4 @@ Answer accuracy is measured on the user's own data with `make eval` (see [Develo
 
 Known gaps, each with its status in [Architecture](architecture.md): no reranker, no defence or tests for instructions hidden in indexed content, greetings still load the model, and no CI or release gate (evals are run by hand). Actual macOS permissions, local model availability, browser storage formats, and multi-display behavior still need machine-specific acceptance evidence.
 
-Email/calendar/reminder writes, any tool or action layer (designed in `docs/todos/agentic-action-layer.md`, not built), continuous screen or clipboard collection, bundled MLX/`llama.cpp` inference, and autonomous coding actions are planned directions, not current guarantees. The [roadmap](roadmap.md) and individual [phase narratives](index.md#how-notchbrain-was-built) make those distinctions explicit.
+Email/calendar/reminder writes, any tool or action layer (designed in `docs/todos/agentic-action-layer.md`, not built), continuous screen or clipboard collection, bundled MLX/`llama.cpp` inference, and autonomous coding actions are planned directions, not current guarantees. The [roadmap](roadmap.md) and individual [phase narratives](index.md#how-macbrain-was-built) make those distinctions explicit.

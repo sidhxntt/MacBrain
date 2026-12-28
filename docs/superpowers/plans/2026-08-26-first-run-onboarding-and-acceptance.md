@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Give a newly installed NotchBrain user a truthful local-first setup flow, connect sources directly into immediate verified sync, and prove the entire installed-app journey rather than only seeded retrieval components.
+**Goal:** Give a newly installed MacBrain user a truthful local-first setup flow, connect sources directly into immediate verified sync, and prove the entire installed-app journey rather than only seeded retrieval components.
 
 **Architecture:** A small `OnboardingStore` owns first-run state and preferences; SwiftUI renders four focused steps and reuses the existing Ollama/source-management boundaries. The workspace presents onboarding from state, Settings can reopen it, and acceptance uses isolated application data plus real macOS permissions where automation cannot substitute.
 
@@ -13,16 +13,16 @@
 ### Task 1: Add persistent, testable onboarding state
 
 **Files:**
-- Create: `Sources/NotchBrain/Models/OnboardingStep.swift`
-- Create: `Sources/NotchBrain/Stores/OnboardingStore.swift`
-- Create: `Tests/NotchBrainTests/OnboardingStoreTests.swift`
+- Create: `Sources/MacBrain/Models/OnboardingStep.swift`
+- Create: `Sources/MacBrain/Stores/OnboardingStore.swift`
+- Create: `Tests/MacBrainTests/OnboardingStoreTests.swift`
 
 - [x] **Step 1: Write failing state-transition tests**
 
 ```swift
 import Foundation
 import Testing
-@testable import NotchBrain
+@testable import MacBrain
 
 @MainActor
 struct OnboardingStoreTests {
@@ -117,8 +117,8 @@ Run the Step 2 command. Expected: fresh, completion, relaunch, navigation, and r
 ### Task 2: Define truthful onboarding presentation data
 
 **Files:**
-- Create: `Sources/NotchBrain/Models/OnboardingPresentation.swift`
-- Create: `Tests/NotchBrainTests/OnboardingPresentationTests.swift`
+- Create: `Sources/MacBrain/Models/OnboardingPresentation.swift`
+- Create: `Tests/MacBrainTests/OnboardingPresentationTests.swift`
 
 - [x] **Step 1: Write failing copy/capability tests**
 
@@ -141,11 +141,11 @@ Run the Step 2 command. Expected: content, privacy, state grouping, and example-
 ### Task 3: Build the native four-step SwiftUI flow
 
 **Files:**
-- Create: `Sources/NotchBrain/Views/NotchBrainOnboardingView.swift`
-- Create: `Sources/NotchBrain/Views/OnboardingIntroductionView.swift`
-- Create: `Sources/NotchBrain/Views/OnboardingSourcesView.swift`
-- Create: `Sources/NotchBrain/Views/OnboardingReadyView.swift`
-- Modify: `Sources/NotchBrain/Views/OllamaSetupView.swift`
+- Create: `Sources/MacBrain/Views/MacBrainOnboardingView.swift`
+- Create: `Sources/MacBrain/Views/OnboardingIntroductionView.swift`
+- Create: `Sources/MacBrain/Views/OnboardingSourcesView.swift`
+- Create: `Sources/MacBrain/Views/OnboardingReadyView.swift`
+- Modify: `Sources/MacBrain/Views/OllamaSetupView.swift`
 
 - [x] **Step 1: Add a construction/accessibility smoke test**
 
@@ -159,7 +159,7 @@ Expected: onboarding views are missing from the construction test.
 
 - [x] **Step 3: Implement the four pages**
 
-Use `NavigationStack`, semantic colors/materials already used by NotchBrain, a 4/8-point spacing grid, standard controls, keyboard/default actions, and reduced-motion support.
+Use `NavigationStack`, semantic colors/materials already used by MacBrain, a 4/8-point spacing grid, standard controls, keyboard/default actions, and reduced-motion support.
 
 - Introduction: local-only explanation and explicit consent boundary.
 - Local AI: embed/reuse `OllamaSetupView`; allow continue when unavailable because lexical/structured/system fallback remains usable.
@@ -182,10 +182,10 @@ Expected: tests and macOS build pass without warnings introduced by the new view
 ### Task 4: Present onboarding on first launch and reopen it from Settings
 
 **Files:**
-- Modify: `Sources/NotchBrain/App/AppCoordinator.swift`
-- Modify: `Sources/NotchBrain/Views/NotchBrainWorkspaceView.swift`
-- Modify: `Sources/NotchBrain/Views/NotchBrainPreferencesView.swift`
-- Modify: `Tests/NotchBrainTests/NotchBrainWorkspaceViewTests.swift`
+- Modify: `Sources/MacBrain/App/AppCoordinator.swift`
+- Modify: `Sources/MacBrain/Views/MacBrainWorkspaceView.swift`
+- Modify: `Sources/MacBrain/Views/MacBrainPreferencesView.swift`
+- Modify: `Tests/MacBrainTests/MacBrainWorkspaceViewTests.swift`
 
 - [x] **Step 1: Write failing composition tests**
 
@@ -193,13 +193,13 @@ Construct an `AppCoordinator` with isolated defaults. Assert fresh state is pres
 
 - [x] **Step 2: Run and verify RED**
 
-Run: `swift test --filter 'OnboardingStoreTests|NotchBrainWorkspaceViewTests'`
+Run: `swift test --filter 'OnboardingStoreTests|MacBrainWorkspaceViewTests'`
 
 Expected: coordinator/workspace do not own onboarding state.
 
 - [x] **Step 3: Wire one shared store**
 
-Add `let onboardingStore: OnboardingStore` to `AppCoordinator`. Observe it in `NotchBrainWorkspaceView` and present `NotchBrainOnboardingView` as a non-dismissable-by-accident first-run sheet while still providing explicit limited completion. Add “Run Setup Again” to Settings. Do not recreate `SourceLibraryStore` or `InferenceStore`; onboarding receives the shared instances so connection starts the normal immediate sync path.
+Add `let onboardingStore: OnboardingStore` to `AppCoordinator`. Observe it in `MacBrainWorkspaceView` and present `MacBrainOnboardingView` as a non-dismissable-by-accident first-run sheet while still providing explicit limited completion. Add “Run Setup Again” to Settings. Do not recreate `SourceLibraryStore` or `InferenceStore`; onboarding receives the shared instances so connection starts the normal immediate sync path.
 
 - [x] **Step 4: Run and verify GREEN**
 
@@ -208,9 +208,9 @@ Run the Step 2 command. Expected: composition and persistence tests pass.
 ### Task 5: Add fresh-install end-to-end acceptance harnesses
 
 **Files:**
-- Create: `Tests/NotchBrainTests/FreshInstallConnectorE2ETests.swift`
-- Create: `Tests/NotchBrainTests/FreshInstallSystemE2ETests.swift`
-- Modify: `Tests/NotchBrainTests/ConnectorAdversarialE2ETests.swift`
+- Create: `Tests/MacBrainTests/FreshInstallConnectorE2ETests.swift`
+- Create: `Tests/MacBrainTests/FreshInstallSystemE2ETests.swift`
+- Modify: `Tests/MacBrainTests/ConnectorAdversarialE2ETests.swift`
 
 - [x] **Step 1: Write an isolated app-dependency fixture**
 
@@ -259,8 +259,8 @@ Expected: every journey terminates with zero stale, unauthorized, cross-source, 
 Run:
 
 ```sh
-env CLANG_MODULE_CACHE_PATH=/tmp/notchbrain-clang-module-cache \
-  SWIFTPM_CACHE_PATH=/tmp/notchbrain-swiftpm-cache \
+env CLANG_MODULE_CACHE_PATH=/tmp/macbrain-clang-module-cache \
+  SWIFTPM_CACHE_PATH=/tmp/macbrain-swiftpm-cache \
   swift test
 ```
 
@@ -292,9 +292,9 @@ Expected: app builds and launches without blocking or stealing unintended focus.
 Run:
 
 ```sh
-env NOTCHBRAIN_LIVE_OLLAMA=1 \
-  CLANG_MODULE_CACHE_PATH=/tmp/notchbrain-clang-module-cache \
-  SWIFTPM_CACHE_PATH=/tmp/notchbrain-swiftpm-cache \
+env MACBRAIN_LIVE_OLLAMA=1 \
+  CLANG_MODULE_CACHE_PATH=/tmp/macbrain-clang-module-cache \
+  SWIFTPM_CACHE_PATH=/tmp/macbrain-swiftpm-cache \
   swift test --filter OllamaLiveIntegrationTests
 ```
 

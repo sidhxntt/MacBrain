@@ -4,7 +4,7 @@
 
 ## Goal
 
-Make the installed NotchBrain experience reliable from first launch: the user connects a source once, NotchBrain immediately performs an initial sync without requiring the user to edit source content, marks the source ready only after the same local index used by chat is verified, refreshes connected sources every five minutes without blocking the UI, answers naturally worded questions about authorized sources, and answers read-only questions about the current Mac.
+Make the installed MacBrain experience reliable from first launch: the user connects a source once, MacBrain immediately performs an initial sync without requiring the user to edit source content, marks the source ready only after the same local index used by chat is verified, refreshes connected sources every five minutes without blocking the UI, answers naturally worded questions about authorized sources, and answers read-only questions about the current Mac.
 
 ## Scope and product contract
 
@@ -16,12 +16,12 @@ The product contract is:
 2. Connecting starts the initial sync immediately after authorization. No source edit, marker insertion, or second manual sync is required.
 3. Source content becomes searchable as soon as its durable lexical index is committed. Embeddings enrich retrieval later and never block initial searchability.
 4. “Ready” means authorization succeeded, the initial scan completed, and SQLite document/chunk/FTS state was verified. A connected empty source is a valid, explicitly empty ready state.
-5. While NotchBrain is open, due sources refresh every 300 seconds. Independent sources run concurrently with bounded parallelism, per-source duplicate suppression, cancellation, and failure isolation.
+5. While MacBrain is open, due sources refresh every 300 seconds. Independent sources run concurrently with bounded parallelism, per-source duplicate suppression, cancellation, and failure isolation.
 6. The last verified index remains queryable during a background refresh. A failed refresh does not destroy previously verified authorized data.
 7. Paused sources retain their verified index but do not refresh. Authorization-revoked and deleted sources are never queryable.
 8. Natural questions do not need a fixed prefix such as “search my notes.” Explicit source wording narrows the search; it does not determine whether search is attempted.
 9. Counts, newest/oldest records, and date-ordered connector questions use structured SQLite queries. Factual content questions use lexical retrieval first and optional semantic/graph enrichment.
-10. Read-only system questions use a freshly sampled Mac snapshot. NotchBrain does not quit apps, modify settings, delete data, or otherwise control the Mac in this scope.
+10. Read-only system questions use a freshly sampled Mac snapshot. MacBrain does not quit apps, modify settings, delete data, or otherwise control the Mac in this scope.
 11. The app can recover from interrupted syncs, a missing index, legacy JSON/SQLite disagreement, and application restart without asking the user to modify source content.
 12. Removed sources, denied permissions, privacy-restricted requests, and stale cache entries cannot expose source content.
 
@@ -48,7 +48,7 @@ Use an incremental Clean Architecture boundary for connector and query behavior 
 - **Application services:** initial-sync use case, refresh scheduler, startup reconciliation, local query planner, connector query executor, and system query executor.
 - **Data adapters:** existing macOS connectors and a SQLite-backed local source repository.
 - **Presentation:** `SourceLibraryStore`, onboarding state, Source Manager, and chat streaming render domain state but do not decide persistence or retrieval rules.
-- **Composition root:** `AppCoordinator` constructs one migrated `NotchBrainDatabase`, one repository, one sync engine, one scheduler, and one query service shared by source management and chat.
+- **Composition root:** `AppCoordinator` constructs one migrated `MacBrainDatabase`, one repository, one sync engine, one scheduler, and one query service shared by source management and chat.
 
 This is a focused migration rather than a full rewrite. Existing connector adapters, chunking, citations, Ollama provider, chat UI, and source UI remain in place unless their boundary must change for correctness.
 
@@ -191,7 +191,7 @@ Expand the current live-system boundary into a `SystemQueryService` that samples
 
 Direct factual questions receive deterministic answers from the sampled values. Broader questions such as “Explain my Mac specifications” receive a structured, freshly sampled system context for local-model synthesis. General educational questions about macOS remain normal model questions. Every dynamic query bypasses the response cache.
 
-“Maximum specification” is interpreted as the maximum or installed capacity the operating system can truthfully report for the requested component. NotchBrain must say when macOS does not expose a supported maximum rather than inventing a product limit.
+“Maximum specification” is interpreted as the maximum or installed capacity the operating system can truthfully report for the requested component. MacBrain must say when macOS does not expose a supported maximum rather than inventing a product limit.
 
 ## First-run onboarding and source UI
 
@@ -199,7 +199,7 @@ Add a first-run onboarding sheet before the normal workspace becomes the primary
 
 The onboarding has four focused steps:
 
-1. **What NotchBrain is:** a local assistant that searches only sources the user chooses; source content and local inference remain on the Mac.
+1. **What MacBrain is:** a local assistant that searches only sources the user chooses; source content and local inference remain on the Mac.
 2. **Local AI readiness:** show Ollama/model status and reuse the existing setup surface.
 3. **Connect sources:** reuse connector descriptions and connection actions, explain each macOS permission before invoking it, allow individual connection, and show initial-sync/index progress without displaying private content.
 4. **Ready to ask:** show which sources are verified searchable, which are empty/optional/need permission, the five-minute refresh promise, and example connector/system questions based only on actually available capabilities.
@@ -244,7 +244,7 @@ Required deterministic coverage:
 
 Required runtime acceptance on a clean or isolated app-data directory:
 
-1. Launch NotchBrain and complete/skip onboarding without a hang.
+1. Launch MacBrain and complete/skip onboarding without a hang.
 2. Connect at least one real Apple connector without editing its source data.
 3. Observe immediate sync and verified ready/empty-ready state.
 4. Ask a content question and a count question using natural wording.

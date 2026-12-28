@@ -7,7 +7,7 @@ Date: 2026-08-26
 | Requirement | Authoritative current evidence | Result |
 |---|---|---|
 | Fresh install starts without connected sources | `FreshInstallConnectorE2ETests.connectSyncAskAndRestartRequiresNoSourceEdit` begins from an empty temporary SQLite repository. | Pass (deterministic) |
-| First-run onboarding explains local processing and explicit connector consent | `OnboardingPresentationTests`, `OnboardingStoreTests`, and `NotchBrainWorkspaceViewTests` cover page copy, persisted completion, limited completion, shared app state, first presentation, and reopening from Settings. | Pass (deterministic) |
+| First-run onboarding explains local processing and explicit connector consent | `OnboardingPresentationTests`, `OnboardingStoreTests`, and `MacBrainWorkspaceViewTests` cover page copy, persisted completion, limited completion, shared app state, first presentation, and reopening from Settings. | Pass (deterministic) |
 | Connecting starts an immediate sync without editing source data | `FreshInstallConnectorE2ETests.connectSyncAskAndRestartRequiresNoSourceEdit` verifies a pre-existing note, zero connector mutations, immediate sync, searchable health, answer, count, and restart. | Pass (deterministic) |
 | Normal connection drains optional enrichment without blocking lexical readiness | `SourceLibraryStoreInitialSyncTests.addAndSyncDrainsQueuedEnrichmentAfterTheVerifiedCommit` verifies completed embedding and graph jobs after the committed lexical generation. | Pass (deterministic) |
 | Ready means authorization, scan, atomic index commit, and verification succeeded | `ConnectorLifecycleTests.connectBecomesReadyOnlyAfterSearchableCommit`, `SourceIndexCommitTests`, and `ConnectorIndexHealthTests`. | Pass (deterministic) |
@@ -51,4 +51,4 @@ Date: 2026-08-26
 
 ## Manual boundary
 
-`question-to-ask.md` contains only manual prompts. The remaining real-world pass must use connectors the user explicitly chooses. It must not require creating or modifying a note merely to make NotchBrain recognize an already connected source. Interactive permission behavior and answers against personal content must be recorded as manual evidence, not inferred from synthetic tests.
+`question-to-ask.md` contains only manual prompts. The remaining real-world pass must use connectors the user explicitly chooses. It must not require creating or modifying a note merely to make MacBrain recognize an already connected source. Interactive permission behavior and answers against personal content must be recorded as manual evidence, not inferred from synthetic tests.

@@ -2,7 +2,7 @@
 
 ## Goal
 
-Redesign the complete Notch Brain sidebar around Apple's Liquid Glass visual system while retaining support for the current macOS 14 deployment target. macOS 26 and later use native Liquid Glass APIs; macOS 14 through 25 use adaptive system materials with matching layout and interaction behavior.
+Redesign the complete MacBrain sidebar around Apple's Liquid Glass visual system while retaining support for the current macOS 14 deployment target. macOS 26 and later use native Liquid Glass APIs; macOS 14 through 25 use adaptive system materials with matching layout and interaction behavior.
 
 ## Compatibility strategy
 
@@ -24,7 +24,7 @@ No runtime path uses Cloud services, network access, or third-party UI framework
 
 ### Header
 
-- Keep the Notch Brain identity, presentation toggle, and close action.
+- Keep the MacBrain identity, presentation toggle, and close action.
 - Use native semantic foreground styles and compact icon-only controls with complete accessibility labels.
 - Avoid a separately painted opaque header; rely on the shell material and a subtle separator.
 

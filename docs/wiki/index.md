@@ -1,6 +1,6 @@
-# NotchBrain documentation
+# MacBrain documentation
 
-NotchBrain is a native, local-first macOS knowledge assistant. It puts an edge-attached sidebar beside the work already on a Mac and searches only sources a user has explicitly connected. Questions about those sources get cited answers from local evidence. General questions are answered by the same local model without local records. The model runs in Ollama on the same Mac; there is no hosted model. Today NotchBrain answers questions. It does not take actions in other apps.
+MacBrain is a native, local-first macOS knowledge assistant. It puts an edge-attached sidebar beside the work already on a Mac and searches only sources a user has explicitly connected. Questions about those sources get cited answers from local evidence. General questions are answered by the same local model without local records. The model runs in Ollama on the same Mac; there is no hosted model. Today MacBrain answers questions. It does not take actions in other apps.
 
 This documentation is candid about delivery state:
 
@@ -32,7 +32,7 @@ The [architecture page](architecture.md) uses its own per-layer status words (Do
 10. [Roadmap and delivery status](roadmap.md) — what is delivered, what is hardening work, and what is only planned.
 11. [Conclusion](conclusion.md) — the product’s core architectural commitments and current evidence boundary.
 
-## How NotchBrain was built
+## How MacBrain was built
 
 The build sequence separates native-shell risk, local-data correctness, and model behavior so a polished chat surface never hides an unsafe knowledge pipeline. The phase pages are history. They describe each phase as it was built.
 

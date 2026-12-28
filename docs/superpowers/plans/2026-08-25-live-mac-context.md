@@ -13,9 +13,9 @@
 ### Task 1: Typed live snapshot
 
 **Files:**
-- Create: `Sources/NotchBrain/Models/LiveMacSnapshot.swift`
-- Create: `Sources/NotchBrain/Services/LiveMacContextProvider.swift`
-- Test: `Tests/NotchBrainTests/LiveMacContextTests.swift`
+- Create: `Sources/MacBrain/Models/LiveMacSnapshot.swift`
+- Create: `Sources/MacBrain/Services/LiveMacContextProvider.swift`
+- Test: `Tests/MacBrainTests/LiveMacContextTests.swift`
 
 - [ ] **Step 1: Write failing tests** for a snapshot containing memory, storage, uptime, CPU load, active app names, and network interface names.
 - [ ] **Step 2: Run** `swift test --filter LiveMacContextTests` and confirm symbols are missing.
@@ -25,10 +25,10 @@
 ### Task 2: Live-query routing
 
 **Files:**
-- Create: `Sources/NotchBrain/Services/LiveMacQueryRouter.swift`
-- Modify: `Sources/NotchBrain/Services/StreamingChatResponder.swift`
-- Test: `Tests/NotchBrainTests/LiveMacQueryRouterTests.swift`
-- Test: `Tests/NotchBrainTests/StreamingChatResponderTests.swift`
+- Create: `Sources/MacBrain/Services/LiveMacQueryRouter.swift`
+- Modify: `Sources/MacBrain/Services/StreamingChatResponder.swift`
+- Test: `Tests/MacBrainTests/LiveMacQueryRouterTests.swift`
+- Test: `Tests/MacBrainTests/StreamingChatResponderTests.swift`
 
 - [ ] **Step 1: Write failing tests** for memory, CPU, storage, network, active-app, uptime, and combined overview queries.
 - [ ] **Step 2: Run** focused tests and confirm router is absent.
@@ -38,8 +38,8 @@
 ### Task 3: Bounded inference fallback
 
 **Files:**
-- Modify: `Sources/NotchBrain/Services/OllamaClient.swift`
-- Test: `Tests/NotchBrainTests/OllamaClientTests.swift`
+- Modify: `Sources/MacBrain/Services/OllamaClient.swift`
+- Test: `Tests/MacBrainTests/OllamaClientTests.swift`
 
 - [ ] **Step 1: Write a failing test** for no-first-token timeout.
 - [ ] **Step 2: Run** `swift test --filter OllamaClientTests` and confirm timeout is missing.
@@ -49,10 +49,10 @@
 ### Task 4: Verification and delivery
 
 **Files:**
-- Verify: `Tests/NotchBrainTests/*`
+- Verify: `Tests/MacBrainTests/*`
 - Build: `script/build_and_run.sh --bundle`
 
 - [ ] **Step 1: Run** full `swift test --disable-sandbox`.
 - [ ] **Step 2: Run** opt-in local Ollama tests.
-- [ ] **Step 3: Build** `dist/NotchBrain.app` without launch.
+- [ ] **Step 3: Build** `dist/MacBrain.app` without launch.
 - [ ] **Step 4: Commit and push** the verified Phase 4 changes.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Index diagnostics for the NotchBrain database (answer-accuracy handoff, step 4a).
+# Index diagnostics for the MacBrain database (answer-accuracy handoff, step 4a).
 #
 # Prints aggregate counts only: live chunks against stored embeddings, embeddings
 # per index identifier, indexing jobs by kind and state, and the same per source.
@@ -72,7 +72,7 @@ if [ -e "$DB-wal" ] && [ -e "$DB-shm" ]; then
 elif [ -s "$DB-wal" ]; then
     echo "error: a write-ahead log is present without its shared-memory file: $DB" >&2
     echo "Reading it would create files beside the database, which this script never does." >&2
-    echo "Launch NotchBrain, or launch it and quit it, then run this again." >&2
+    echo "Launch MacBrain, or launch it and quit it, then run this again." >&2
     exit 1
 else
     OPEN_ARGS=(-readonly "file:${URI_PATH}?mode=ro&immutable=1")
@@ -93,7 +93,7 @@ scalar() {
 }
 
 if [ "$(scalar "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('chunks', 'embeddings', 'indexing_jobs', 'sources', 'documents');")" != "5" ]; then
-    echo "error: this does not look like a NotchBrain database (index tables are missing)" >&2
+    echo "error: this does not look like a MacBrain database (index tables are missing)" >&2
     exit 1
 fi
 
@@ -113,7 +113,7 @@ esac
 # this way so SQLite never has to load a document's text to test the flag.
 LIVE="c.is_deleted = 0 AND c.document_id NOT IN (SELECT id FROM documents WHERE is_deleted != 0)"
 
-echo "NotchBrain index diagnostics (counts only)"
+echo "MacBrain index diagnostics (counts only)"
 echo "open mode:                $OPEN_MODE"
 echo "schema version:           $(scalar "PRAGMA user_version;")"
 echo "current index identifier: $IDENTIFIER"

@@ -12,7 +12,7 @@ to its originating local source.
 
 ## Local Ollama versus hosted model APIs
 
-NotchBrain uses local Ollama as its default inference path because its central
+MacBrain uses local Ollama as its default inference path because its central
 promise is private, local knowledge retrieval. Source excerpts, memories,
 temporary context, and prompts remain on the Mac by default; frequent
 embedding, indexing, and query work does not incur a per-request API cost; and
@@ -25,20 +25,20 @@ privacy-first default, while a future Claude or OpenAI provider can be an
 explicit opt-in for users who want stronger answers and consent to sending the
 selected prompt and evidence to that provider.
 
-## How an Apple Note becomes a cited NotchBrain answer
+## How an Apple Note becomes a cited MacBrain answer
 
 Connecting Apple Notes does **not** send every note to Ollama. It gives
-NotchBrain permission to build a private, searchable library on the Mac. When a
-user asks a question, NotchBrain finds a small number of useful excerpts and
+MacBrain permission to build a private, searchable library on the Mac. When a
+user asks a question, MacBrain finds a small number of useful excerpts and
 sends only those excerpts, together with the question, to Ollama.
 
 ```mermaid
 flowchart TD
     A[User connects Apple Notes] --> B[macOS asks for permission]
     B -->|Allowed| C[Apple Notes connector reads the notes]
-    B -->|Denied| X[NotchBrain shows a recovery message<br/>and does not read Notes]
+    B -->|Denied| X[MacBrain shows a recovery message<br/>and does not read Notes]
 
-    C --> D[NotchBrain saves useful note details<br/>title, ISO 8601 date, note ID, and text]
+    C --> D[MacBrain saves useful note details<br/>title, ISO 8601 date, note ID, and text]
     D --> E[Long notes are split at headings,<br/>paragraphs, then sentences]
     E --> F[Keyword index: FTS5 ranked by BM25F<br/>title, body, and metadata weighted]
     E --> G[Vector index: local embeddings<br/>find similar meanings]
@@ -58,7 +58,7 @@ flowchart TD
     L --> M[Bounded prompt<br/>today's date + question + excerpts]
     M --> N[Local Ollama model]
     N --> V[Citation check: the numbers, dates,<br/>and names of each cited sentence<br/>must appear in its excerpt]
-    V --> O[Answer in NotchBrain]
+    V --> O[Answer in MacBrain]
     T --> O
     L --> P[Source card and citation<br/>open the original Apple Note]
     O --> P
@@ -83,7 +83,7 @@ read from Mail's local store; Messages provides one document per conversation
 and day; browser data provides a page title, URL, and visit time. Each
 connector therefore needs its own permission, parser, stable identity, refresh
 strategy, and way to open the original source. Once its data has been
-normalized into NotchBrain’s common local document format, the indexing,
+normalized into MacBrain’s common local document format, the indexing,
 retrieval, RAG, and citation flow is the same.
 
 Questions that ask for a date range, a person, or a status ("meetings next
@@ -95,28 +95,28 @@ is searched like any other.
 ### Step 1: Connect Notes deliberately
 
 The user chooses the Apple Notes connector. macOS controls whether the app
-receives the required permission. If permission is denied, NotchBrain reports
+receives the required permission. If permission is denied, MacBrain reports
 that Notes are unavailable and continues to work with other connected sources.
 
 ### Step 2: Index the notes
 
-**Indexing** means preparing notes for fast local search. NotchBrain saves a
+**Indexing** means preparing notes for fast local search. MacBrain saves a
 consistent local record for each permitted note: its title, text, date
 (normalized to ISO 8601 with a time-zone offset), stable identity, and enough
 location information to open the original later. It then divides long notes
 into smaller chunks, so a question about one paragraph does not require putting
 a whole long note into a model prompt.
 
-Chunking happens **before** NotchBrain builds the keyword and vector indexes. It
+Chunking happens **before** MacBrain builds the keyword and vector indexes. It
 operates on the note’s searchable text/content; title, date, note ID, and
 source location are retained as metadata so a retrieved chunk can still be
 identified and cited. The chunker (version 2) splits on structure: headings
 first, then blank-line paragraphs, then sentences, up to 1,200 characters per
 chunk, with overlap only when one paragraph has to be cut. When the chunker
-version changes, NotchBrain re-chunks every affected source on its next sync
+version changes, MacBrain re-chunks every affected source on its next sync
 by itself; nobody has to delete the index.
 
-NotchBrain builds two complementary local search aids from those chunks:
+MacBrain builds two complementary local search aids from those chunks:
 
 - **Keyword index (SQLite FTS5):** finds exact words, names, IDs, paths, and
   quoted phrases, such as `Aurora` or `AUR-LOCAL-042`. Each chunk is indexed in
@@ -128,14 +128,14 @@ NotchBrain builds two complementary local search aids from those chunks:
 - **Vector index (embeddings):** finds similar meaning. Each chunk is embedded
   with a one-line header (title, date, and source kind) and the model's
   document prefix (`search_document:` for `nomic-embed-text`). For
-  `nomic-embed-text`, NotchBrain keeps the first 256 of its 768 dimensions
+  `nomic-embed-text`, MacBrain keeps the first 256 of its 768 dimensions
   (Matryoshka truncation), stored as normalized Float32 and held in memory as
   16-bit floats under a 512 MB cap. Embedding runs in batches of 32 with
   retries and backoff, so a busy or restarting Ollama no longer leaves most of
   the index without vectors; each source shows its embedding coverage.
 
 The vector index is not a separate cloud database. It is local data used with
-NotchBrain’s SQLite-backed knowledge library. Changing the embedding model,
+MacBrain’s SQLite-backed knowledge library. Changing the embedding model,
 prefixes, dimensions, header, or storage format changes the index identifier,
 and every chunk is re-embedded in the background.
 
@@ -151,7 +151,7 @@ RAG has three connected parts:
 - **Augmentation:** include the selected chunks in the prompt.
 - **Generation:** Ollama writes the answer using that evidence.
 
-For “What is in my note about Aurora?”, NotchBrain searches both indexes at
+For “What is in my note about Aurora?”, MacBrain searches both indexes at
 once. Keyword search finds direct mentions of Aurora; vector search finds
 passages with related meaning. This combination is **hybrid retrieval**. The
 two ranked lists are merged by reciprocal rank fusion (each candidate scores
@@ -159,7 +159,7 @@ two ranked lists are merged by reciprocal rank fusion (each candidate scores
 are on unrelated scales; the raw scores travel with each candidate for the
 next step.
 
-Before any local excerpt reaches the model, NotchBrain decides whether the
+Before any local excerpt reaches the model, MacBrain decides whether the
 question is about the user's own data at all. The **intent check** sends the
 question (and the previous question, for a follow-up) to the selected local
 chat model and asks for one word, PERSONAL or GENERAL. No note, title, or
@@ -170,7 +170,7 @@ label then steers the gate:
 
 - **Personal:** evidence is accepted by the keyword rules for personal
   questions, by meaning (top cosine at least 0.60), or by a tie to the user's
-  record. If nothing passes, NotchBrain replies that it could not find the
+  record. If nothing passes, MacBrain replies that it could not find the
   answer in the connected sources instead of answering from general
   knowledge.
 - **General:** only evidence tied to the user's own record (an identifier, the
@@ -178,7 +178,7 @@ label then steers the gate:
   question such as "What is Kubernetes?" is answered from general knowledge
   even when a local note about Kubernetes exists.
 
-NotchBrain removes duplicates and near-duplicate passages (such as quoted
+MacBrain removes duplicates and near-duplicate passages (such as quoted
 mail threads), keeps at most two chunks per document, passes chunks whole, and
 fits everything into an 8,192-token context with 1,024 tokens reserved for the
 answer. Sending every note would be slow, use too much memory, and make it
@@ -189,7 +189,7 @@ A follow-up ("and when is it due?") runs a fresh search for the earlier
 question plus the new one, and may carry over at most two chunks the previous
 answer cited. The model's own earlier answer is never used as evidence.
 
-NotchBrain does not feed the complete index to the model. It sends only the
+MacBrain does not feed the complete index to the model. It sends only the
 small, relevant, sorted evidence set for the user’s current question, plus
 today's local date, weekday, and time, so "tomorrow" and "next week" mean the
 right days.
@@ -207,15 +207,15 @@ Evidence from an authorized local note:
 ```
 
 Ollama receives this small relevant package—not the entire Apple Notes library.
-NotchBrain attaches a citation/source card so the user can inspect the original
+MacBrain attaches a citation/source card so the user can inspect the original
 note. The model is asked to acknowledge missing or conflicting evidence rather
 than present a guess as fact. When the excerpts do not hold the answer, the
-model replies with a fixed signal and NotchBrain shows a not-found sentence
+model replies with a fixed signal and MacBrain shows a not-found sentence
 with the closest matches instead of an invented answer.
 
 ### Step 4: Check the answer before showing it
 
-A citation proves only that an excerpt exists. NotchBrain also checks
+A citation proves only that an excerpt exists. MacBrain also checks
 (`CitationSupportCheck`) that the source block a sentence cites supports it:
 every web address or file name, email address, date with a day number (in any
 format; one without a year matches the same day in any year), identifier
@@ -226,13 +226,13 @@ normalization, in the block or blocks it cites, as the model was shown them
 and common words are not taken as names. A sentence that cites an ID no block
 has (`[Q3]`, `[S9]` when there are six blocks) fails too. If a cited answer
 fails, the model is asked once more with an instruction naming the
-unsupported claims and unknown IDs; if the second answer fails too, NotchBrain
+unsupported claims and unknown IDs; if the second answer fails too, MacBrain
 shows the evidence excerpts instead. An answer that cites nothing gets no
 retry: the excerpts are shown. Every earlier answer in the conversation is
 sent back to the model with its citation markers removed, so it cannot copy
 an old ID that now names a different block.
 
-When a question about the user's own data has no accepted evidence, NotchBrain
+When a question about the user's own data has no accepted evidence, MacBrain
 replies with a fixed sentence without calling the model: a question limited
 to named or selected sources names them ("I couldn't find matching material
 in Apple Notes.", up to three names), and any other lookup in the user's own

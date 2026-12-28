@@ -13,11 +13,11 @@
 ### Task 1: Citation-ready document chunks
 
 **Files:**
-- Create: `Sources/NotchBrain/Services/DocumentChunker.swift`
-- Modify: `Sources/NotchBrain/Models/SourceConnector.swift`
-- Modify: `Sources/NotchBrain/Services/LocalFileIndexer.swift`
-- Modify: `Sources/NotchBrain/Services/NotchBrainDatabase.swift`
-- Test: `Tests/NotchBrainTests/DocumentChunkerTests.swift`
+- Create: `Sources/MacBrain/Services/DocumentChunker.swift`
+- Modify: `Sources/MacBrain/Models/SourceConnector.swift`
+- Modify: `Sources/MacBrain/Services/LocalFileIndexer.swift`
+- Modify: `Sources/MacBrain/Services/MacBrainDatabase.swift`
+- Test: `Tests/MacBrainTests/DocumentChunkerTests.swift`
 
 - [x] Write failing tests proving fixed-size overlap, stable IDs, Markdown line ranges, and PDF page numbers.
 - [ ] Run `swift test --filter DocumentChunkerTests`; confirm failures identify missing chunker behavior.
@@ -29,13 +29,13 @@
 ### Task 2: Fingerprinted source scans and source exclusions
 
 **Files:**
-- Create: `Sources/NotchBrain/Services/FileFingerprint.swift`
-- Modify: `Sources/NotchBrain/Models/SourceConnector.swift`
-- Modify: `Sources/NotchBrain/Services/LocalFileIndexer.swift`
-- Modify: `Sources/NotchBrain/Services/LocalSourceRepository.swift`
-- Modify: `Sources/NotchBrain/Views/SourceManagerView.swift`
-- Test: `Tests/NotchBrainTests/LocalFileIndexerTests.swift`
-- Test: `Tests/NotchBrainTests/LocalSourceRepositoryTests.swift`
+- Create: `Sources/MacBrain/Services/FileFingerprint.swift`
+- Modify: `Sources/MacBrain/Models/SourceConnector.swift`
+- Modify: `Sources/MacBrain/Services/LocalFileIndexer.swift`
+- Modify: `Sources/MacBrain/Services/LocalSourceRepository.swift`
+- Modify: `Sources/MacBrain/Views/SourceManagerView.swift`
+- Test: `Tests/MacBrainTests/LocalFileIndexerTests.swift`
+- Test: `Tests/MacBrainTests/LocalSourceRepositoryTests.swift`
 
 - [ ] Write failing tests proving unchanged path/size/modification fingerprints bypass file reads; changed and deleted paths update the index; supplied exclude paths remove matching descendants.
 - [ ] Run focused tests and verify red state.
@@ -47,11 +47,11 @@
 ### Task 3: Cancellable indexing jobs
 
 **Files:**
-- Create: `Sources/NotchBrain/Models/IndexingJob.swift`
-- Create: `Sources/NotchBrain/Services/IndexingJobCoordinator.swift`
-- Modify: `Sources/NotchBrain/Services/LocalSourceCoordinator.swift`
-- Modify: `Sources/NotchBrain/Services/LocalSourceRepository.swift`
-- Test: `Tests/NotchBrainTests/IndexingJobCoordinatorTests.swift`
+- Create: `Sources/MacBrain/Models/IndexingJob.swift`
+- Create: `Sources/MacBrain/Services/IndexingJobCoordinator.swift`
+- Modify: `Sources/MacBrain/Services/LocalSourceCoordinator.swift`
+- Modify: `Sources/MacBrain/Services/LocalSourceRepository.swift`
+- Test: `Tests/MacBrainTests/IndexingJobCoordinatorTests.swift`
 
 - [ ] Write failing tests proving jobs enqueue only for new/changed chunks, cancel cleanly, survive restart as pending work, and never mutate deleted sources.
 - [ ] Run focused tests and verify red state.
@@ -62,9 +62,9 @@
 ### Task 4: Robust source lifecycle verification
 
 **Files:**
-- Modify: `Tests/NotchBrainTests/SourceConnectorTests.swift`
-- Modify: `Tests/NotchBrainTests/NotchBrainDatabaseTests.swift`
-- Create: `Tests/NotchBrainTests/LocalSourceCoordinatorTests.swift`
+- Modify: `Tests/MacBrainTests/SourceConnectorTests.swift`
+- Modify: `Tests/MacBrainTests/MacBrainDatabaseTests.swift`
+- Create: `Tests/MacBrainTests/LocalSourceCoordinatorTests.swift`
 - Modify: `docs/MVP/05-indexing.md`
 
 - [ ] Write failing integration tests for malformed input, permission denial, duplicate documents, cancellation, stale bookmark handling, restart recovery, deleted files, and moved-file delete/add behavior.

@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Make NotchBrain route general, live-macOS, explicit-local, and implicit-local questions safely, then verify the behavior with a broad deterministic prompt barrage and a bounded live-Ollama soak.
+**Goal:** Make MacBrain route general, live-macOS, explicit-local, and implicit-local questions safely, then verify the behavior with a broad deterministic prompt barrage and a bounded live-Ollama soak.
 
 **Architecture:** A pure `ChatQueryIntentRouter` chooses the response path without touching storage. Explicit local requests use hybrid retrieval; implicit local requests must pass a lexical `EvidenceAcceptancePolicy` before semantic evidence is allowed. Grounded source identifiers are stored on assistant messages so short follow-ups can inherit local intent, while general/casual prompts never query local storage.
 
@@ -13,8 +13,8 @@
 ### Task 1: Deterministic Query Intent Router
 
 **Files:**
-- Create: `Sources/NotchBrain/Services/ChatQueryIntentRouter.swift`
-- Create: `Tests/NotchBrainTests/ChatQueryIntentRouterTests.swift`
+- Create: `Sources/MacBrain/Services/ChatQueryIntentRouter.swift`
+- Create: `Tests/MacBrainTests/ChatQueryIntentRouterTests.swift`
 
 - [ ] **Step 1: Write failing table-driven router tests**
 
@@ -56,12 +56,12 @@ Expected: all router cases pass, with the corpus-size assertion proving at least
 ### Task 2: Absolute Evidence Relevance Gate
 
 **Files:**
-- Create: `Sources/NotchBrain/Services/EvidenceAcceptancePolicy.swift`
-- Create: `Tests/NotchBrainTests/EvidenceAcceptancePolicyTests.swift`
-- Modify: `Sources/NotchBrain/Services/HybridEvidenceRetriever.swift`
-- Modify: `Sources/NotchBrain/Services/LocalSourceRepository.swift`
-- Modify: `Sources/NotchBrain/Services/NotchBrainDatabase.swift`
-- Modify: `Tests/NotchBrainTests/HybridEvidenceRetrieverTests.swift`
+- Create: `Sources/MacBrain/Services/EvidenceAcceptancePolicy.swift`
+- Create: `Tests/MacBrainTests/EvidenceAcceptancePolicyTests.swift`
+- Modify: `Sources/MacBrain/Services/HybridEvidenceRetriever.swift`
+- Modify: `Sources/MacBrain/Services/LocalSourceRepository.swift`
+- Modify: `Sources/MacBrain/Services/MacBrainDatabase.swift`
+- Modify: `Tests/MacBrainTests/HybridEvidenceRetrieverTests.swift`
 
 - [ ] **Step 1: Write failing evidence-policy tests**
 
@@ -86,20 +86,20 @@ Expose a lexical-only search path that uses SQLite FTS5 and never invokes embedd
 
 - [ ] **Step 4: Verify evidence and existing hybrid behavior**
 
-Run: `swift test --filter 'EvidenceAcceptancePolicyTests|HybridEvidenceRetrieverTests|NotchBrainDatabaseTests'`
+Run: `swift test --filter 'EvidenceAcceptancePolicyTests|HybridEvidenceRetrieverTests|MacBrainDatabaseTests'`
 
 Expected: all selected tests pass and unrelated semantic candidates are rejected.
 
 ### Task 3: Persist Grounding Metadata for Follow-ups
 
 **Files:**
-- Modify: `Sources/NotchBrain/Models/ChatMessage.swift`
-- Modify: `Sources/NotchBrain/Models/StoredRecords.swift`
-- Modify: `Sources/NotchBrain/Services/LocalChatSessionRepository.swift`
-- Modify: `Sources/NotchBrain/Services/NotchBrainDatabase.swift`
-- Modify: `Sources/NotchBrain/Stores/ChatStore.swift`
-- Modify: `Tests/NotchBrainTests/ChatStoreTests.swift`
-- Modify: `Tests/NotchBrainTests/NotchBrainDatabaseTests.swift`
+- Modify: `Sources/MacBrain/Models/ChatMessage.swift`
+- Modify: `Sources/MacBrain/Models/StoredRecords.swift`
+- Modify: `Sources/MacBrain/Services/LocalChatSessionRepository.swift`
+- Modify: `Sources/MacBrain/Services/MacBrainDatabase.swift`
+- Modify: `Sources/MacBrain/Stores/ChatStore.swift`
+- Modify: `Tests/MacBrainTests/ChatStoreTests.swift`
+- Modify: `Tests/MacBrainTests/MacBrainDatabaseTests.swift`
 
 - [ ] **Step 1: Write failing persistence and follow-up-context tests**
 
@@ -107,7 +107,7 @@ Assert that a completed assistant response containing rendered citation cards re
 
 - [ ] **Step 2: Run and verify RED**
 
-Run: `swift test --filter 'ChatStoreTests|NotchBrainDatabaseTests'`
+Run: `swift test --filter 'ChatStoreTests|MacBrainDatabaseTests'`
 
 Expected: failures because `ChatMessage` has no grounding metadata.
 
@@ -117,17 +117,17 @@ Add `groundingSourceIDs: [String]` to `ChatMessage` with a default empty value. 
 
 - [ ] **Step 4: Verify persistence and chat lifecycle**
 
-Run: `swift test --filter 'ChatStoreTests|NotchBrainDatabaseTests|ResponseCachingResponderTests'`
+Run: `swift test --filter 'ChatStoreTests|MacBrainDatabaseTests|ResponseCachingResponderTests'`
 
 Expected: all selected tests pass, including backward decoding and new-chat reset.
 
 ### Task 4: Integrate Routing, Retrieval Gating, and Safe Terminal Responses
 
 **Files:**
-- Modify: `Sources/NotchBrain/Services/StreamingChatResponder.swift`
-- Modify: `Sources/NotchBrain/Services/CitationValidator.swift`
-- Modify: `Tests/NotchBrainTests/StreamingChatResponderTests.swift`
-- Modify: `Tests/NotchBrainTests/OllamaClientTests.swift`
+- Modify: `Sources/MacBrain/Services/StreamingChatResponder.swift`
+- Modify: `Sources/MacBrain/Services/CitationValidator.swift`
+- Modify: `Tests/MacBrainTests/StreamingChatResponderTests.swift`
+- Modify: `Tests/MacBrainTests/OllamaClientTests.swift`
 
 - [ ] **Step 1: Write failing responder routing tests**
 
@@ -154,7 +154,7 @@ Expected: all selected tests pass with no local leakage on general routes and ev
 ### Task 5: Deterministic Production Prompt Barrage
 
 **Files:**
-- Create: `Tests/NotchBrainTests/ProductionPromptBarrageTests.swift`
+- Create: `Tests/MacBrainTests/ProductionPromptBarrageTests.swift`
 - Create: `Tests/StressTests/production_prompt_corpus.md`
 
 - [ ] **Step 1: Write the barrage corpus and failing integration test**
@@ -184,7 +184,7 @@ Expected: 300+ seeded cases and concurrency checks pass with zero pending reques
 ### Task 6: Live Ollama Soak and Final Verification
 
 **Files:**
-- Modify: `Tests/NotchBrainTests/OllamaLiveIntegrationTests.swift`
+- Modify: `Tests/MacBrainTests/OllamaLiveIntegrationTests.swift`
 - Create: `Tests/StressTests/live_ollama_report.md`
 - Modify: `Tests/StressTests/README.md`
 
@@ -200,7 +200,7 @@ Expected: all deterministic tests pass; live-only tests skip without their envir
 
 - [ ] **Step 3: Run the live Ollama soak**
 
-Run: `NOTCHBRAIN_LIVE_OLLAMA=1 swift test --filter OllamaLiveIntegrationTests`
+Run: `MACBRAIN_LIVE_OLLAMA=1 swift test --filter OllamaLiveIntegrationTests`
 
 Expected: all live prompts terminate successfully within configured deadlines. Classify model-quality misses separately from routing/runtime failures.
 

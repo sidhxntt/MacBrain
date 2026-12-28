@@ -2,7 +2,7 @@
 
 ## Goal
 
-Make Notch Brain’s documentation sufficient for an engineer or coding agent to understand the product, implement the MVP, validate it, and distinguish current requirements from post-MVP plans without needing missing documents or unstated context.
+Make MacBrain’s documentation sufficient for an engineer or coding agent to understand the product, implement the MVP, validate it, and distinguish current requirements from post-MVP plans without needing missing documents or unstated context.
 
 ## Documentation model
 

@@ -449,17 +449,17 @@ acceptance remains necessary for macOS permissions, changing source formats,
 local-model installation, hardware memory pressure, and representative personal
 corpora.
 
-## NotchBrain as one implementation
+## MacBrain as one implementation
 
-NotchBrain is a concrete instance of this general pattern. Its SwiftUI/AppKit
+MacBrain is a concrete instance of this general pattern. Its SwiftUI/AppKit
 application supplies a macOS interface; its connectors normalize selected local
 sources; SQLite, FTS5, and local vectors support retrieval; its evidence and
 citation policies bound and validate answer-time context; and Ollama is the
 initial local `InferenceProvider` implementation.
 
-The concrete choices NotchBrain makes at each step:
+The concrete choices MacBrain makes at each step:
 
-| Step | NotchBrain's implementation |
+| Step | MacBrain's implementation |
 | --- | --- |
 | Normalize | Connectors write dates as ISO 8601 with an offset at ingestion. Mail reads full message bodies from Mail's local `.emlx` files (text/plain preferred, HTML stripped, quoted-printable, base64, and charsets decoded, 64 KiB cap; Trash included and labelled, Junk and Drafts skipped). Messages decodes `attributedBody` text and groups messages into one document per conversation and day. Safari history comes from `History.db`; a locked browser database is read from a private temporary copy that is deleted afterwards. Calendar reads EventKit in one-year slices from two years back to one year ahead. |
 | Chunk | Structural chunker (headings, paragraphs, sentences; 1,200 characters). Folder sources skip lock files, minified and generated files, large data dumps, dependency and build folders, and duplicate Git worktrees, and cap chunks per file. |

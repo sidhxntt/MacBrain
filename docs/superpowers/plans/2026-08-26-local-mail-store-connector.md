@@ -13,8 +13,8 @@
 ### Task 1: Make Mail-store discovery testable
 
 **Files:**
-- Modify: `Sources/NotchBrain/Services/AppleLibraryConnectors.swift`
-- Test: `Tests/NotchBrainTests/SourceConnectorTests.swift`
+- Modify: `Sources/MacBrain/Services/AppleLibraryConnectors.swift`
+- Test: `Tests/MacBrainTests/SourceConnectorTests.swift`
 
 - [ ] **Step 1: Write a failing test for versioned Envelope Index discovery.**
 
@@ -46,8 +46,8 @@ static func firstExistingDatabase(in root: URL) -> URL? {
 ### Task 2: Add a schema-adaptive metadata reader
 
 **Files:**
-- Create: `Sources/NotchBrain/Services/AppleMailLocalStore.swift`
-- Test: `Tests/NotchBrainTests/SourceConnectorTests.swift`
+- Create: `Sources/MacBrain/Services/AppleMailLocalStore.swift`
+- Test: `Tests/MacBrainTests/SourceConnectorTests.swift`
 
 - [ ] **Step 1: Write failing tests for parsing a metadata row and rejecting an unsupported schema.**
 
@@ -77,8 +77,8 @@ struct AppleMailMetadataRow: Sendable {
 ### Task 3: Resolve local bodies with bounded concurrency
 
 **Files:**
-- Modify: `Sources/NotchBrain/Services/AppleMailLocalStore.swift`
-- Test: `Tests/NotchBrainTests/SourceConnectorTests.swift`
+- Modify: `Sources/MacBrain/Services/AppleMailLocalStore.swift`
+- Test: `Tests/MacBrainTests/SourceConnectorTests.swift`
 
 - [ ] **Step 1: Write failing tests for `.emlx` header stripping, absent body fallback, and a concurrency cap of four readers.**
 
@@ -94,9 +94,9 @@ XCTAssertEqual(AppleMailBodyParser.parse("missing").text, "")
 ### Task 4: Replace the Apple Mail connector
 
 **Files:**
-- Modify: `Sources/NotchBrain/Services/SourceConnectors.swift`
-- Modify: `Sources/NotchBrain/Services/LocalSourceCoordinator.swift`
-- Test: `Tests/NotchBrainTests/SourceConnectorTests.swift`
+- Modify: `Sources/MacBrain/Services/SourceConnectors.swift`
+- Modify: `Sources/MacBrain/Services/LocalSourceCoordinator.swift`
+- Test: `Tests/MacBrainTests/SourceConnectorTests.swift`
 
 - [ ] **Step 1: Write failing connector tests for a stable row-ID cursor, 100 metadata rows per batch, partial-body success, and source progress.**
 
@@ -115,9 +115,9 @@ XCTAssertEqual(batch.progressDescription, "Indexed 100 mail history · 100 total
 ### Task 5: Expose probe result and verify on this Mac
 
 **Files:**
-- Modify: `Sources/NotchBrain/Stores/SourceLibraryStore.swift`
-- Modify: `Sources/NotchBrain/Views/SourceManagerView.swift`
-- Test: `Tests/NotchBrainTests/SourceConnectorTests.swift`
+- Modify: `Sources/MacBrain/Stores/SourceLibraryStore.swift`
+- Modify: `Sources/MacBrain/Views/SourceManagerView.swift`
+- Test: `Tests/MacBrainTests/SourceConnectorTests.swift`
 
 - [ ] **Step 1: Add test coverage that the source menu’s read-only probe reports database discovery/schema readability without querying message rows.**
 - [ ] **Step 2: Report the connector mode, indexed batch count, and any actionable Full Disk Access/local-cache failure in the source row.**

@@ -13,9 +13,9 @@
 ### Task 1: Source model and consent UI
 
 **Files:**
-- Modify: `Sources/NotchBrain/Models/SourceConnector.swift`
-- Modify: `Sources/NotchBrain/Views/SourceManagerView.swift`
-- Test: `Tests/NotchBrainTests/SourceConnectorTests.swift`
+- Modify: `Sources/MacBrain/Models/SourceConnector.swift`
+- Modify: `Sources/MacBrain/Views/SourceManagerView.swift`
+- Test: `Tests/MacBrainTests/SourceConnectorTests.swift`
 
 - [x] Write failing tests for legacy Safari migration and selectable browser kinds.
 - [x] Add `BrowserKind`, `browserProfile` connector kind, configuration fields, and Safari-to-browser migration.
@@ -25,9 +25,9 @@
 ### Task 2: Profile parsing and normalized documents
 
 **Files:**
-- Create: `Sources/NotchBrain/Services/BrowserProfileConnector.swift`
-- Modify: `Sources/NotchBrain/Services/LocalSourceCoordinator.swift`
-- Test: `Tests/NotchBrainTests/BrowserProfileConnectorTests.swift`
+- Create: `Sources/MacBrain/Services/BrowserProfileConnector.swift`
+- Modify: `Sources/MacBrain/Services/LocalSourceCoordinator.swift`
+- Test: `Tests/MacBrainTests/BrowserProfileConnectorTests.swift`
 
 - [x] Write failing Chromium and Firefox fixtures covering bookmarks, history, reading list, and downloads.
 - [x] Implement Chromium bookmark JSON and history/download SQLite parsing.
@@ -38,12 +38,12 @@
 ### Task 3: Optional current-tab snapshots and documentation
 
 **Files:**
-- Create: `Sources/NotchBrain/Services/BrowserTabSnapshotProvider.swift`
-- Modify: `Sources/NotchBrain/Services/BrowserProfileConnector.swift`
+- Create: `Sources/MacBrain/Services/BrowserTabSnapshotProvider.swift`
+- Modify: `Sources/MacBrain/Services/BrowserProfileConnector.swift`
 - Modify: `docs/MVP/05-indexing.md`
-- Test: `Tests/NotchBrainTests/BrowserProfileConnectorTests.swift`
+- Test: `Tests/MacBrainTests/BrowserProfileConnectorTests.swift`
 
 - [x] Write failing test proving tab snapshots append without blocking profile documents.
 - [x] Implement Chromium-browser Automation scripts and non-fatal unavailable-tab behavior.
 - [x] Update connector documentation to replace Safari with Browser Profiles.
-- [ ] Run full test suite and package with `bash script/build_and_run.sh --bundle` without launching NotchBrain.
+- [ ] Run full test suite and package with `bash script/build_and_run.sh --bundle` without launching MacBrain.

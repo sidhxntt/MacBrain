@@ -13,16 +13,16 @@
 ### Task 1: Model verified index health and remove optimistic readiness
 
 **Files:**
-- Create: `Sources/NotchBrain/Models/ConnectorIndexHealth.swift`
-- Modify: `Sources/NotchBrain/Models/SourceConnector.swift`
-- Create: `Tests/NotchBrainTests/ConnectorIndexHealthTests.swift`
+- Create: `Sources/MacBrain/Models/ConnectorIndexHealth.swift`
+- Modify: `Sources/MacBrain/Models/SourceConnector.swift`
+- Create: `Tests/MacBrainTests/ConnectorIndexHealthTests.swift`
 
 - [x] **Step 1: Write failing domain tests**
 
 ```swift
 import Foundation
 import Testing
-@testable import NotchBrain
+@testable import MacBrain
 
 struct ConnectorIndexHealthTests {
     @Test func newConnectorIsNotReady() {
@@ -61,8 +61,8 @@ struct ConnectorIndexHealthTests {
 Run:
 
 ```sh
-env CLANG_MODULE_CACHE_PATH=/tmp/notchbrain-clang-module-cache \
-  SWIFTPM_CACHE_PATH=/tmp/notchbrain-swiftpm-cache \
+env CLANG_MODULE_CACHE_PATH=/tmp/macbrain-clang-module-cache \
+  SWIFTPM_CACHE_PATH=/tmp/macbrain-swiftpm-cache \
   swift test --filter ConnectorIndexHealthTests
 ```
 
@@ -117,8 +117,8 @@ Run the Step 2 command. Expected: all three tests pass.
 ### Task 2: Persist index health and application metadata in SQLite
 
 **Files:**
-- Modify: `Sources/NotchBrain/Services/NotchBrainDatabase.swift`
-- Modify: `Tests/NotchBrainTests/NotchBrainDatabaseTests.swift`
+- Modify: `Sources/MacBrain/Services/MacBrainDatabase.swift`
+- Modify: `Tests/MacBrainTests/MacBrainDatabaseTests.swift`
 
 - [x] **Step 1: Write failing migration and round-trip tests**
 
@@ -126,7 +126,7 @@ Add Swift Testing coverage that creates a fresh database, asserts schema version
 
 ```swift
 @Test func indexHealthAndMetadataRoundTrip() async throws {
-    let database = try NotchBrainDatabase(url: try temporaryDatabaseURL())
+    let database = try MacBrainDatabase(url: try temporaryDatabaseURL())
     let sourceID = UUID()
     let record = ConnectorRecord(id: sourceID, kind: .appleNotes, displayName: "Notes", configuration: .init())
     try await database.save(connectorRecord: record)
@@ -148,7 +148,7 @@ Add Swift Testing coverage that creates a fresh database, asserts schema version
 
 - [x] **Step 2: Run and verify RED**
 
-Run: `swift test --filter 'NotchBrainDatabaseTests|ConnectorIndexHealthTests'`
+Run: `swift test --filter 'MacBrainDatabaseTests|ConnectorIndexHealthTests'`
 
 Expected: missing index-health and metadata APIs.
 
@@ -190,8 +190,8 @@ Run the Step 2 command. Expected: migration and round-trip tests pass.
 ### Task 3: Commit documents, FTS, connector state, and health atomically
 
 **Files:**
-- Modify: `Sources/NotchBrain/Services/NotchBrainDatabase.swift`
-- Create: `Tests/NotchBrainTests/SourceIndexCommitTests.swift`
+- Modify: `Sources/MacBrain/Services/MacBrainDatabase.swift`
+- Create: `Tests/MacBrainTests/SourceIndexCommitTests.swift`
 
 - [x] **Step 1: Write failing atomic-commit tests**
 
@@ -201,7 +201,7 @@ Test a successful source-generation replacement, an empty verified generation, a
 @Test func failedGenerationKeepsPreviousVerifiedIndex() async throws {
     let fixture = try await SourceCommitFixture.make()
     try await fixture.commit(marker: "OLD-VERIFIED", revision: "r1")
-    await #expect(throws: NotchBrainDatabaseError.injectedFailure) {
+    await #expect(throws: MacBrainDatabaseError.injectedFailure) {
         try await fixture.commit(marker: "NEW-UNCOMMITTED", revision: "r2", failAfterDocuments: true)
     }
     #expect(try await fixture.matches("OLD-VERIFIED").count == 1)
@@ -242,9 +242,9 @@ Run the Step 2 command. Expected: all atomicity cases pass.
 ### Task 4: Bootstrap, import, and repair legacy source state
 
 **Files:**
-- Modify: `Sources/NotchBrain/Services/LocalSourceRepository.swift`
-- Modify: `Sources/NotchBrain/Services/NotchBrainDatabase.swift`
-- Create: `Tests/NotchBrainTests/LocalSourceBootstrapTests.swift`
+- Modify: `Sources/MacBrain/Services/LocalSourceRepository.swift`
+- Modify: `Sources/MacBrain/Services/MacBrainDatabase.swift`
+- Create: `Tests/MacBrainTests/LocalSourceBootstrapTests.swift`
 
 - [x] **Step 1: Reproduce the split-store bug**
 
@@ -274,17 +274,17 @@ When a database is configured, compare incoming documents with SQLite rather tha
 
 - [x] **Step 4: Run repair tests and restart tests**
 
-Run: `swift test --filter 'LocalSourceBootstrapTests|NotchBrainDatabaseTests'`
+Run: `swift test --filter 'LocalSourceBootstrapTests|MacBrainDatabaseTests'`
 
 Expected: split-store, unchanged repair, idempotent second bootstrap, and restart cases pass.
 
 ### Task 5: Gate lifecycle readiness on verified commits
 
 **Files:**
-- Modify: `Sources/NotchBrain/Services/LocalSourceCoordinator.swift`
-- Modify: `Sources/NotchBrain/Services/LocalSourceRepository.swift`
-- Modify: `Sources/NotchBrain/Stores/SourceLibraryStore.swift`
-- Create: `Tests/NotchBrainTests/ConnectorLifecycleTests.swift`
+- Modify: `Sources/MacBrain/Services/LocalSourceCoordinator.swift`
+- Modify: `Sources/MacBrain/Services/LocalSourceRepository.swift`
+- Modify: `Sources/MacBrain/Stores/SourceLibraryStore.swift`
+- Create: `Tests/MacBrainTests/ConnectorLifecycleTests.swift`
 
 - [x] **Step 1: Write fresh-connect and interrupted-sync failures**
 
@@ -317,17 +317,17 @@ Initial sync must enqueue changed chunks after the lexical commit. `addAndSync`,
 
 - [x] **Step 4: Run and verify GREEN**
 
-Run: `swift test --filter 'ConnectorLifecycleTests|SourceConnectorTests|NotchBrainDatabaseTests'`
+Run: `swift test --filter 'ConnectorLifecycleTests|SourceConnectorTests|MacBrainDatabaseTests'`
 
 Expected: all lifecycle variants pass, including empty libraries and restart.
 
 ### Task 6: Add a cancellable bounded five-minute scheduler
 
 **Files:**
-- Create: `Sources/NotchBrain/Services/ConnectorRefreshScheduler.swift`
-- Modify: `Sources/NotchBrain/Stores/SourceLibraryStore.swift`
-- Modify: `Sources/NotchBrain/App/AppCoordinator.swift`
-- Create: `Tests/NotchBrainTests/ConnectorRefreshSchedulerTests.swift`
+- Create: `Sources/MacBrain/Services/ConnectorRefreshScheduler.swift`
+- Modify: `Sources/MacBrain/Stores/SourceLibraryStore.swift`
+- Modify: `Sources/MacBrain/App/AppCoordinator.swift`
+- Create: `Tests/MacBrainTests/ConnectorRefreshSchedulerTests.swift`
 
 - [x] **Step 1: Write deterministic scheduler tests**
 
@@ -379,10 +379,10 @@ Expected: deterministic scheduling and existing refresh behavior pass.
 ### Task 7: Make capability and Source Manager readiness truthful
 
 **Files:**
-- Modify: `Sources/NotchBrain/Services/LocalSourceCapabilityResponder.swift`
-- Modify: `Sources/NotchBrain/Views/SourceManagerView.swift`
-- Modify: `Tests/NotchBrainTests/LocalSourceCapabilityResponderTests.swift`
-- Create: `Tests/NotchBrainTests/SourcePresentationStateTests.swift`
+- Modify: `Sources/MacBrain/Services/LocalSourceCapabilityResponder.swift`
+- Modify: `Sources/MacBrain/Views/SourceManagerView.swift`
+- Modify: `Tests/MacBrainTests/LocalSourceCapabilityResponderTests.swift`
+- Create: `Tests/MacBrainTests/SourcePresentationStateTests.swift`
 
 - [x] **Step 1: Write failing split-state and empty-state tests**
 
@@ -410,9 +410,9 @@ Run the Step 2 command. Expected: all truthful-state cases pass.
 - [x] **Step 1: Run focused core tests**
 
 ```sh
-env CLANG_MODULE_CACHE_PATH=/tmp/notchbrain-clang-module-cache \
-  SWIFTPM_CACHE_PATH=/tmp/notchbrain-swiftpm-cache \
-  swift test --filter 'ConnectorIndexHealthTests|SourceIndexCommitTests|LocalSourceBootstrapTests|ConnectorLifecycleTests|ConnectorRefreshSchedulerTests|SourcePresentationStateTests|SourceConnectorTests|NotchBrainDatabaseTests'
+env CLANG_MODULE_CACHE_PATH=/tmp/macbrain-clang-module-cache \
+  SWIFTPM_CACHE_PATH=/tmp/macbrain-swiftpm-cache \
+  swift test --filter 'ConnectorIndexHealthTests|SourceIndexCommitTests|LocalSourceBootstrapTests|ConnectorLifecycleTests|ConnectorRefreshSchedulerTests|SourcePresentationStateTests|SourceConnectorTests|MacBrainDatabaseTests'
 ```
 
 Expected: zero failures.

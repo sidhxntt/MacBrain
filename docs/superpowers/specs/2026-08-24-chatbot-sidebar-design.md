@@ -2,12 +2,12 @@
 
 ## Goal
 
-Turn the existing Notch Brain sidebar empty state into a usable local chatbot surface. The first implementation includes the polished UI and a functional mock conversation, without Cloud services, network calls, or third-party dependencies.
+Turn the existing MacBrain sidebar empty state into a usable local chatbot surface. The first implementation includes the polished UI and a functional mock conversation, without Cloud services, network calls, or third-party dependencies.
 
 ## User experience
 
 - Keep the existing always-on-top sidebar, right-edge placement, C-shaped chrome, and slide-in/slide-out transitions.
-- Keep the Notch Brain header with expand and close controls.
+- Keep the MacBrain header with expand and close controls.
 - Show a centered welcome state when no messages exist.
 - Show a scrollable conversation when messages exist.
 - Render user and assistant messages as visually distinct bubbles using the existing dark purple glass treatment.

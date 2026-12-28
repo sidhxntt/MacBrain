@@ -2,7 +2,7 @@
 
 ## Build and test
 
-NotchBrain is a Swift Package targeting macOS 14+. Run:
+MacBrain is a Swift Package targeting macOS 14+. Run:
 
 ```bash
 make test   # swift test --disable-sandbox with local module caches
@@ -10,7 +10,7 @@ make test   # swift test --disable-sandbox with local module caches
 
 `make start` builds and launches the app, `make build` builds the `.app` bundle only, `make verify` builds, launches and checks the process, and `make stop` quits it. `make stop PERMISSION_RESET=1` (or `make permission-reset`) also resets the app's macOS consent decisions. `make help` lists every target.
 
-At 53f708c the suite has 594 XCTest functions and 769 Swift Testing `@Test` declarations in `Tests/NotchBrainTests`. The last full run there had 0 XCTest failures (8 skipped) and 1 Swift Testing issue, the known load-sensitive FreshInstall "Semantic timeout" case, which passes alone.
+At 53f708c the suite has 594 XCTest functions and 769 Swift Testing `@Test` declarations in `Tests/MacBrainTests`. The last full run there had 0 XCTest failures (8 skipped) and 1 Swift Testing issue, the known load-sensitive FreshInstall "Semantic timeout" case, which passes alone.
 
 The suite covers panel geometry/activation, stores, migrations and SQLite transactions, chunking/indexing, BM25F ranking, embedding jobs and vector storage, connector lifecycle/health/query scope and the sync watchdog, Mail `.emlx` and Messages `attributedBody` parsing, browser profiles and Safari history, calendar slicing, folder size rules and Git-ignore skipping, hybrid evidence and fusion, the relevance gate and intent labels (scripted classifier), typed queries, structured operations and dated counts, date phrases, follow-ups, response-cache policy, citations and the citation support check, the content-free reply check, Ollama client/provider/setup, streaming, memory/context safeguards, live-Mac routing, graph extraction, the eval harness's own scoring, and stress/real-backend acceptance paths. Deterministic barrages (`ProductionPromptBarrageTests`, `PublicQuestionLeakBarrageTests`, `ConnectorAdversarialE2ETests`) run in the same suite.
 
@@ -20,22 +20,22 @@ Opt-in suites, off by default:
 
 | Variable | Runs |
 |---|---|
-| `NOTCHBRAIN_LIVE_OLLAMA=1` | Live local-Ollama integration tests (`NOTCHBRAIN_LIVE_CONNECTOR_CASE` picks one connector case). |
-| `NOTCHBRAIN_LIVE_INTENT=1` | The intent check against the real local chat model on synthetic questions. |
-| `NOTCHBRAIN_REAL_BACKEND_QUESTIONS=1` | The user-approved local-data acceptance check (`NOTCHBRAIN_REAL_BACKEND_QUESTION_LIMIT` caps it). |
+| `MACBRAIN_LIVE_OLLAMA=1` | Live local-Ollama integration tests (`MACBRAIN_LIVE_CONNECTOR_CASE` picks one connector case). |
+| `MACBRAIN_LIVE_INTENT=1` | The intent check against the real local chat model on synthetic questions. |
+| `MACBRAIN_REAL_BACKEND_QUESTIONS=1` | The user-approved local-data acceptance check (`MACBRAIN_REAL_BACKEND_QUESTION_LIMIT` caps it). |
 
-Live tests and the eval use `NOTCHBRAIN_LIVE_CHAT_MODEL` (default `qwen3:8b`) and `NOTCHBRAIN_LIVE_EMBEDDING_MODEL` (default `nomic-embed-text`).
+Live tests and the eval use `MACBRAIN_LIVE_CHAT_MODEL` (default `qwen3:8b`) and `MACBRAIN_LIVE_EMBEDDING_MODEL` (default `nomic-embed-text`).
 
 Two vector benchmarks always run in `make test`. These variables only change their size:
 
 | Variable | Resizes |
 |---|---|
-| `NOTCHBRAIN_VECTOR_BENCH_ROWS`, `NOTCHBRAIN_VECTOR_BENCH_DIMENSION` | The in-memory top-k benchmark (default 50,000 × 768). |
-| `NOTCHBRAIN_VECTOR_SCALE`, `NOTCHBRAIN_VECTOR_DIMENSION` | The SQLite-backed search benchmark (default 2,000 vectors × 256). |
+| `MACBRAIN_VECTOR_BENCH_ROWS`, `MACBRAIN_VECTOR_BENCH_DIMENSION` | The in-memory top-k benchmark (default 50,000 × 768). |
+| `MACBRAIN_VECTOR_SCALE`, `MACBRAIN_VECTOR_DIMENSION` | The SQLite-backed search benchmark (default 2,000 vectors × 256). |
 
 ## Real-data eval
 
-`make eval` scores the real answer pipeline against your own questions over a private copy of your index; `make eval-prepared` first re-chunks and re-embeds that copy so an older snapshot is measured in the current index format. The questions file `eval/questions.local.json` and everything under `eval/results/` and `eval/snapshots/` are gitignored. Quit NotchBrain and have Ollama running first. Variables (`NOTCHBRAIN_EVAL_DATA_DIR`, `NOTCHBRAIN_EVAL_PREPARE`, `NOTCHBRAIN_EVAL_INTENT=off`, and others) and every result column are described in `eval/README.md`.
+`make eval` scores the real answer pipeline against your own questions over a private copy of your index; `make eval-prepared` first re-chunks and re-embeds that copy so an older snapshot is measured in the current index format. The questions file `eval/questions.local.json` and everything under `eval/results/` and `eval/snapshots/` are gitignored. Quit MacBrain and have Ollama running first. Variables (`MACBRAIN_EVAL_DATA_DIR`, `MACBRAIN_EVAL_PREPARE`, `MACBRAIN_EVAL_INTENT=off`, and others) and every result column are described in `eval/README.md`.
 
 The eval runs the app's own answer path: hybrid retrieval (BM25F plus vectors, fused by reciprocal rank fusion), the intent check and relevance gate, typed connector queries, the token-budgeted prompt, and the citation checks. It scores retrieval (hit@6, hit@16, MRR, evidence hit) and answers separately. Results hold question IDs and metrics only.
 
@@ -61,9 +61,9 @@ A passing test suite is strong evidence for the code paths it executes; it is no
 `docs/wiki/` is the reviewed source of truth. Run:
 
 ```bash
-node scripts/render-github-wiki.mjs ../notchbrain.wiki
+node scripts/render-github-wiki.mjs ../macbrain.wiki
 ```
 
-against a clone of `https://github.com/sidhxntt/NotchBrain.wiki.git`. Inspect the generated Wiki diff, commit that separate Wiki repository, and push it. The renderer writes only managed NotchBrain pages and does not delete hand-maintained content. See `docs/wiki-publishing.md`.
+against a clone of `https://github.com/sidhxntt/MacBrain.wiki.git`. Inspect the generated Wiki diff, commit that separate Wiki repository, and push it. The renderer writes only managed MacBrain pages and does not delete hand-maintained content. See `docs/wiki-publishing.md`.
 
 When behavior changes, update its product behavior, state owner, consent/failure boundary, implementation-guide evidence, and delivery label in the same change. When a change alters answer text for the same evidence, bump `ResponseCachingResponder.pipelineVersion` (now 11) by hand so cached answers are not replayed.

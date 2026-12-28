@@ -30,6 +30,6 @@ Six test classes cover this layer, 89 tests in all. At the current code 83 pass 
 - `InferenceStoreTests` (4): runtime missing, required models ready, wrong-role chat model replaced, download progress.
 - `OllamaSetupViewTests` (1): only checks the view builds for the missing-runtime state.
 - `PromptBudgetPolicyTests` (29) and `StreamingChatResponderTests` (30): prompt fitting, held-back grounded answers, fallbacks, and cancelling a grounded answer.
-- `OllamaLiveIntegrationTests` (6): skipped unless `NOTCHBRAIN_LIVE_OLLAMA=1` and a local Ollama is running. They were not run for this page.
+- `OllamaLiveIntegrationTests` (6): skipped unless `MACBRAIN_LIVE_OLLAMA=1` and a local Ollama is running. They were not run for this page.
 
 `ChatStoreTests` also checks that cancelling keeps the partial text. Installing Ollama and models, memory pressure, and model quality remain real-machine acceptance work. Answer quality is measured by `make eval`; see [Layer 9: Observability and evals](../architecture.md#layer-9-observability-and-evals) and [Development and verification](../development.md).

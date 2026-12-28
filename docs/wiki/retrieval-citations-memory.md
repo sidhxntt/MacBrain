@@ -1,6 +1,6 @@
 # Retrieval, citations, and memory
 
-This page goes into detail on how NotchBrain finds evidence, decides whether to use it, and checks the answer. For where each step sits in the request path, see [Architecture](architecture.md), Layer 3.
+This page goes into detail on how MacBrain finds evidence, decides whether to use it, and checks the answer. For where each step sits in the request path, see [Architecture](architecture.md), Layer 3.
 
 ## Evidence pipeline
 

@@ -1,8 +1,8 @@
-# Notch Brain — Project Requirements Document
+# MacBrain — Project Requirements Document
 
 ## 1. Product summary
 
-Notch Brain is a native macOS application that provides a Claude Code-style AI sidebar available system-wide beside any application.
+MacBrain is a native macOS application that provides a Claude Code-style AI sidebar available system-wide beside any application.
 
 Product promise:
 
@@ -357,7 +357,7 @@ The sidebar UI must be decoupled from the RAG engine. The RAG engine should be r
 
 Evaluate reusing or integrating [local-rag](https://github.com/sebastianhutter/local-rag) as the indexing and retrieval foundation. It already supports local Ollama embeddings, SQLite, hybrid search, Obsidian, email, code repositories, documents, and MCP tools.
 
-If reused, Notch Brain should provide the system-level sidebar, conversation orchestration, live context, citations, memory controls, and product-quality macOS experience on top.
+If reused, MacBrain should provide the system-level sidebar, conversation orchestration, live context, citations, memory controls, and product-quality macOS experience on top.
 
 Do not tightly couple the UI to local-rag internals; use a stable local interface.
 

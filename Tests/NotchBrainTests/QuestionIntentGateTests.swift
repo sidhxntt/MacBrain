@@ -428,6 +428,111 @@ struct QuestionIntentGateTests {
         }
     }
 
+    /// Round 5 (RC-D): a reporting verb after a record's title ("What does
+    /// the Zephyr budget say …?") asks what the record holds, like a frame
+    /// word. A public thing that shares one word of the title ("the Bible"
+    /// over "Bible study", "the Constitution" over an event "Constitution")
+    /// is still not the record, nor one that shares two title words when
+    /// "show" or "state" is a noun or the question asks what the record
+    /// never holds ("the Paris agreement say about emissions" over a talk).
+    @Test("A reporting verb after a record's title names the record; a public namesake still does not")
+    func reportingVerbAfterRecordTitle() async throws {
+        func item(_ kind: SourceConnectorKind, _ title: String, _ text: String) -> RetrievalEvidence {
+            RetrievalEvidence(
+                citationID: "S1", chunkID: UUID(), sourceTitle: title, sourceType: kind.rawValue,
+                sourcePath: "", sourceDate: nil, excerpt: text, startOffset: 0, endOffset: text.utf16.count,
+                pageNumber: nil, score: 1, signals: RetrievalSignals(cosineSimilarity: 1)
+            )
+        }
+        let policy = EvidenceAcceptancePolicy()
+        let budget = item(
+            .appleNotes, "Zephyr budget",
+            "The Zephyr project budget is 40k for the quarter across 12 line items: travel 8k, hotels 5k. Owner Meera, due on 30 June."
+        )
+        for question in [
+            "How many line items does the Zephyr budget say there are?", "What does the Zephyr budget say about travel?",
+            "What does my Zephyr budget mention for hotels?", "What does the Zephyr budget show for the quarter?",
+            "What does my Zephyr say about the owner?", "Which owner does the Zephyr budget state?",
+            "What does the Zephyr budget say?", "What did the Zephyr budget say about the deadline?",
+        ] {
+            let form = QuestionForm(question)
+            #expect(LocalAnchor.namesRecordByTitle(budget, form: form), "\(question)")
+            #expect(policy.tiesToRecord(budget, form: form, countsLifeReferences: false), "\(question)")
+        }
+        // A one-word use of the name after "the" is not enough for a
+        // reporting verb: the public thing is asked what it says.
+        #expect(!LocalAnchor.usesOwnNameAsRecord("zephyr", in: QuestionForm("What does the Zephyr say about delays?").tokens, item: budget))
+        // Asked for a subject the record never holds, the title is a
+        // namesake's even when it is whole.
+        #expect(!LocalAnchor.usesOwnNameAsRecord("zephyr", in: QuestionForm("What does the Zephyr budget say about emissions?").tokens, item: budget))
+
+        let study = item(.reminders, "Bible study", "Bible study group at 7pm with Ana, bring the workbook.")
+        let constitution = item(.calendar, "Constitution", "Constitution day talk at the town hall, 10am.")
+        for (record, question) in [
+            (study, "What does the Bible say about forgiveness?"), (study, "What does the bible say about lying?"),
+            (study, "What does the Bible state about honesty?"), (constitution, "What does the Constitution say about free speech?"),
+            (constitution, "What does the constitution mention about voting?"),
+        ] {
+            let form = QuestionForm(question)
+            #expect(!LocalAnchor.namesRecordByTitle(record, form: form), "\(question)")
+            #expect(!policy.tiesToRecord(record, form: form, countsLifeReferences: false), "\(question)")
+            #expect(!LocalAnchor(form: form, evidence: [record]).namesOwnRecordInPublicForm, "\(question)")
+        }
+
+        // Namesakes that share two of a record's title words (fix round 1):
+        // "show" and "state" as nouns ("the Golden Globes show"), and a
+        // reporting verb asked about a subject the record never holds, or
+        // about nothing, over a title the question holds only in part.
+        let party = item(.calendar, "Golden Globes party", "Golden Globes party at Sam's flat, 8pm, bring snacks.")
+        let talk = item(.calendar, "Paris agreement talk", "Paris agreement talk by Dr. Rao at the library, 6pm.")
+        let namesakes: [(RetrievalEvidence, String)] = [
+            (party, "Who is hosting the Golden Globes show this year?"), (party, "When does the Golden Globes show start?"),
+            (party, "Does the Golden Globes show air on NBC?"), (party, "Where do the Golden Globes shows take place?"),
+            (talk, "What does the Paris agreement say about emissions?"), (talk, "What did the Paris agreement say?"),
+            (talk, "What does the Paris agreement state about the deadline?"),
+            (talk, "Which countries does the Paris agreement mention?"),
+        ]
+        for (record, question) in namesakes {
+            let form = QuestionForm(question)
+            #expect(!LocalAnchor.namesRecordByTitle(record, form: form), "\(question)")
+            #expect(!policy.tiesToRecord(record, form: form, countsLifeReferences: false), "\(question)")
+            #expect(!LocalAnchor(form: form, evidence: [record]).namesOwnRecordInPublicForm, "\(question)")
+        }
+        // The same namesakes through the pipeline with a general label, one
+        // record each, its own vector as the question's: nothing local
+        // reaches the prompt.
+        for (title, text, question) in [
+            ("Golden Globes party", "Golden Globes party at Sam's flat, 8pm, bring snacks. PRIV-GLOBES", "Who is hosting the Golden Globes show this year?"),
+            ("Golden Globes party", "Golden Globes party at Sam's flat, 8pm, bring snacks. PRIV-GLOBES", "When does the Golden Globes show start?"),
+            ("Paris agreement talk", "Paris agreement talk by Dr. Rao at the library, 6pm. PRIV-PARIS", "What does the Paris agreement say about emissions?"),
+        ] {
+            let fixture = try await HybridRetrievalFixture(
+                notes: [Note(.calendar, title, text)],
+                queryVectors: [question: TopicEmbedder.vector(for: title + " " + text)],
+                intentClassifier: StubIntentClassifier { _ in .general }
+            )
+            defer { fixture.removeTemporaryFiles() }
+            try await fixture.ask(question)
+            #expect(!fixture.lastPromptText.contains("PRIV-"), "\(question)")
+        }
+
+        // Through the pipeline with a general label: the record named by
+        // its title stays, a neighbour by topic does not.
+        let question = "What does the Zephyr budget say about the owner?"
+        let fixture = try await HybridRetrievalFixture(
+            notes: Self.corpus,
+            queryVectors: [question: Self.vector(of: "Zephyr budget")],
+            intentClassifier: StubIntentClassifier { _ in .general }
+        )
+        defer { fixture.removeTemporaryFiles() }
+        try await fixture.ask(question)
+        let trace = try #require(fixture.traces.last)
+        #expect(trace.evidence.map(\.item.documentTitle).contains("Zephyr budget"), "\(trace.evidence.map(\.item.documentTitle))")
+        #expect(fixture.lastPromptText.contains("PRIV-ZEPHYR"))
+        #expect(!fixture.lastPromptText.contains("PRIVATE-LEAK"))
+        #expect(trace.gate?.intent == .general && trace.gate?.intentDecision == .classifier)
+    }
+
     @Test("First-person wording about the user's own items is read as such")
     func ownItemsWording() {
         for question in [

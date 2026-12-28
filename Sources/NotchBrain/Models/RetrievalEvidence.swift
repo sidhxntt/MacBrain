@@ -436,7 +436,10 @@ struct RetrievalConfiguration: Sendable, Equatable {
     /// question's words each holds, and a paraphrased question leaves the
     /// chunk holding the fact with the lowest share: in a six-chunk note of
     /// 5,590 characters it was never shown (final diagnosis, RC-A). Longer
-    /// records offer `leadingRecordChunks` chunks. 0 turns this off.
+    /// records offer `leadingRecordChunks` chunks. The block carries the
+    /// best signals of the record's candidate chunks it holds, so the
+    /// relevance gate's meaning checks see the closest one's cosine.
+    /// 0 turns this off.
     var wholeLeadingRecordCharacters: Int
     /// Chunks of a recurring bulk document's copies that one extra keyword
     /// search reads when no copy among the candidates holds every word of

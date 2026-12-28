@@ -95,9 +95,10 @@ final class ChunkAndInstanceChoiceTests: XCTestCase {
     /// and is not even a candidate; the two chunks the note offers by
     /// coverage miss it (final diagnosis, RC-A). Shown whole, as one block
     /// at the note's place, the note holds it, and the slot its second
-    /// chunk took goes to another document. The trace's candidates, the
-    /// block's chunk ID and its signals stay those of the note's strongest
-    /// chunk, and the keyword stage still shows chunks.
+    /// chunk took goes to another document. The trace's candidates and the
+    /// block's chunk ID stay those of the note's strongest chunk, its
+    /// signals are the best of the note's chunks, and the keyword stage
+    /// still shows chunks.
     func testShortLeadingNoteIsShownWholeInPlaceOfItsChunks() async throws {
         let fixture = try await makeFixture()
         var random = SeededWords(seed: 21)
@@ -145,7 +146,21 @@ final class ChunkAndInstanceChoiceTests: XCTestCase {
         XCTAssertTrue(block.excerpt.contains("Headlamp"))
         XCTAssertEqual(block.startOffset, 0)
         XCTAssertEqual(block.endOffset, noteText.utf16.count)
-        XCTAssertEqual(block.signals, chunks.evidence.first?.signals)
+        // The block holds every chunk's text, so it carries their best
+        // signals: none weaker than the leading chunk's.
+        let leadingSignals = try XCTUnwrap(chunks.evidence.first?.signals)
+        let shownSignals = chunks.evidence.filter { $0.sourceTitle == "Packing list" }.map(\.signals)
+        XCTAssertEqual(
+            try XCTUnwrap(block.signals.cosineSimilarity), 0.80, accuracy: 0.001,
+            "The note's closest chunk is its leading one."
+        )
+        XCTAssertGreaterThanOrEqual(
+            block.signals.lexicalCoverage ?? 0, shownSignals.compactMap(\.lexicalCoverage).max() ?? 0
+        )
+        XCTAssertGreaterThanOrEqual(
+            block.signals.lexicalScore ?? 0, shownSignals.compactMap(\.lexicalScore).max() ?? 0
+        )
+        XCTAssertTrue(block.signals.matchedAllTerms || !leadingSignals.matchedAllTerms)
         XCTAssertEqual(result.evidence.count, 6)
         XCTAssertEqual(
             result.evidence.filter { $0.sourceTitle != "Packing list" }.count,

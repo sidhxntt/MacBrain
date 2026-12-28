@@ -750,8 +750,8 @@ actor HybridEvidenceRetriever {
     }
 
     /// The leading record as one candidate holding its whole text, in place
-    /// of its strongest chunk among `leading` (same chunk ID, signals and
-    /// place), when that text is at most `wholeLeadingRecordCharacters`
+    /// of its strongest chunk among `leading` (same chunk ID, fused score
+    /// and place), when that text is at most `wholeLeadingRecordCharacters`
     /// and fits the budget; `nil` otherwise, and for a record whose one
     /// chunk is already all of it. The record's document is read into
     /// `documents`.
@@ -761,8 +761,12 @@ actor HybridEvidenceRetriever {
     /// paraphrase ("the second item" for a numbered line) leaves the chunk
     /// holding the fact with the lowest share, below the two a note offers;
     /// a short record shown whole always shows it (final diagnosis, RC-A).
-    /// Only the evidence changes: the candidates in the trace, the signals
-    /// and the confidence stay the chunk's.
+    ///
+    /// The block holds the text of every candidate chunk of the record, so
+    /// it carries their best signals (`absorbing`): the relevance gate's
+    /// meaning checks read a block's cosine, and the chunk closest in
+    /// meaning is not the one keyword coverage puts first. The candidates
+    /// in the trace stay as they were.
     private func wholeRecord(
         _ record: UUID?,
         in leading: [Candidate],
@@ -787,7 +791,37 @@ actor HybridEvidenceRetriever {
             endOffset: document.text.utf16.count,
             pageNumber: candidate.chunk.pageNumber
         )
+        let absorbed = leading.filter { $0.chunk.documentID == record }
+        candidate.signals = Self.absorbing(absorbed.map(\.signals), into: candidate.signals)
+        candidate.rawCoverage = absorbed.compactMap(\.rawCoverage).max() ?? candidate.rawCoverage
         return candidate
+    }
+
+    /// `carrier`'s signals raised to the best of `others`: the highest
+    /// cosine, keyword coverage and keyword score (with that score's
+    /// scorer), and every keyword or title match any of them made. A block
+    /// holding several chunks' text matches the question at least as well
+    /// as each of them.
+    static func absorbing(_ others: [RetrievalSignals], into carrier: RetrievalSignals) -> RetrievalSignals {
+        var signals = carrier
+        for other in others {
+            if let cosine = other.cosineSimilarity, cosine > (signals.cosineSimilarity ?? -.infinity) {
+                signals.cosineSimilarity = cosine
+            }
+            if let coverage = other.lexicalCoverage, coverage > (signals.lexicalCoverage ?? -.infinity) {
+                signals.lexicalCoverage = coverage
+            }
+            if let score = other.lexicalScore, score > (signals.lexicalScore ?? -.infinity) {
+                signals.lexicalScore = score
+                signals.lexicalScorer = other.lexicalScorer
+            }
+            if let count = other.queryTermCount, signals.queryTermCount == nil {
+                signals.queryTermCount = count
+            }
+            signals.matchedAllTerms = signals.matchedAllTerms || other.matchedAllTerms
+            signals.titleOrMetadataMatched = signals.titleOrMetadataMatched || other.titleOrMetadataMatched
+        }
+        return signals
     }
 
     /// Every keyword matched (2), a confident keyword coverage or cosine

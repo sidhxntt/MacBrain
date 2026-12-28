@@ -299,6 +299,51 @@ final class BulkEvidenceShareTests: XCTestCase {
         XCTAssertEqual(whole.evidence.map(\.chunkID), [covering.id], "Shown whole, the note keeps the leading chunk's identity.")
         XCTAssertTrue(whole.evidence.first?.excerpt.contains(close.text) == true)
         XCTAssertTrue(whole.evidence.first?.excerpt.contains(covering.text) == true)
+        let block = try XCTUnwrap(whole.evidence.first)
+        XCTAssertEqual(
+            try XCTUnwrap(block.signals.cosineSimilarity), 0.90, accuracy: 0.001,
+            "The block holds the close chunk's text, so it carries its cosine, not the covering chunk's 0.30."
+        )
+        let strict = EvidenceAcceptancePolicy().evaluateStrictSemantic(prompt: "boathouse deposit lake", result: whole)
+        XCTAssertTrue(strict.acceptance.accepted, "The strict meaning tier (0.70) keeps the note.")
+    }
+
+    /// A meaning-only acceptance keeps a short note shown whole when the
+    /// chunk closest in meaning (cosine 0.65) is not the one keyword
+    /// coverage puts first (cosine 0.46). The block carries its best
+    /// chunk's cosine; with the leading chunk's alone, the acceptance
+    /// would fail and the note would be dropped although its text holds
+    /// the close chunk.
+    func testMeaningOnlyAcceptanceKeepsAWholeNoteByItsClosestChunk() async throws {
+        let fixture = try await makeFixture(mailCount: 0, mailText: { _, _ in "" })
+        let chunks = try await fixture.insert(
+            kind: .appleNotes, title: "Weekend",
+            chunks: [
+                ("Boathouse ideas: ask around first.", 0.46),
+                ("Priya brings them over on Saturday morning.", 0.65),
+            ]
+        )
+        let (covering, close) = (chunks[0], chunks[1])
+        let question = "when is the boathouse key handover"
+
+        let split = try await fixture.retriever(.init(wholeLeadingRecordCharacters: 0)).search(question)
+        XCTAssertEqual(
+            split.evidence.filter { $0.sourceTitle == "Weekend" }.map(\.chunkID), [covering.id, close.id],
+            "Keyword coverage puts the covering chunk first."
+        )
+
+        let result = try await fixture.retriever().search(question)
+        let note = result.evidence.filter { $0.sourceTitle == "Weekend" }
+        XCTAssertEqual(note.map(\.chunkID), [covering.id], "One block with the leading chunk's identity.")
+        let block = try XCTUnwrap(note.first)
+        XCTAssertTrue(block.excerpt.contains(close.text))
+        XCTAssertEqual(try XCTUnwrap(block.signals.cosineSimilarity), 0.65, accuracy: 0.001)
+
+        let policy = EvidenceAcceptancePolicy()
+        XCTAssertTrue(policy.evaluateSemantic(allowed: true, result: result).accepted, "Meaning alone accepts the note.")
+        let kept = policy.semanticallySupported(result)
+        XCTAssertEqual(kept.evidence.map(\.chunkID), [covering.id], "The whole note is kept.")
+        XCTAssertTrue(kept.evidence.first?.excerpt.contains(close.text) == true)
     }
 
     // MARK: Fixture

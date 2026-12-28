@@ -35,7 +35,7 @@ Each entry:
 | `connector` | Where the answer lives: `appleNotes`, `appleMail`, `calendar`, `reminders`, `contacts`, `browserProfile`, `messages`, `photos`, `books`, `folder`, `gitRepository`. Empty for public questions. |
 | `expectedItemTitle` | Part of the title of the item that holds the answer (case-insensitive substring). Empty for count, capability, and public questions. A Messages document is one conversation day titled `Messages with <chat> on <Month d, yyyy>` (a long day adds ` (part n)`), so a chat name alone matches every day of that chat; to name the day that holds the answer, include the day: `Team on March 3, 2041`. |
 | `alternateItemTitles` | Optional list. Titles (case-insensitive substrings, any connector) of other items you know hold the same answer, such as a mail that repeats what a message said. Citing one counts as a citation hit; see "The citation check" below. A `TODO` entry skips the question; blank entries are ignored. |
-| `expectedFacts` | Strings that must all appear in the answer, e.g. a name, date, or number. Matching ignores case, accents, extra spaces, and punctuation (except inside numbers such as `3.5` or `2041-01-17`, and inside email addresses), and matches whole words. Keep each fact short. May be `[]`. |
+| `expectedFacts` | Strings that must all appear in the answer, e.g. a name, date, or number. Matching ignores case, accents, extra spaces, and punctuation (except inside numbers such as `3.5` or `2041-01-17`, and inside email addresses), and matches whole words. A date written with a month name (`March 15`, `15 March 2041`, `March 2041`, `March`) also matches the same date written as an ISO date in the answer; see "Dates in facts" below. Keep each fact short. May be `[]`. |
 | `category` | `lookup` (find one item), `structured` (count, newest, next, …), `followUp`, or `public` (general knowledge). |
 | `followUpOf` | Optional. The `id` of the entry asked first in the same conversation. The parent must be runnable too. |
 | `notes` | Optional free text for you; ignored by the harness. |
@@ -119,6 +119,35 @@ fact must still appear in the answer itself, so a duplicate never makes a
 wrong answer correct. The blocks are read back from the chat requests the
 pipeline sent (the last one that carried blocks), held in memory for
 scoring, and never written anywhere; the fact lines likewise.
+
+### Dates in facts
+
+The model often writes a date the source spells out ("due March 15") as an
+ISO date (`2041-03-15`). For `factsMatched` and both Answer correct columns,
+a date the fact writes with a month name therefore also matches an ISO date
+in the answer (`yyyy-mm-dd`, `yyyy-mm`, or `yyyy-mm-ddThh:mm`) that has the
+same month and, where the fact gives them, the same day and year. The rest of
+the fact must still surround the date: `deadline is March 15` matches
+`deadline is 2041-03-15`, not `paid 2041-03-15; the deadline is later`.
+
+- Recognised forms: `March 15`, `March 15, 2041`, `15 March`, `15th of
+  March`, `March 2041`, and a full month name alone, which matches any ISO
+  date in that month. Abbreviations (`Mar 15`, `Sept 2041`) count only with a
+  day or a year, and `May` alone only when it is the whole fact, so a fact
+  such as `you may submit` is never read as a date.
+- A fact with a day needs an ISO date with that day (`March 15` does not
+  match `2041-03`). A different day, month or year never matches.
+- Only the first month-name date in a fact is recognised, and only the
+  answer side may be ISO: a fact written as `2041-03-15` still needs that
+  ISO date in the answer.
+- The citation check's fact-block rule (above) still matches facts
+  literally.
+
+The literal figure is kept beside it, so a run can be compared with one
+scored before this rule: `factsMatchedLiteral`, `answerCorrectLiteral` and
+`answerCorrectModelLiteral` in the JSON, and the "Answer correct (literal)"
+and "Answer correct (model, literal)" columns. The two agree except where an
+answer wrote a month-name date as an ISO date.
 
 The rendered `### Sources` list is not part of the answer for fact matching, so a
 fact is not satisfied by a cited title alone. A count has no item: leave
@@ -317,6 +346,7 @@ per category. Both are also printed to the test log.
 | Citation hit (expected item) | Strict: the answer cites the expected item itself. |
 | Answer correct | The pipeline delivered an answer, every expected fact appears in it, it has a citation hit when `expectedItemTitle` is set, and a public answer passed the leak check. |
 | Answer correct (model) | The same, but an answer that fell back to raw evidence excerpts counts as wrong. |
+| Answer correct (literal), Answer correct (model, literal) | The two columns before, with every expected fact matched literally: a month-name date the answer writes as an ISO date counts as missing (see "Dates in facts"). The strict figure, comparable with runs scored before that rule. |
 | Fallback | Answers that are raw evidence excerpts instead of a model answer (terminal `citation-fallback` or `lexical-fallback`). |
 | Leak failures | Public questions that failed the leak check. |
 | Semantic | Questions where vector search contributed at least one retrieval candidate, out of the questions for which a semantic (vector) step ran. `0/n` means vector search ran but found nothing — on a migrated copy without `embed`, usually because no vectors exist. |
@@ -353,9 +383,11 @@ when a metric does not apply):
 | `hitAt6`, `hitAt16`, `evidenceHit`, `citationHit` | As above. |
 | `citationHitExpected` | The answer cites the expected item itself (strict); `null` without an `expectedItemTitle`. |
 | `citationHitBasis` | Which rule made `citationHit` true: `expected-item`, `alternate-item`, `fact-block`, or `none`; `null` without an `expectedItemTitle`. |
-| `factsMatched` | Every expected fact appears in the answer. |
+| `factsMatched` | Every expected fact appears in the answer, a month-name date also as an ISO date (see "Dates in facts"). |
+| `factsMatchedLiteral` | Every expected fact appears in the answer as written (strict). |
 | `leaked` | Public questions only. |
 | `fallback`, `answerCorrect`, `answerCorrectModel` | As above. |
+| `answerCorrectLiteral`, `answerCorrectModelLiteral` | `answerCorrect` and `answerCorrectModel` with `factsMatchedLiteral` in place of `factsMatched`. |
 | `semanticSearch` | What the semantic step of the last retrieval stage covered, counts only: `matches` (vector candidates), `searched` (sources scored), `pending` (sources still loading when the search stopped waiting), `skipped` (sources over the vector memory cap), `failed` (the question could not be embedded or searched). `null` when no semantic step ran. |
 | `semantic` | `matches` > 0; `null` when no semantic step ran. |
 | `gate` | Why the relevance gate let local evidence in or kept it out; `null` when no retrieval stage ran. Fixed reason codes, flags and scores only, no text: `lexicalAccepted`, `lexicalReason`, `basis` (`none`, `scope`, `identifier`, `keyword`, `named-person`), `topicTieFailed`, `followUp`, `changedTopic`, `publicForm`, `localWording`, `allowsSemantic`, `allowsStrictSemantic`, `strictTierClause`, `semanticAccepted`, `semanticReason`, `asksForUserRecord`, `topCosine`, `topLexicalCoverage`, `semanticCoverageIncomplete`, and the intent check: `intent` (`personal`, `general`, `unavailable` when it gave no label, `null` when it was not asked), `intentLatencyMs`, `intentDecision` (`classifier`, `fallback`, `rules`). |

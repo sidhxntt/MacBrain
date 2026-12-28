@@ -46,6 +46,90 @@ final class EvalScoringTests: XCTestCase {
         XCTAssertEqual(EvalText.prose(of: answer), "Nila Quill owns it. [S1]\n\n")
     }
 
+    // MARK: Month-name dates against ISO dates
+
+    func testMonthNameDateFactMatchesISODateOnlyWhenAsked() {
+        let answer = "The filing deadline is 2041-03-15. [S1]"
+        XCTAssertFalse(EvalText.containsFact("March 15", in: answer), "Literal matching stays strict.")
+        XCTAssertTrue(EvalText.containsFact("March 15", in: answer, dates: .isoEquivalent))
+        XCTAssertTrue(EvalText.containsFact("15 March", in: answer, dates: .isoEquivalent))
+        XCTAssertTrue(EvalText.containsFact("15th of March", in: answer, dates: .isoEquivalent))
+        XCTAssertTrue(EvalText.containsFact("March 15, 2041", in: answer, dates: .isoEquivalent))
+        XCTAssertTrue(EvalText.containsFact("Mar 15", in: answer, dates: .isoEquivalent))
+        XCTAssertTrue(EvalText.containsFact("March 2041", in: answer, dates: .isoEquivalent))
+        XCTAssertTrue(EvalText.containsFact("March", in: answer, dates: .isoEquivalent))
+        XCTAssertTrue(EvalText.containsFact("deadline is March 15", in: answer, dates: .isoEquivalent))
+        XCTAssertTrue(EvalText.containsFact("March 15", in: "Due 2041-03-15T17:00.", dates: .isoEquivalent))
+    }
+
+    func testMonthNameDateFactRejectsISODateThatDisagrees() {
+        let answer = "The filing deadline is 2041-03-15. [S1]"
+        XCTAssertFalse(EvalText.containsFact("March 16", in: answer, dates: .isoEquivalent))
+        XCTAssertFalse(EvalText.containsFact("April 15", in: answer, dates: .isoEquivalent))
+        XCTAssertFalse(EvalText.containsFact("April", in: answer, dates: .isoEquivalent))
+        XCTAssertFalse(EvalText.containsFact("March 15, 2042", in: answer, dates: .isoEquivalent))
+        XCTAssertFalse(EvalText.containsFact("March 2042", in: answer, dates: .isoEquivalent))
+        XCTAssertFalse(EvalText.containsFact("March 15", in: "Some time in 2041-03.", dates: .isoEquivalent),
+                       "A fact with a day needs an ISO date with that day.")
+        XCTAssertFalse(EvalText.containsFact("deadline is March 15", in: "Paid 2041-03-15; the deadline is later.",
+                                             dates: .isoEquivalent),
+                       "The fact's other words must surround the date.")
+        XCTAssertFalse(EvalText.containsFact("March 15", in: "Ticket 2041-0315 and 15-03-2041.", dates: .isoEquivalent))
+        XCTAssertFalse(EvalText.containsFact("Nila Quill", in: answer, dates: .isoEquivalent))
+    }
+
+    func testAmbiguousMonthWordsNeedADayOrYear() {
+        let answer = "Next review 2041-05-02, 2041-03-04."
+        XCTAssertFalse(EvalText.containsFact("you may submit", in: answer, dates: .isoEquivalent))
+        XCTAssertTrue(EvalText.containsFact("May", in: answer, dates: .isoEquivalent), "The month alone is a month.")
+        XCTAssertTrue(EvalText.containsFact("May 2", in: answer, dates: .isoEquivalent))
+        XCTAssertFalse(EvalText.containsFact("mar", in: answer, dates: .isoEquivalent))
+        XCTAssertTrue(EvalText.containsFact("mar 4", in: answer, dates: .isoEquivalent))
+        XCTAssertNil(EvalDateFact(tokens: ["mar"]))
+        XCTAssertNil(EvalDateFact(tokens: ["you", "may", "submit"]))
+        XCTAssertEqual(
+            EvalDateFact(tokens: ["due", "15th", "of", "march", "2041", "noon"]),
+            EvalDateFact(prefix: ["due"], suffix: ["noon"], year: 2041, month: 3, day: 15)
+        )
+    }
+
+    func testScoreCountsISODateAnswerCorrectAndReportsLiteralFigure() {
+        let question = EvalQuestion(
+            id: "notes-deadline", question: "When is the cobalt filing due?", connector: "appleNotes",
+            expectedItemTitle: "Cobalt filing", expectedFacts: ["March 15"], category: .lookup
+        )
+        let note = evidence("S1", title: "Cobalt filing", kind: "appleNotes")
+        func score(_ answer: String) -> EvalQuestionScore {
+            let trace = trace(candidates: [note.item], evidence: [note], answer: answer)
+            return EvalScoring.score(question, outcome: outcome(trace, answer: answer))
+        }
+
+        let iso = score("It is due 2041-03-15. [S1]")
+        XCTAssertEqual(iso.citationHit, true)
+        XCTAssertTrue(iso.factsMatched)
+        XCTAssertTrue(iso.answerCorrect)
+        XCTAssertTrue(iso.answerCorrectModel)
+        XCTAssertEqual(iso.factsMatchedLiteral, false)
+        XCTAssertEqual(iso.answerCorrectLiteral, false)
+        XCTAssertEqual(iso.answerCorrectModelLiteral, false)
+
+        let named = score("It is due March 15. [S1]")
+        XCTAssertTrue(named.answerCorrect)
+        XCTAssertEqual(named.factsMatchedLiteral, true)
+        XCTAssertEqual(named.answerCorrectLiteral, true)
+        XCTAssertEqual(named.answerCorrectModelLiteral, true)
+
+        let wrong = score("It is due 2041-03-16. [S1]")
+        XCTAssertFalse(wrong.factsMatched)
+        XCTAssertFalse(wrong.answerCorrect)
+        XCTAssertEqual(wrong.answerCorrectLiteral, false)
+
+        let row = EvalSummaryRow(group: "overall", scores: [iso, named, wrong])
+        XCTAssertEqual(row.answerCorrect.rendered, "2/3 (67%)")
+        XCTAssertEqual(row.answerCorrectLiteral.rendered, "1/3 (33%)")
+        XCTAssertEqual(row.answerCorrectModelLiteral.rendered, "1/3 (33%)")
+    }
+
     // MARK: Title matcher
 
     func testTitleMatcherIsCaseInsensitiveSubstring() {
@@ -558,17 +642,17 @@ final class EvalScoringTests: XCTestCase {
 
         XCTAssertEqual(EvalReportRenderer.fileStem(generatedAt: generatedAt, revision: "abc1234"), "20261220-090507-abc1234")
         XCTAssertEqual(table, """
-        | Group | n | hit@6 | hit@16 | MRR | Evidence hit | Citation hit | Citation hit (expected item) | Answer correct | Answer correct (model) | Fallback | Leak failures | Semantic | Citation supported |
-        |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-        | overall | 2 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 2/2 (100%) | 2/2 (100%) | 0 | 0 | – | – |
-        | (none) | 1 | – | – | – | – | – | – | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – | – |
-        | appleNotes | 1 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – | – |
+        | Group | n | hit@6 | hit@16 | MRR | Evidence hit | Citation hit | Citation hit (expected item) | Answer correct | Answer correct (model) | Answer correct (literal) | Answer correct (model, literal) | Fallback | Leak failures | Semantic | Citation supported |
+        |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+        | overall | 2 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 2/2 (100%) | 2/2 (100%) | 2/2 (100%) | 2/2 (100%) | 0 | 0 | – | – |
+        | (none) | 1 | – | – | – | – | – | – | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – | – |
+        | appleNotes | 1 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – | – |
         """)
         XCTAssertEqual(categoryTable, """
-        | Group | n | hit@6 | hit@16 | MRR | Evidence hit | Citation hit | Citation hit (expected item) | Answer correct | Answer correct (model) | Fallback | Leak failures | Semantic | Citation supported |
-        |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-        | lookup | 1 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – | – |
-        | public | 1 | – | – | – | – | – | – | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – | – |
+        | Group | n | hit@6 | hit@16 | MRR | Evidence hit | Citation hit | Citation hit (expected item) | Answer correct | Answer correct (model) | Answer correct (literal) | Answer correct (model, literal) | Fallback | Leak failures | Semantic | Citation supported |
+        |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+        | lookup | 1 | 1/1 (100%) | 1/1 (100%) | 0.50 | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – | – |
+        | public | 1 | – | – | – | – | – | – | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 1/1 (100%) | 0 | 0 | – | – |
         """)
         XCTAssertTrue(markdown.hasPrefix("# NotchBrain eval 20261220-090507-abc1234\n"))
         XCTAssertTrue(markdown.contains("- Questions skipped: 3 (invalid 1, unfilled 2)"))
@@ -604,6 +688,7 @@ final class EvalScoringTests: XCTestCase {
             "id", "category", "connector", "route", "terminal", "candidateCount", "evidenceCount",
             "latencyMs", "expectedRank", "hitAt6", "hitAt16", "evidenceHit", "citationHit",
             "citationHitExpected", "citationHitBasis", "factsMatched", "leaked", "fallback", "answerCorrect", "answerCorrectModel",
+            "factsMatchedLiteral", "answerCorrectLiteral", "answerCorrectModelLiteral",
             "semanticSearch", "semantic", "gate", "citationSupport", "derivedExpectation",
         ]
 
@@ -1040,7 +1125,10 @@ final class EvalScoringTests: XCTestCase {
             factsMatched: correct, leaked: leaked, fallback: fallback,
             answerCorrect: correct, answerCorrectModel: correct && !fallback,
             citationHitExpected: evidence,
-            citationHitBasis: evidence.map { $0 ? .expectedItem : .noHit }
+            citationHitBasis: evidence.map { $0 ? .expectedItem : .noHit },
+            factsMatchedLiteral: correct,
+            answerCorrectLiteral: correct,
+            answerCorrectModelLiteral: correct && !fallback
         )
     }
 }

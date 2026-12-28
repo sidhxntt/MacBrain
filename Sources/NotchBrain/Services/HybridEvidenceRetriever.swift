@@ -371,9 +371,10 @@ actor HybridEvidenceRetriever {
     ///     second chunks fill only the slots left, so that federated lists
     ///     that bring in more documents are not displaced by a document's
     ///     second chunk; only the leading record may offer its second chunk
-    ///     at once (`RetrievalConfiguration.leadingRecordChunks`). The
-    ///     result keeps the fused order. The keyword stage, whose evidence
-    ///     the relevance gate reads, does not use it.
+    ///     at once (`RetrievalConfiguration.leadingRecordChunks`), or, when
+    ///     it is short, its whole text as one block in place of its chunks
+    ///     (`wholeRecord`). The result keeps the fused order. The keyword
+    ///     stage, whose evidence the relevance gate reads, does not use it.
     ///   - probeScope: Read further copies of a recurring bulk document
     ///     (`probeRecurringInstances`) within this scope; `nil` (the keyword
     ///     stage) reads none.
@@ -443,10 +444,29 @@ actor HybridEvidenceRetriever {
             titles[candidate.chunk.documentID] = headers[candidate.chunk.documentID]?.title
         }
         ranked += probedKept
-        let leadingRecord = documentsFirst ? leadingRecord(in: leading) : nil
-        var picked = select(
+        let record = documentsFirst ? leadingRecord(in: leading) : nil
+        var documents = [UUID: StoredDocument]()
+        var wholePicked: [Candidate]?
+        if let whole = try await wholeRecord(record, in: leading, documents: &documents) {
+            // The record's chunks give way to its whole text, at the place
+            // its strongest chunk holds; the slots they took go to other
+            // documents.
+            let offered = leading.compactMap { candidate -> Candidate? in
+                guard candidate.chunk.documentID == whole.chunk.documentID else { return candidate }
+                return candidate.chunk.id == whole.chunk.id ? whole : nil
+            }
+            let picked = select(from: Self.documentsFirst(offered), limit: limit)
+            // When what ranks before it leaves too little of the budget,
+            // the record offers its chunks, as a longer one does.
+            if picked.contains(where: { $0.chunk.id == whole.chunk.id }) { wholePicked = picked }
+        }
+        var picked = wholePicked ?? select(
             from: documentsFirst
-                ? Self.documentsFirst(leading, leadingRecord: leadingRecord, chunks: configuration.leadingRecordChunks)
+                ? Self.documentsFirst(
+                    leading,
+                    leadingRecord: offersFurtherChunks ? record : nil,
+                    chunks: configuration.leadingRecordChunks
+                )
                 : leading,
             limit: limit
         )
@@ -454,7 +474,10 @@ actor HybridEvidenceRetriever {
             let place = Dictionary(leading.enumerated().map { ($1.chunk.id, $0) }, uniquingKeysWith: min)
             picked.sort { place[$0.chunk.id, default: .max] < place[$1.chunk.id, default: .max] }
         }
-        let documents = try await database.storedDocuments(ids: picked.map(\.chunk.documentID))
+        let unread = Set(picked.map(\.chunk.documentID)).subtracting(documents.keys)
+        if !unread.isEmpty {
+            documents.merge(try await database.storedDocuments(ids: Array(unread))) { read, _ in read }
+        }
         let selected = picked.filter { documents[$0.chunk.documentID] != nil }
 
         let evidence = selected.enumerated().compactMap { index, candidate -> RetrievalEvidence? in
@@ -708,15 +731,97 @@ actor HybridEvidenceRetriever {
         return firsts + rest
     }
 
-    /// The document whose further chunks `documentsFirst` offers at once:
-    /// the first candidate when it is of a non-bulk kind, or else the first
-    /// non-bulk document whose strongest chunk is competitive. `nil` when
-    /// there is none, or `leadingRecordChunks` turns this off.
+    /// The leading record: the first candidate when it is of a non-bulk
+    /// kind, or else the first non-bulk document whose strongest chunk is
+    /// competitive. `nil` when there is none. It is shown whole when short
+    /// (`wholeRecord`), and otherwise offers its further chunks at once
+    /// (`documentsFirst`, `offersFurtherChunks`).
     private func leadingRecord(in ordered: [Candidate]) -> UUID? {
-        guard configuration.leadingRecordChunks > 1, configuration.maximumEvidencePerDocument > 1,
-              let first = ordered.first else { return nil }
+        guard let first = ordered.first else { return nil }
         if !isBulk(first) { return first.chunk.documentID }
         return ordered.first { !isBulk($0) && isCompetitive($0) }?.chunk.documentID
+    }
+
+    /// Whether the leading record offers its further chunks at once:
+    /// `leadingRecordChunks` turns this off at 1 or less, and so does a
+    /// per-document cap of one chunk.
+    private var offersFurtherChunks: Bool {
+        configuration.leadingRecordChunks > 1 && configuration.maximumEvidencePerDocument > 1
+    }
+
+    /// The leading record as one candidate holding its whole text, in place
+    /// of its strongest chunk among `leading` (same chunk ID, fused score
+    /// and place), when that text is at most `wholeLeadingRecordCharacters`
+    /// and fits the budget; `nil` otherwise, and for a record whose one
+    /// chunk is already all of it. The record's document is read into
+    /// `documents`.
+    ///
+    /// Which of a document's chunks lead is chosen by the share of the
+    /// question's words each holds (`leadingWithStrongestChunk`). A
+    /// paraphrase ("the second item" for a numbered line) leaves the chunk
+    /// holding the fact with the lowest share, below the two a note offers;
+    /// a short record shown whole always shows it (final diagnosis, RC-A).
+    ///
+    /// The block holds the text of every candidate chunk of the record, so
+    /// it carries their best signals (`absorbing`): the relevance gate's
+    /// meaning checks read a block's cosine, and the chunk closest in
+    /// meaning is not the one keyword coverage puts first. The candidates
+    /// in the trace stay as they were.
+    private func wholeRecord(
+        _ record: UUID?,
+        in leading: [Candidate],
+        documents: inout [UUID: StoredDocument]
+    ) async throws -> Candidate? {
+        let maximum = min(configuration.wholeLeadingRecordCharacters, configuration.contextCharacterBudget)
+        guard let record, maximum > 0,
+              var candidate = leading.first(where: { $0.chunk.documentID == record })
+        else { return nil }
+        documents.merge(try await database.storedDocuments(ids: [record])) { read, _ in read }
+        guard let document = documents[record],
+              document.text.count <= maximum,
+              document.text != candidate.chunk.text,
+              document.text.contains(where: { !$0.isWhitespace })
+        else { return nil }
+        candidate.chunk = StoredChunk(
+            id: candidate.chunk.id,
+            documentID: candidate.chunk.documentID,
+            sourceID: candidate.chunk.sourceID,
+            text: document.text,
+            startOffset: 0,
+            endOffset: document.text.utf16.count,
+            pageNumber: candidate.chunk.pageNumber
+        )
+        let absorbed = leading.filter { $0.chunk.documentID == record }
+        candidate.signals = Self.absorbing(absorbed.map(\.signals), into: candidate.signals)
+        candidate.rawCoverage = absorbed.compactMap(\.rawCoverage).max() ?? candidate.rawCoverage
+        return candidate
+    }
+
+    /// `carrier`'s signals raised to the best of `others`: the highest
+    /// cosine, keyword coverage and keyword score (with that score's
+    /// scorer), and every keyword or title match any of them made. A block
+    /// holding several chunks' text matches the question at least as well
+    /// as each of them.
+    static func absorbing(_ others: [RetrievalSignals], into carrier: RetrievalSignals) -> RetrievalSignals {
+        var signals = carrier
+        for other in others {
+            if let cosine = other.cosineSimilarity, cosine > (signals.cosineSimilarity ?? -.infinity) {
+                signals.cosineSimilarity = cosine
+            }
+            if let coverage = other.lexicalCoverage, coverage > (signals.lexicalCoverage ?? -.infinity) {
+                signals.lexicalCoverage = coverage
+            }
+            if let score = other.lexicalScore, score > (signals.lexicalScore ?? -.infinity) {
+                signals.lexicalScore = score
+                signals.lexicalScorer = other.lexicalScorer
+            }
+            if let count = other.queryTermCount, signals.queryTermCount == nil {
+                signals.queryTermCount = count
+            }
+            signals.matchedAllTerms = signals.matchedAllTerms || other.matchedAllTerms
+            signals.titleOrMetadataMatched = signals.titleOrMetadataMatched || other.titleOrMetadataMatched
+        }
+        return signals
     }
 
     /// Every keyword matched (2), a confident keyword coverage or cosine
@@ -1097,7 +1202,10 @@ struct Federation: Equatable, Sendable {
 /// A fused chunk. Its document and source are read once fusion is done
 /// (`HybridEvidenceRetriever.makeResult`).
 private struct Candidate: Sendable {
-    let chunk: StoredChunk
+    /// The chunk; for a short leading record shown whole
+    /// (`HybridEvidenceRetriever.wholeRecord`), its strongest chunk's
+    /// identity with the record's whole text.
+    var chunk: StoredChunk
     /// First-seen order, the last tie-breaker.
     let order: Int
     /// `StoredSource.kind`, set once the sources are read.

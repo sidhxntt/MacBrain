@@ -307,6 +307,31 @@ struct DatedCountAnswerTests {
         #expect(onlyPhotos.text.hasPrefix("You have 1 photo taken on Wed 2 Dec:"), "\(onlyPhotos.text)")
     }
 
+    @Test("The split by type adds up to the total when some items have no type", arguments: [false, true])
+    func photosSplitCountsItemsWithoutAType(inMemory: Bool) async throws {
+        let fixture = try await DatedCountFixture.make(inMemory: inMemory, kind: .photos) { source in
+            [
+                photo(source, "a", created: "2026-12-03T00:10:00Z"),
+                photo(source, "b", created: "2026-12-03T12:00:00Z"),
+                photo(source, "c", created: "2026-12-03T23:50:00Z", type: "Video"),
+                photo(source, "d", created: "2026-12-03T13:00:00Z", type: ""),
+                photo(source, "e", created: "2026-12-02T10:00:00Z", type: ""),
+                photo(source, "f", created: "2026-12-02T11:00:00Z", type: ""),
+            ]
+        }
+        let mixed = await fixture.service.answer(
+            for: try #require(structured("How many photos did I take on 3 December 2026?")), scope: nil
+        )
+        #expect(
+            mixed.text.hasPrefix("You have 4 items (2 photos, 1 item of unknown type, 1 video) taken on Thu 3 Dec:"),
+            "\(mixed.text)"
+        )
+        let untypedOnly = await fixture.service.answer(
+            for: try #require(structured("How many photos did I take on 2 December 2026?")), scope: nil
+        )
+        #expect(untypedOnly.text.hasPrefix("You have 2 photos taken on Wed 2 Dec:"), "\(untypedOnly.text)")
+    }
+
     @Test("Messages on a day count messages, not conversation days", arguments: [false, true])
     func messagesOnADay(inMemory: Bool) async throws {
         let fixture = try await DatedCountFixture.make(inMemory: inMemory, kind: .messages) { source in

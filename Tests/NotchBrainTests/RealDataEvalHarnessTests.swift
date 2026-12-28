@@ -245,14 +245,17 @@ final class RealDataEvalHarnessTests: XCTestCase {
         for content in ["Larkspur", "offsite", "Gym", "Ana"] {
             XCTAssertFalse(written.contains(content), "Results must not contain document or answer text.")
         }
+        XCTAssertEqual(result.report.factLineReadFailures, 0)
+        XCTAssertTrue(written.contains("- Fact-line reads failed: 0\n"))
         // The expected item's fact line, read from the index the way the
         // runner reads it.
+        let databaseURL = directory.appendingPathComponent("macbrain.sqlite")
         let lines = try EvalFactBlock.expectedFactLines(
             for: EvalQuestion(
                 id: "duplicate", question: "Q?", connector: "appleNotes", expectedItemTitle: "OFFSITE PLAN",
                 expectedFacts: ["Larkspur Hall"], category: .lookup
             ),
-            databaseURL: directory.appendingPathComponent("macbrain.sqlite")
+            databaseURL: databaseURL
         )
         XCTAssertEqual(lines, ["the offsite venue is larkspur hall booked by ana for the march retreat"])
         XCTAssertEqual(try EvalFactBlock.expectedFactLines(
@@ -260,8 +263,25 @@ final class RealDataEvalHarnessTests: XCTestCase {
                 id: "x", question: "Q?", connector: "appleMail", expectedItemTitle: "offsite plan",
                 expectedFacts: ["Larkspur Hall"], category: .lookup
             ),
-            databaseURL: directory.appendingPathComponent("macbrain.sqlite")
+            databaseURL: databaseURL
         ), [], "Only documents of the expected connector are read.")
+
+        // The run's title list gives the same lines and is read once per
+        // connector, then reused.
+        let titles = EvalDocumentTitles(databaseURL: databaseURL)
+        XCTAssertEqual(try EvalFactBlock.expectedFactLines(
+            for: EvalQuestion(
+                id: "duplicate", question: "Q?", connector: "appleNotes", expectedItemTitle: "offsite plan",
+                expectedFacts: ["Larkspur Hall"], category: .lookup
+            ),
+            databaseURL: databaseURL,
+            titles: titles
+        ), lines)
+        let notes = try titles.documents(connector: "appleNotes")
+        XCTAssertTrue(notes.contains { $0.title.localizedCaseInsensitiveContains("offsite plan") })
+        try FileManager.default.removeItem(at: databaseURL)
+        XCTAssertEqual(try titles.documents(connector: "appleNotes"), notes, "A list already read is not read again.")
+        XCTAssertThrowsError(try titles.documents(connector: "appleMail"))
     }
 
     func testFallbackAnswerCountsOnlyInTheLenientColumn() async throws {

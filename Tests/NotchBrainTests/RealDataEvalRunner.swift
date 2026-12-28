@@ -141,6 +141,8 @@ struct RealDataEvalRunner {
         }
 
         var scores = [EvalQuestionScore]()
+        let documentTitles = EvalDocumentTitles(databaseURL: databaseURL)
+        var factLineReadFailures = 0
         for conversation in plan.conversations {
             var historyAfterTurn = [[ChatMessage]]()
             for turn in conversation.turns {
@@ -151,11 +153,18 @@ struct RealDataEvalRunner {
                     makeResponder: makeResponder
                 )
                 // A fact line that cannot be read only makes the fact-block
-                // rule stricter.
-                let factLines = (try? EvalFactBlock.expectedFactLines(
-                    for: turn.question,
-                    databaseURL: databaseURL
-                )) ?? []
+                // rule stricter; the summary counts the questions it hit.
+                let factLines: [String]
+                do {
+                    factLines = try EvalFactBlock.expectedFactLines(
+                        for: turn.question,
+                        databaseURL: databaseURL,
+                        titles: documentTitles
+                    )
+                } catch {
+                    factLines = []
+                    factLineReadFailures += 1
+                }
                 scores.append(EvalScoring.score(turn.question, outcome: outcome, expectedFactLines: factLines))
                 historyAfterTurn.append(history + [
                     ChatMessage(role: .user, text: turn.question.question),
@@ -173,7 +182,8 @@ struct RealDataEvalRunner {
             embeddingModel: embeddingModel,
             skipped: plan.skipped,
             questions: scores,
-            preparation: preparation
+            preparation: preparation,
+            factLineReadFailures: factLineReadFailures
         )
         return try write(report)
     }

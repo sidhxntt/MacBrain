@@ -153,6 +153,47 @@ final class CitationSupportCheckTests: XCTestCase {
         )
     }
 
+    func testAShortNameInsideALongerAddressWordDoesNotHold() {
+        let visit = [evidence(
+            "S1", title: "Saved pages",
+            "Exported bookmarks.html, opened trademark.io/search and getlumen.io/start, then mailed ops@hollowmarkets.io."
+        )]
+
+        XCTAssertEqual(
+            unsupported("The export was made by Mark [S1].", visit), ["Mark"],
+            "Four letters in the middle or at the end of a longer word are chance."
+        )
+        XCTAssertEqual(unsupported("The search was run by Trade [S1].", visit), [], "A segment's start is a boundary.")
+        XCTAssertEqual(unsupported("The page belongs to Lumen [S1].", visit), [], "Five letters may end a segment.")
+        XCTAssertEqual(
+            unsupported("The ops team is at Markets [S1].", visit), [],
+            "Six or more letters may sit anywhere in a segment."
+        )
+        XCTAssertEqual(unsupported("The ops team is at Arke [S1].", visit), ["Arke"])
+        XCTAssertEqual(unsupported("The ops team is at Llowm [S1].", visit), ["Llowm"])
+        XCTAssertEqual(
+            unsupported("The page was saved by Ark [S1].", visit), ["Ark"],
+            "Fewer than four letters never match inside an address."
+        )
+    }
+
+    func testAHyphenatedNameHoldsWithItsPartsJoinedInAnAddress() {
+        let mail = [evidence("S1", title: "Mail", "Sent from joann@quillworks.io.")]
+        let other = [evidence("S1", title: "Mail", "Sent from joan@quillworks.io.")]
+
+        XCTAssertEqual(
+            unsupported("It was Jo-Ann [S1].", mail), [],
+            "Neither part is long enough alone; joined they are the email's name."
+        )
+        XCTAssertEqual(unsupported("It was Jo-Ann [S1].", other), ["Jo-Ann"])
+        XCTAssertEqual(unsupported("It was Jo-Anna [S1].", mail), ["Jo-Anna"])
+        let bakery = [evidence("S1", title: "Bakery", "Order from jo-annbakes.com/menu today.")]
+        XCTAssertEqual(
+            unsupported("Order from Jo-Ann [S1].", bakery), [],
+            "Joined across the host's hyphen: the whole host starts with the name."
+        )
+    }
+
     func testANameFromTheQuestionStillNeedsTheBlockForEveryOtherClaim() {
         let visit = [evidence("S1", title: "Visit", "Harbor Plumbing is booked for 23 December at nine.")]
         let question = "Is Priya from Harbor Plumbing coming on 24 December at ten?"

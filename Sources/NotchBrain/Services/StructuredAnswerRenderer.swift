@@ -174,8 +174,12 @@ struct StructuredAnswerRenderer: Sendable {
         case "Photo": noun = Self.plural(result.totalCount, "photo", "photos")
         default:
             // Every item counts; when they are of several types the split
-            // follows ("12 items (10 photos, 2 videos)").
-            let types = result.breakdown.filter { $0.value > 0 }
+            // follows ("12 items (10 photos, 2 videos)"). Items indexed
+            // without a type are named too, so the split adds up to the
+            // total; when no item has a type they are all called photos.
+            var types = result.breakdown.filter { $0.value > 0 }
+            let untyped = result.totalCount - types.values.reduce(0, +)
+            if untyped > 0, !types.isEmpty { types[Self.untypedMedia] = untyped }
             if types.count > 1 || types.keys.contains(where: { $0 != "Photo" }) {
                 noun = Self.plural(result.totalCount, "item", "items") + " (" + Self.mediaSplit(types) + ")"
             } else {
@@ -200,6 +204,10 @@ struct StructuredAnswerRenderer: Sendable {
         }
     }
 
+    /// The `mediaSplit` key of items indexed without a media type: never a
+    /// stored value, which is never empty.
+    private static let untypedMedia = ""
+
     /// "10 photos, 2 videos": most common type first.
     private static func mediaSplit(_ counts: [String: Int]) -> String {
         counts.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
@@ -208,6 +216,7 @@ struct StructuredAnswerRenderer: Sendable {
                 case "Photo": ("photo", "photos")
                 case "Video": ("video", "videos")
                 case "Audio": ("audio item", "audio items")
+                case untypedMedia: ("item of unknown type", "items of unknown type")
                 default: ("other item", "other items")
                 }
                 return "\(count) \(count == 1 ? singular : plural)"

@@ -656,6 +656,7 @@ final class EvalScoringTests: XCTestCase {
         """)
         XCTAssertTrue(markdown.hasPrefix("# NotchBrain eval 20261220-090507-abc1234\n"))
         XCTAssertTrue(markdown.contains("- Questions skipped: 3 (invalid 1, unfilled 2)"))
+        XCTAssertTrue(markdown.contains("- Fact-line reads failed: 0\n"))
         XCTAssertTrue(markdown.contains("## By connector\n\n" + table))
         XCTAssertTrue(markdown.contains("## By category\n\n" + categoryTable))
         XCTAssertEqual(
@@ -668,6 +669,32 @@ final class EvalScoringTests: XCTestCase {
         XCTAssertEqual(decoded.questions, report.questions)
         XCTAssertEqual(decoded.skipped, report.skipped)
         XCTAssertEqual(decoded.categorySummary.map(\.group), ["lookup", "public"])
+    }
+
+    func testFailedFactLineReadsAreCountedInTheSummary() throws {
+        let report = EvalRunReport(
+            generatedAt: .now, revision: "abc1234", chatModel: "qwen3:8b", embeddingModel: "nomic-embed-text",
+            skipped: [:],
+            questions: [score("notes-owner", connector: "appleNotes", rank: 1, evidence: true, correct: true)],
+            factLineReadFailures: 2
+        )
+
+        XCTAssertTrue(EvalReportRenderer.markdown(report).contains(
+            "- Fact-line reads failed: 2 (those questions were scored with the stricter citation rule)\n"
+        ))
+        let json = try EvalReportRenderer.json(report)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: json) as? [String: Any])
+        XCTAssertEqual(object["factLineReadFailures"] as? Int, 2)
+        XCTAssertEqual(try JSONDecoder.iso8601.decode(EvalRunReport.self, from: json).factLineReadFailures, 2)
+
+        // A report written before the count existed still decodes.
+        var older = object
+        older.removeValue(forKey: "factLineReadFailures")
+        let olderReport = try JSONDecoder.iso8601.decode(
+            EvalRunReport.self, from: JSONSerialization.data(withJSONObject: older)
+        )
+        XCTAssertNil(olderReport.factLineReadFailures)
+        XCTAssertTrue(EvalReportRenderer.markdown(olderReport).contains("- Fact-line reads failed: 0\n"))
     }
 
     func testPerQuestionJSONCarriesEveryMetricKeyWithExplicitNulls() throws {
@@ -885,7 +912,7 @@ final class EvalScoringTests: XCTestCase {
         XCTAssertNil(EvalFactBlock.bestContextOverlap(of: "the 85 and 10:30", with: ["[10:30] is 85 to the"], facts: ["85"]))
     }
 
-    func testEveryFactMustBeInTheCitedBlockAndTwoFactsNeedNoContext() {
+    func testEveryFactMustBeInTheCitedBlockAndTwoFactsInTheExcerptNeedNoContext() {
         let question = EvalQuestion(
             id: "messages-assigned", question: "Who took the migration and by when?", connector: "messages",
             expectedItemTitle: "Messages with Team", expectedFacts: ["Fara Snow", "Friday"], category: .lookup
@@ -907,11 +934,37 @@ final class EvalScoringTests: XCTestCase {
             EvalScoring.score(question, outcome: uncitedHolder).citationHitBasis, EvalCitationBasis.noHit,
             "Only a block the answer cites counts."
         )
-        // A fact in the block's header (who sent it) is what the model saw.
+        // A fact only the block's header holds (who sent it, a weekday) is
+        // what the model saw, but says nothing about the content: the
+        // content must then share context with a line of the expected item.
         let header = blockTrace([
             ("S1", "Fara Snow migration Friday", "appleMail", "I'll take it."),
         ], answer: "Fara Snow, by Friday. [S1]")
-        XCTAssertEqual(EvalScoring.score(question, outcome: header).citationHitBasis, .factBlock)
+        let senderOnly = blockTrace([
+            ("S1", "Fara Snow", "appleMail", "Pizza on Friday."),
+        ], answer: "Fara Snow, by Friday. [S1]")
+        let senderAndContext = blockTrace([
+            ("S1", "Fara Snow", "appleMail", "I'll take the database migration, done by Friday."),
+        ], answer: "Fara Snow, by Friday. [S1]")
+        let lines = EvalFactBlock.factLines(
+            in: "[10:30] Fara Snow: I'll take the database migration by Friday",
+            facts: question.expectedFacts
+        )
+        XCTAssertEqual(EvalScoring.score(question, outcome: header).citationHitBasis, EvalCitationBasis.noHit)
+        XCTAssertEqual(
+            EvalScoring.score(question, outcome: header, expectedFactLines: lines).citationHitBasis, EvalCitationBasis.noHit
+        )
+        XCTAssertEqual(
+            EvalScoring.score(question, outcome: senderOnly, expectedFactLines: lines).citationHitBasis, EvalCitationBasis.noHit,
+            "Two facts, one only in the header, and an unrelated excerpt."
+        )
+        XCTAssertEqual(
+            EvalScoring.score(question, outcome: senderAndContext, expectedFactLines: lines).citationHitBasis, .factBlock
+        )
+        XCTAssertEqual(
+            EvalScoring.score(question, outcome: senderAndContext).citationHitBasis, EvalCitationBasis.noHit,
+            "No line of the expected item to compare with."
+        )
     }
 
     func testAQuestionThatNamesASourceOnlyAcceptsDuplicatesFromIt() {

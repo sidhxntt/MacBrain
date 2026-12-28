@@ -23,6 +23,7 @@ SWIFTPM_CACHE_DIR="/tmp/macbrain-swiftpm-cache"
 
 pkill -x "$APP_NAME" >/dev/null 2>&1 || true
 pkill -x "$LEGACY_APP_NAME" >/dev/null 2>&1 || true
+rm -rf "$DIST_DIR/$LEGACY_APP_NAME.app"
 
 cd "$ROOT_DIR"
 mkdir -p "$CLANG_CACHE_DIR" "$SWIFTPM_CACHE_DIR"

@@ -601,7 +601,7 @@ struct CitationSupportCheck: Sendable {
             "today", "tomorrow", "yesterday", "tonight", "morning", "afternoon", "evening", "night",
             "am", "pm", "utc", "gmt", "ist", "est", "pst", "cet", "ok", "okay",
             // The app, the Mac and the sources.
-            "macbrain", "mac", "macos", "apple", "icloud", "markdown",
+            "macbrain", "notchbrain", "mac", "macos", "apple", "icloud", "markdown",
             "notes", "note", "mail", "messages", "message", "calendar", "reminders", "reminder",
             "photos", "contacts", "safari", "chrome", "books", "folder", "folders", "files", "file",
             "source", "sources", "block", "blocks", "title", "content", "reference", "item",

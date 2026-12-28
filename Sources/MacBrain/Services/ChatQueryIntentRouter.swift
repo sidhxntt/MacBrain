@@ -161,7 +161,7 @@ struct ChatQueryIntentRouter: Sendable {
             "who owns the ", "who is the rollback owner", "target date for project",
             "release handoff", "beta handoff", "rollback owner", "target date",
             "decision did the team", "action items from the",
-            "changed in the launch plan", "internal deadline", "status of macbrain",
+            "changed in the launch plan", "internal deadline", "status of macbrain", "status of notchbrain",
             "approved the migration", "planning document", "did riya decide",
             "customer escalation summary", "team owns the local index", "codename for the upcoming release",
             "project handoff", "did we agree to ship", "blockers were recorded",

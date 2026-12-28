@@ -2988,7 +2988,11 @@ struct LocalAnchor: Sendable {
     /// record never mentions ("Tesla tax credits", "the japan rail pass").
     /// The words after the name may be the rest of its title, what a record
     /// holds ("Zephyr deadline"), or a word of the record ("the projector
-    /// need …").
+    /// need …"). A reporting verb ("What does the Zephyr budget say …?")
+    /// asks what the record holds too, when the question refers to the
+    /// record and not to a public thing that shares one of its words
+    /// (`refersToWholeRecord`): "What does the Bible say …?" over a
+    /// reminder "Bible study" asks the book.
     static func usesOwnNameAsRecord(_ name: String, in tokens: [String], item: RetrievalEvidence) -> Bool {
         let title = Set(SourceVocabulary.normalize(item.sourceTitle).tokens)
         let chunk = SourceVocabulary.normalize(item.excerpt).tokens
@@ -3003,10 +3007,38 @@ struct LocalAnchor: Sendable {
             if next.contains(where: \.isNumber) || (next.count <= 2 && !FollowUpResolver.functionWords.contains(next)) {
                 return false
             }
+            if reportingVerbs.contains(next), refersToWholeRecord(at: index, in: tokens, title: title) { return true }
             return FollowUpResolver.functionWords.contains(next) || FollowUpResolver.speakerWords.contains(next)
                 || isRecordFrame(next) || isRecordFrame(singular(next)) || questionRecordWords.contains(next)
                 || isParticiple(next) || held.contains(next) || held.contains(singular(next))
         }
+    }
+
+    /// Verbs that ask what a record holds when its name is their subject:
+    /// "What does the Zephyr budget say about travel?", "Which owner does
+    /// my Zephyr budget mention?". Their past participles ("stated",
+    /// "mentioned", "showed") already read as a record's (`isParticiple`).
+    private static let reportingVerbs: Set<String> = [
+        "say", "says", "said", "state", "states", "mention", "mentions", "show", "shows", "shown",
+    ]
+
+    /// Whether the run of `title`'s words around `index` refers to the
+    /// record itself: it holds two or more of the title's content words
+    /// ("the Zephyr budget"), or a possessive opens it ("my Zephyr"). One
+    /// word after "the" may name a public thing that shares it ("the
+    /// Bible" for "Bible study", "the Constitution" for an event
+    /// "Constitution").
+    private static func refersToWholeRecord(at index: Int, in tokens: [String], title: Set<String>) -> Bool {
+        var start = index
+        while start > 0, title.contains(tokens[start - 1]) { start -= 1 }
+        var end = index + 1
+        while end < tokens.count, title.contains(tokens[end]) { end += 1 }
+        let run = tokens[start..<end]
+        let possessives: Set<String> = ["my", "our", "your"]
+        if start > 0, possessives.contains(tokens[start - 1]) { return true }
+        if run.contains(where: possessives.contains) { return true }
+        let content = title.filter { $0.count > 1 && !genericTitleWords.contains($0) }
+        return content.intersection(run).count >= 2
     }
 
     /// Frame words any record holds: what it says.

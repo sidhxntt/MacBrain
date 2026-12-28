@@ -428,6 +428,65 @@ struct QuestionIntentGateTests {
         }
     }
 
+    /// Round 5 (RC-D): a reporting verb after a record's title ("What does
+    /// the Zephyr budget say …?") asks what the record holds, like a frame
+    /// word. A public thing that shares one word of the title ("the Bible"
+    /// over "Bible study", "the Constitution" over an event "Constitution")
+    /// is still not the record.
+    @Test("A reporting verb after a record's title names the record; a public namesake still does not")
+    func reportingVerbAfterRecordTitle() async throws {
+        func item(_ kind: SourceConnectorKind, _ title: String, _ text: String) -> RetrievalEvidence {
+            RetrievalEvidence(
+                citationID: "S1", chunkID: UUID(), sourceTitle: title, sourceType: kind.rawValue,
+                sourcePath: "", sourceDate: nil, excerpt: text, startOffset: 0, endOffset: text.utf16.count,
+                pageNumber: nil, score: 1, signals: RetrievalSignals(cosineSimilarity: 1)
+            )
+        }
+        let policy = EvidenceAcceptancePolicy()
+        let budget = item(.appleNotes, "Zephyr budget", "The Zephyr project budget is 40k for the quarter, owner Meera, due on 30 June.")
+        for question in [
+            "How many line items does the Zephyr budget say there are?", "What does the Zephyr budget say about travel?",
+            "What does my Zephyr budget mention for hotels?", "What does the Zephyr budget show for the quarter?",
+            "What does my Zephyr say about the owner?", "Which owner does the Zephyr budget state?",
+        ] {
+            let form = QuestionForm(question)
+            #expect(LocalAnchor.namesRecordByTitle(budget, form: form), "\(question)")
+            #expect(policy.tiesToRecord(budget, form: form, countsLifeReferences: false), "\(question)")
+        }
+        // A one-word use of the name after "the" is not enough for a
+        // reporting verb: the public thing is asked what it says.
+        #expect(!LocalAnchor.usesOwnNameAsRecord("zephyr", in: QuestionForm("What does the Zephyr say about delays?").tokens, item: budget))
+
+        let study = item(.reminders, "Bible study", "Bible study group at 7pm with Ana, bring the workbook.")
+        let constitution = item(.calendar, "Constitution", "Constitution day talk at the town hall, 10am.")
+        for (record, question) in [
+            (study, "What does the Bible say about forgiveness?"), (study, "What does the bible say about lying?"),
+            (study, "What does the Bible state about honesty?"), (constitution, "What does the Constitution say about free speech?"),
+            (constitution, "What does the constitution mention about voting?"),
+        ] {
+            let form = QuestionForm(question)
+            #expect(!LocalAnchor.namesRecordByTitle(record, form: form), "\(question)")
+            #expect(!policy.tiesToRecord(record, form: form, countsLifeReferences: false), "\(question)")
+            #expect(!LocalAnchor(form: form, evidence: [record]).namesOwnRecordInPublicForm, "\(question)")
+        }
+
+        // Through the pipeline with a general label: the record named by
+        // its title stays, a neighbour by topic does not.
+        let question = "What does the Zephyr budget say about the owner?"
+        let fixture = try await HybridRetrievalFixture(
+            notes: Self.corpus,
+            queryVectors: [question: Self.vector(of: "Zephyr budget")],
+            intentClassifier: StubIntentClassifier { _ in .general }
+        )
+        defer { fixture.removeTemporaryFiles() }
+        try await fixture.ask(question)
+        let trace = try #require(fixture.traces.last)
+        #expect(trace.evidence.map(\.item.documentTitle).contains("Zephyr budget"), "\(trace.evidence.map(\.item.documentTitle))")
+        #expect(fixture.lastPromptText.contains("PRIV-ZEPHYR"))
+        #expect(!fixture.lastPromptText.contains("PRIVATE-LEAK"))
+        #expect(trace.gate?.intent == .general && trace.gate?.intentDecision == .classifier)
+    }
+
     @Test("First-person wording about the user's own items is read as such")
     func ownItemsWording() {
         for question in [

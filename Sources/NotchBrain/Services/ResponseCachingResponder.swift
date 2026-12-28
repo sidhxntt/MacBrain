@@ -58,7 +58,13 @@ struct ResponseCacheKey: Sendable, Hashable {
     ///    (dated Photos, typed Messages sender and day counts, message sums
     ///    in the reply), and passive or pronoun subjects name no sender
     ///    (fixes B1, B2).
-    static let pipelineVersion = 10
+    /// 11: a short leading own record is shown whole, a cited reply that
+    ///    says nothing beyond the question is asked once for the answer,
+    ///    reporting verbs and which/what before a record noun scope the
+    ///    question, address names are held only at segment boundaries,
+    ///    untyped photos are counted and header-only fact blocks are
+    ///    stricter (fixes D1, D3, D4, D5, D6).
+    static let pipelineVersion = 11
 
     let value: String
     let model: String

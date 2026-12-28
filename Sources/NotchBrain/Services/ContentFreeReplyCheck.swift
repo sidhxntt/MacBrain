@@ -11,15 +11,23 @@ import Foundation
 /// appointment on Tuesday?"), and so may a reply that says yes, no or not;
 /// both are exempt.
 ///
+/// A speaker word ("you", "your") is content when the question has none:
+/// it then answers a who or whose question ("You booked the flight [S1]."
+/// to "Who booked the flight?"). When the question has one ("Which site did
+/// I use …"), the reply's speaker words only turn the question around.
+///
 /// Pure and text-only: it never logs and never sees the blocks.
 enum ContentFreeReplyCheck {
     static func isContentFree(_ reply: String, question: String) -> Bool {
         guard !isPolar(question) else { return false }
         let prose = CitationValidator.removingCitationMarkers(from: reply)
         guard !statesPolarity(prose) else { return false }
-        let asked = Set(words(in: question).map(stem))
+        let questionWords = words(in: question)
+        let asked = Set(questionWords.map(stem))
+        let questionNamesASpeaker = questionWords.contains(where: speakerWords.contains)
         return words(in: prose).allSatisfy { word in
             if word.allSatisfy(\.isNumber) { return asked.contains(word) }
+            if speakerWords.contains(word) { return questionNamesASpeaker }
             return word.count < 2 || replyFunctionWords.contains(word) || asked.contains(stem(word))
         }
     }
@@ -84,18 +92,23 @@ enum ContentFreeReplyCheck {
         "so", "and", "but", "hey", "ok", "okay", "also", "then", "well", "um", "quick", "question",
     ]
 
-    /// Words that carry no answer of their own: function words, the
-    /// speakers, what the user asks the assistant to do, and words that
-    /// only point at a source block ("mentioned in", "according to").
+    /// The speakers: the user and the assistant, in either person.
+    private static let speakerWords: Set<String> = FollowUpResolver.speakerWords
+        .union(["yourself", "myself", "ours", "yours", "ourselves", "yourselves"])
+
+    /// Words that carry no answer of their own: function words, what the
+    /// user asks the assistant to do, and words that only point at a source
+    /// block ("mentioned in", "according to"). Speaker words are judged
+    /// apart, against the question.
     private static let replyFunctionWords: Set<String> = FollowUpResolver.functionWords
-        .union(FollowUpResolver.speakerWords)
+        .subtracting(speakerWords)
         .union(FollowUpResolver.requestVerbs)
         .union([
             "am", "being", "into", "onto", "over", "under", "after", "before", "during", "between",
             "through", "via", "per", "within", "just", "only", "some", "any", "all", "each", "every",
             "both", "other", "such", "own", "same", "very", "while", "up", "out", "off", "down", "now",
             "currently", "recently", "previously", "ago", "something", "someone", "anything", "thing",
-            "things", "yourself", "myself", "ours", "yours", "named", "called", "titled", "labeled",
+            "things", "named", "called", "titled", "labeled",
             "labelled", "mentioned", "listed", "shown", "found", "noted", "stated", "say", "says", "said",
             "told", "according", "block", "blocks", "source", "sources", "record", "records", "entry",
             "entries", "item", "items", "document", "documents", "answer", "information", "info",

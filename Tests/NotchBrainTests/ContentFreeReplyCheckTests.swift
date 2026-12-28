@@ -42,6 +42,25 @@ struct ContentFreeReplyCheckTests {
         #expect(!ContentFreeReplyCheck.isContentFree(reply, question: question))
     }
 
+    @Test("The user named as the answer to a who or whose question is content", arguments: [
+        ("Who booked the flight?", "You booked the flight [S1]."),
+        ("Who was the invoice sent to?", "The invoice was sent to you [S1]."),
+        ("Whose card was used?", "Your card was used [S1]."),
+        ("Whose card was used?", "Yours [S1]."),
+    ])
+    func speakerAnswers(question: String, reply: String) {
+        #expect(!ContentFreeReplyCheck.isContentFree(reply, question: question))
+    }
+
+    @Test("Speaker words only turn the question around when the question has one", arguments: [
+        ("Which site did I use to track my browser?", "The site you used to track your browser is in [S6]."),
+        ("Who did I email the report to?", "You emailed the report to [S1]."),
+        ("Whose card did we use?", "The card you used is in [S1]."),
+    ])
+    func speakerRestatements(question: String, reply: String) {
+        #expect(ContentFreeReplyCheck.isContentFree(reply, question: question))
+    }
+
     @Test("A number counts as content unless the question wrote it")
     func numbers() {
         #expect(!ContentFreeReplyCheck.isContentFree("Room 12 [S1].", question: "Which room is the meeting in?"))

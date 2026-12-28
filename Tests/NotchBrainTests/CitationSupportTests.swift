@@ -530,6 +530,35 @@ final class CitationSupportResponderTests: XCTestCase {
         }
     }
 
+    func testTheUserNamedAsTheAnswerToAWhoQuestionIsNotContentFree() async throws {
+        let reply = "You booked Harbor Plumbing for Thursday [S2]."
+        let fixture = try await makeFixture(answers: [reply, "Never asked for."])
+
+        let answer = try await fixture.ask("Who booked Harbor Plumbing for Thursday?")
+
+        XCTAssertEqual(fixture.traces.last?.terminal, "ready")
+        XCTAssertFalse(fixture.traces.last?.evidence.isEmpty ?? true, "The reply was checked against blocks.")
+        XCTAssertEqual(fixture.provider.chatCallCount, 1, "No corrective request.")
+        XCTAssertTrue(answer.hasPrefix(reply), answer)
+        XCTAssertEqual(fixture.traces.last?.citationSupport?.contentFree, false)
+    }
+
+    func testASpeakerRestatementOfTheQuestionIsStillContentFree() async throws {
+        let fixture = try await makeFixture(answers: [
+            "The plumber you booked for Thursday is in [S2].",
+            "You booked Harbor Plumbing for Thursday at nine [S2].",
+            "Never asked for.",
+        ])
+
+        let answer = try await fixture.ask("Which plumber did I book for Thursday?")
+
+        XCTAssertEqual(fixture.traces.last?.terminal, "ready")
+        XCTAssertEqual(fixture.provider.chatCallCount, 2, "One corrective request.")
+        XCTAssertTrue(answer.hasPrefix("You booked Harbor Plumbing for Thursday at nine [S2]."), answer)
+        XCTAssertEqual(fixture.traces.last?.citationSupport?.contentFree, true)
+        XCTAssertEqual(fixture.traces.last?.citationSupport?.retryContentFree, false)
+    }
+
     func testCorrectionMaySayNotFound() async throws {
         let fixture = try await makeFixture(answers: ["Harbor Plumbing quoted 520 dollars [S1].", "NOT_IN_SOURCES"])
 

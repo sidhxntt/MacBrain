@@ -1,6 +1,6 @@
 # NotchBrain documentation
 
-NotchBrain is a native, local-first macOS knowledge assistant. It puts an edge-attached sidebar beside the work already on a Mac, searches only sources a user has explicitly connected, and produces evidence-grounded local answers.
+NotchBrain is a native, local-first macOS knowledge assistant. It puts an edge-attached sidebar beside the work already on a Mac and searches only sources a user has explicitly connected. Questions about those sources get cited answers from local evidence. General questions are answered by the same local model without local records. The model runs in Ollama on the same Mac; there is no hosted model. Today NotchBrain answers questions. It does not take actions in other apps.
 
 This documentation is candid about delivery state:
 
@@ -8,21 +8,33 @@ This documentation is candid about delivery state:
 - **Verified** means focused automated tests or a recorded acceptance artifact exercise the behavior. It is not a blanket claim that every macOS permission or model/runtime combination has been manually exercised.
 - **Planned** means a design or product direction exists but is not a current product guarantee.
 
+The [architecture page](architecture.md) uses its own per-layer status words (Done, Partial, Open, Planned).
+
+## Current state
+
+- The answer-accuracy work of December 2026 is on the `answer-accuracy` branch. It is not yet merged into `main`.
+- It added a real-data eval harness, hybrid keyword and vector retrieval with rank fusion, a local intent check in front of the relevance gate, typed queries for dates, people and status, and a citation support check. See [Roadmap: answer-accuracy work](roadmap.md#answer-accuracy-work-december-2026).
+- On 55 real-data questions at full scale, the round-5 head (53f708c) answers 47/55 correctly in two runs, 43/55 when only citations of the expected item count. The questions are silver ground truth written by Claude, not by the user. See [Features](features.md#evidence-grounded-retrieval--implemented-foundation).
+- The main open risk: the relevance gate fails the unseen held-out v4 set (general-question leaks 19/130, generic-"I" 8/20). Held-out v1 and v2 are unchanged. See [Intent check and relevance gate](retrieval-citations-memory.md#intent-check-and-relevance-gate).
+- Other open items include a release gate (there is no CI), a reranker, and defence against instructions hidden in indexed content. The [architecture checklist](architecture.md#checklist) lists every layer's status.
+
 ## Start here
 
 1. [Overview](overview.md) — problem, users, product boundary, and vocabulary.
-2. [Architecture](architecture.md) — ownership boundaries, data flow, local persistence, and graceful-degradation rules.
+2. [Architecture](architecture.md) — the request path, Step 0 and the nine agent layers (model, prompt, knowledge, tools, context, access, guardrails, cost, evals), each with its status and gaps, plus a release checklist.
 3. [Features](features.md) — what a user can do today and what each capability deliberately does not do.
 4. [Engineering challenges](engineering-challenges.md) — the hard problems, treatments, evidence, and remaining limits.
 5. [Engineering implementation guide](implementation-guide.md) — source-level ownership and verification for every feature group.
 6. [Technology stack](technology-stack.md) — technology choices and trade-offs.
 7. [Connectors and indexing](connectors-and-indexing.md) and [retrieval, citations, and memory](retrieval-citations-memory.md) — the local knowledge pipeline.
-8. [Privacy and permissions](privacy-and-permissions.md) — consent boundaries and recovery behavior.
-9. [Conclusion](conclusion.md) — the product’s core architectural commitments and current evidence boundary.
+8. [Privacy and permissions](privacy-and-permissions.md) — consent boundaries, recovery behavior, and known gaps.
+9. [Development and verification](development.md) — build, test, the real-data eval, and evidence levels.
+10. [Roadmap and delivery status](roadmap.md) — what is delivered, what is hardening work, and what is only planned.
+11. [Conclusion](conclusion.md) — the product’s core architectural commitments and current evidence boundary.
 
 ## How NotchBrain was built
 
-The build sequence separates native-shell risk, local-data correctness, and model behavior so a polished chat surface never hides an unsafe knowledge pipeline.
+The build sequence separates native-shell risk, local-data correctness, and model behavior so a polished chat surface never hides an unsafe knowledge pipeline. The phase pages are history. They describe each phase as it was built.
 
 | Phase | Question it answers | Detail |
 | --- | --- | --- |
@@ -33,18 +45,25 @@ The build sequence separates native-shell risk, local-data correctness, and mode
 | 5 | Can selected sources be refreshed without silently broadening access? | [Connectors and indexing](phases/phase-5-indexing.md) |
 | 6–9 | Can evidence, conversations, memory, and live context remain bounded? | [Knowledge workflow](phases/phase-6-9-knowledge-workflow.md) |
 | 10 | Can the product be hardened and released without overstating proof? | [Hardening and release](phases/phase-10-hardening-release.md) |
+| Later | Are answers right on a full real index, and can that be measured? | [Answer-accuracy work](roadmap.md#answer-accuracy-work-december-2026) |
+
+The answer-accuracy work changed parts of phases 5 and 6–9: the chunker, keyword ranking, vectors, fusion, the relevance gate, typed queries, and citation checks. Phase 10's release work is still open: there is no release gate, and builds are signed only locally, not for distribution or notarized. For current behavior, read [Architecture](architecture.md) rather than the phase pages.
 
 ## Finding a topic
 
 | If you want to understand… | Read… |
 | --- | --- |
 | Why a cited answer is different from a fluent answer | [Retrieval, citations, and memory](retrieval-citations-memory.md) and [Challenge 4](engineering-challenges.md#4-keeping-a-fluent-answer-tied-to-real-evidence) |
+| How a question is labelled personal or general, and why some leak | [Intent check and relevance gate](retrieval-citations-memory.md#intent-check-and-relevance-gate) |
+| How date, person, and count questions are answered | [Typed connector queries](retrieval-citations-memory.md#typed-connector-queries) |
 | Why indexing never exposes a partial replacement | [Connectors and indexing](connectors-and-indexing.md) and [Challenge 2](engineering-challenges.md#2-refreshing-personal-data-without-half-built-search) |
 | How permissions and personal data are bounded | [Privacy and permissions](privacy-and-permissions.md) |
 | Which class or actor owns a capability | [Engineering implementation guide](implementation-guide.md) |
 | How to build, test, or publish the Wiki | [Development and verification](development.md) and [Wiki publishing](../wiki-publishing.md) |
+| How answer accuracy is measured | [Real-data eval](development.md#real-data-eval) and [the answer-accuracy report](../plans/2026-12-20-answer-accuracy-report.md#final-verification-and-round-5) |
 | What is not yet a release promise | [Roadmap and delivery status](roadmap.md) |
+| Which agent layers are done, partial, or open | [Architecture checklist](architecture.md#checklist) |
 
 ## Documentation maintenance rule
 
-When behavior changes, update the relevant implementation-guide row and feature/challenge narrative in the same change. Do not promote a planned connector, permission, model backend, or action into present tense merely because a design exists. Keep implemented, tested, and manual-runtime evidence separate.
+When behavior changes, update the relevant implementation-guide row, the feature/challenge narrative, and the layer's status line in [Architecture](architecture.md) in the same change. Do not promote a planned connector, permission, model backend, or action into present tense merely because a design exists. Keep implemented, tested, and manual-runtime evidence separate. Quote eval figures with their run name and commit.

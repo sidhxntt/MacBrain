@@ -4,16 +4,30 @@ NotchBrain starts with a narrow promise: a user should be able to ask about sele
 
 The build order is the architecture. The native panel comes first because system-level UX must be predictable. Explicit permissions and transactional local storage come next because retrieval cannot be trustworthy if a source is invisible, partial, or stale. Local inference comes after evidence can be bounded, and memories remain separate so continuity does not become fabricated provenance. Live context and broader connectors grow only through the same consent, scope, and failure rules.
 
+The answer-accuracy work in December 2026 came after those phases. It added hybrid keyword and vector search, a relevance gate with an intent check, a citation support check, typed read-only queries, and a real-data eval. The full layer-by-layer state is in [Architecture](architecture.md).
+
 ## Core conclusions
 
-- **The local database is the record of searchable knowledge.** Connectors feed it through complete committed states; search does not read a connector’s partial in-flight scan.
-- **Evidence is different from model prose.** Retrieval and citation validation preserve provenance, while the model is instructed to acknowledge uncertainty.
-- **Consent is part of the data model.** A connector, a temporary attachment, and a macOS permission are not interchangeable grants.
+- **The local database is the record of searchable knowledge.** Connectors feed it through complete committed states; search does not read a connector’s partial in-flight scan. A change of embedding model or chunker re-embeds or re-chunks only what is affected.
+- **Evidence is different from model prose.** The grounded prompt answers only from cited source blocks, or replies with a fixed not-found token. `CitationSupportCheck` checks that each cited sentence's numbers, dates and names appear in its blocks. A failing answer gets one retry, then the raw evidence is shown.
+- **Using local evidence at all is its own decision.** The intent check labels a question personal or general, and `EvidenceAcceptancePolicy` decides whether any local evidence is used. This keeps a user's notes out of a general answer.
+- **Structured questions use typed operations.** Date, person, status and folder questions run read-only functions on the local store. The model never writes SQL.
+- **Consent is part of the data model.** A connector, a temporary attachment, and a macOS permission are not interchangeable grants. Eligibility is checked in code on every read.
 - **Graceful degradation is a product behavior.** A failed connector, vector path, or local model must narrow available behavior rather than make unrelated knowledge disappear.
-- **Honest evidence boundaries matter.** Unit tests demonstrate deterministic contracts; real macOS permissions, local model setup, window behavior, and personal-corpus quality need manual acceptance.
+- **Honest evidence boundaries matter.** Unit tests demonstrate deterministic contracts. The real-data eval answers 47/55 at full scale (43/55 by the strict rule), with 0 leaks, but its questions are silver ground truth that the user did not review. Real macOS permissions, local model setup, and window behavior still need manual acceptance.
+
+## What is still open
+
+- The relevance gate fails the unseen held-out set v4: 14.6% general-question leaks against a 5% target, and 8/20 generic-"I" leaks. Held-out v1 and v2 are unchanged.
+- Nothing tells the model that retrieved text is data, not instructions, and no test indexes content with hidden instructions.
+- There is no CI and no release gate. `make test` and `make eval` are run by hand.
+- There is no reranker. Greetings still call the model.
+- Actions are designed in `docs/todos/agentic-action-layer.md` but not built. Today NotchBrain only answers.
+
+See the [architecture checklist](architecture.md#checklist) and the [Roadmap](roadmap.md).
 
 ## Suggested reading paths
 
-New contributors should read [Overview](overview.md), [Architecture](architecture.md), and [Engineering challenges](engineering-challenges.md). Engineers changing a feature should start at the [implementation guide](implementation-guide.md), then read its relevant [phase narrative](index.md#how-notchbrain-was-built) and tests. Release work should use [Development and verification](development.md), the stress/acceptance artifacts, and [Roadmap](roadmap.md) rather than treating a test run as the complete operational story.
+New contributors should read [Overview](overview.md), [Architecture](architecture.md), and [Engineering challenges](engineering-challenges.md). Engineers changing a feature should start at the [implementation guide](implementation-guide.md), then read its relevant [phase narrative](index.md#how-notchbrain-was-built) and tests. Engineers changing retrieval or answers should also read the [accuracy report](../plans/2026-12-20-answer-accuracy-report.md) and re-run `make eval`. Release work should use [Development and verification](development.md), the stress/acceptance artifacts, and [Roadmap](roadmap.md) rather than treating a test run as the complete operational story.
 
 NotchBrain is therefore best understood as an explicit local-knowledge architecture: source access, committed storage, scoped retrieval, evidence, inference, and user-visible control remain separate on purpose. That separation is what allows richer connectors and future actions to be added without erasing the product’s privacy and provenance contract.

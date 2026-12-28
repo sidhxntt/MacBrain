@@ -652,8 +652,8 @@ struct EmbeddingVectorStorageTests {
     /// nomic-embed-text is stored at).
     @Test(.timeLimit(.minutes(30)))
     func sqliteBackedSearchLoadsEachSourceOnceThenAnswersFromMemory() async throws {
-        let scale = ProcessInfo.processInfo.environment["MACBRAIN_VECTOR_SCALE"].flatMap(Int.init) ?? 2_000
-        let dimension = ProcessInfo.processInfo.environment["MACBRAIN_VECTOR_DIMENSION"].flatMap(Int.init) ?? 256
+        let scale = MacBrainEnvironment.current["MACBRAIN_VECTOR_SCALE"].flatMap(Int.init) ?? 2_000
+        let dimension = MacBrainEnvironment.current["MACBRAIN_VECTOR_DIMENSION"].flatMap(Int.init) ?? 256
         let sourceCount = 4
         let chunksPerDocument = 500
         let generator = SyntheticEmbeddingVectors(dimension: dimension, poolSize: max(1 << 18, 2 * scale + dimension + 1))

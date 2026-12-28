@@ -448,7 +448,7 @@ struct EmbeddingVectorIndexTests {
     /// example 500000 x 256); the bound scales with the amount of data.
     @Test(.timeLimit(.minutes(10)))
     func topKOverFiftyThousandVectorsStaysUnderTheHandoffBound() async throws {
-        let environment = ProcessInfo.processInfo.environment
+        let environment = MacBrainEnvironment.current
         let rowCount = environment["MACBRAIN_VECTOR_BENCH_ROWS"].flatMap(Int.init) ?? 50_000
         let dimension = environment["MACBRAIN_VECTOR_BENCH_DIMENSION"].flatMap(Int.init) ?? 768
         let limit = 16

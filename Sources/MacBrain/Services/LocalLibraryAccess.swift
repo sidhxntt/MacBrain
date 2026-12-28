@@ -313,6 +313,10 @@ enum LocalSQLiteAccess {
     }
 
     static let snapshotDirectoryPrefix = "MacBrain-sqlite-snapshot-"
+    /// Copies left behind by builds from before the product was renamed. They
+    /// are swept like current ones so that a crash under the old name does
+    /// not leave a copy of a library in the temporary directory for good.
+    static let legacySnapshotDirectoryPrefix = "NotchBrain-sqlite-snapshot-"
     /// A copy whose owning process still appears to be running is only removed
     /// once it is older than this, which covers a process ID that was reused.
     private static let staleSnapshotAge: TimeInterval = 3_600
@@ -516,9 +520,12 @@ enum LocalSQLiteAccess {
         ) else { return false }
         var keptACopy = false
         let cutoff = now.addingTimeInterval(-staleSnapshotAge)
-        for entry in entries where entry.lastPathComponent.hasPrefix(snapshotDirectoryPrefix) {
-            let owner = entry.lastPathComponent
-                .dropFirst(snapshotDirectoryPrefix.count)
+        for entry in entries {
+            let name = entry.lastPathComponent
+            guard let prefix = [snapshotDirectoryPrefix, legacySnapshotDirectoryPrefix]
+                .first(where: { name.hasPrefix($0) }) else { continue }
+            let owner = name
+                .dropFirst(prefix.count)
                 .split(separator: "-", maxSplits: 1)
                 .first
                 .flatMap { pid_t($0) }

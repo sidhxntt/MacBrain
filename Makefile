@@ -1,8 +1,19 @@
 APP_NAME := MacBrain
+# The executable's name before the product was renamed. stop and status also
+# look for it so that a copy launched from an older build is not left running.
+LEGACY_APP_NAME := NotchBrain
 BUNDLE_ID := com.macbrain.app
 BUILD_SCRIPT := script/build_and_run.sh
 TEST_ENV := CLANG_MODULE_CACHE_PATH=/tmp/macbrain-clang-cache SWIFTPM_CACHE_PATH=/tmp/macbrain-swiftpm-cache
 PERMISSION_RESET ?= 0
+# The NOTCHBRAIN_* names from before the rename still work when the
+# MACBRAIN_* ones are not set; the tests read them the same way.
+ifdef NOTCHBRAIN_EVAL_PREPARE
+MACBRAIN_EVAL_PREPARE ?= $(NOTCHBRAIN_EVAL_PREPARE)
+endif
+ifdef NOTCHBRAIN_EVAL_PREPARED_CACHE
+MACBRAIN_EVAL_PREPARED_CACHE ?= $(NOTCHBRAIN_EVAL_PREPARED_CACHE)
+endif
 MACBRAIN_EVAL_PREPARE ?= rechunk,embed
 MACBRAIN_EVAL_PREPARED_CACHE ?= 1
 
@@ -29,10 +40,15 @@ start:
 	bash $(BUILD_SCRIPT)
 
 stop:
-	@if pgrep -x "$(APP_NAME)" >/dev/null; then \
-		pkill -TERM -x "$(APP_NAME)"; \
-		echo "MacBrain closed"; \
-	else \
+	@stopped=0; \
+	for name in "$(APP_NAME)" "$(LEGACY_APP_NAME)"; do \
+		if pgrep -x "$$name" >/dev/null; then \
+			pkill -TERM -x "$$name"; \
+			echo "$$name closed"; \
+			stopped=1; \
+		fi; \
+	done; \
+	if [ "$$stopped" = "0" ]; then \
 		echo "MacBrain is not running"; \
 	fi
 	@if [ "$(PERMISSION_RESET)" = "1" ]; then \
@@ -66,6 +82,8 @@ verify:
 status:
 	@if pgrep -x "$(APP_NAME)" >/dev/null; then \
 		echo "MacBrain is running"; \
+	elif pgrep -x "$(LEGACY_APP_NAME)" >/dev/null; then \
+		echo "MacBrain is running from an older build named $(LEGACY_APP_NAME); make stop closes it"; \
 	else \
 		echo "MacBrain is not running"; \
 	fi

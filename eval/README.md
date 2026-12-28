@@ -200,6 +200,9 @@ next run.
 | `MACBRAIN_EVAL_PREPARED_CACHE_DIR` | `eval/snapshots` in this checkout |
 | `MACBRAIN_EVAL_INTENT` | on (the app's intent check, asked with `MACBRAIN_LIVE_CHAT_MODEL`, in front of the rule gate); `off` measures the rule gate alone |
 
+The older `NOTCHBRAIN_*` spelling of each variable is still read when the
+`MACBRAIN_*` one is not set.
+
 To score against a fixed copy of your data (for example one taken before an
 index-format change), put the copy in `eval/snapshots/<name>/` and set
 `MACBRAIN_EVAL_DATA_DIR` to that directory.

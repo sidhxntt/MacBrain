@@ -6,7 +6,7 @@ import XCTest
 /// See `eval/README.md` for the questions file and the environment variables.
 final class RealDataEvalTests: XCTestCase {
     func testRealDataEval() async throws {
-        let environment = ProcessInfo.processInfo.environment
+        let environment = MacBrainEnvironment.current
         try XCTSkipUnless(
             environment["MACBRAIN_EVAL"] == "1",
             "Set MACBRAIN_EVAL=1 (or run `make eval`) to score the real pipeline against eval/questions.local.json."

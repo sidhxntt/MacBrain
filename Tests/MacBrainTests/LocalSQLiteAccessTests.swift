@@ -421,6 +421,28 @@ struct LocalSQLiteAccessTests {
         #expect(fileManager.fileExists(atPath: ownCopy.path))
     }
 
+    @Test("Copies left under the product's old name are swept like current ones")
+    func legacySnapshotsAreRemoved() throws {
+        defer { LocalLibraryFixture.remove(directory) }
+        let fileManager = FileManager.default
+        let parent = fastOptions.snapshotParentDirectory
+        func legacyCopy(_ suffix: String) throws -> URL {
+            let url = parent.appendingPathComponent(
+                LocalSQLiteAccess.legacySnapshotDirectoryPrefix + suffix, isDirectory: true)
+            try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
+            return url
+        }
+        let deadProcess = try legacyCopy("2147483646-\(UUID().uuidString)")
+        let runningProcess = try legacyCopy("\(getppid())-\(UUID().uuidString)")
+        let unrelated = parent.appendingPathComponent("NotchBrain-other", isDirectory: true)
+        try fileManager.createDirectory(at: unrelated, withIntermediateDirectories: true)
+
+        #expect(LocalSQLiteAccess.removeAbandonedSnapshots(in: parent), "A live copy remains")
+        #expect(!fileManager.fileExists(atPath: deadProcess.path))
+        #expect(fileManager.fileExists(atPath: runningProcess.path))
+        #expect(fileManager.fileExists(atPath: unrelated.path))
+    }
+
     @Test("A copy that fails on a companion file or the destination is not blamed on Full Disk Access")
     func copyFailuresAreNotPermissionDenials() throws {
         defer { LocalLibraryFixture.remove(directory) }

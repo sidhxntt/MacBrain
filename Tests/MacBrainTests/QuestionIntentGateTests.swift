@@ -639,10 +639,10 @@ struct QuestionIntentGateTests {
     /// against the local chat model, labels and latency only.
     @Test(
         "Live: the local model labels synthetic questions, with latency",
-        .enabled(if: ProcessInfo.processInfo.environment["MACBRAIN_LIVE_INTENT"] == "1")
+        .enabled(if: MacBrainEnvironment.current["MACBRAIN_LIVE_INTENT"] == "1")
     )
     func liveLatency() async throws {
-        let model = ProcessInfo.processInfo.environment["MACBRAIN_LIVE_CHAT_MODEL"] ?? "qwen3:8b"
+        let model = MacBrainEnvironment.current["MACBRAIN_LIVE_CHAT_MODEL"] ?? "qwen3:8b"
         let classifier = OllamaQuestionIntentClassifier(client: OllamaClient(), timeout: .seconds(30))
         let questions: [(QuestionIntentInput, QuestionIntent)] = [
             (.init(question: "When is my dentist appointment?"), .personal),

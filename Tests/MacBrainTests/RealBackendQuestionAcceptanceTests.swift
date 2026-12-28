@@ -5,7 +5,7 @@ import XCTest
 final class RealBackendQuestionAcceptanceTests: XCTestCase {
     func testManualQuestionsReachTheProductionBackend() async throws {
         try XCTSkipUnless(
-            ProcessInfo.processInfo.environment["MACBRAIN_REAL_BACKEND_QUESTIONS"] == "1",
+            MacBrainEnvironment.current["MACBRAIN_REAL_BACKEND_QUESTIONS"] == "1",
             "Set MACBRAIN_REAL_BACKEND_QUESTIONS=1 to run the user-approved local-data acceptance check."
         )
 
@@ -18,7 +18,7 @@ final class RealBackendQuestionAcceptanceTests: XCTestCase {
                 guard question.hasPrefix("- ") else { return nil }
                 return String(question.dropFirst(2))
             }
-        let limit = Int(ProcessInfo.processInfo.environment["MACBRAIN_REAL_BACKEND_QUESTION_LIMIT"] ?? "0") ?? 0
+        let limit = Int(MacBrainEnvironment.current["MACBRAIN_REAL_BACKEND_QUESTION_LIMIT"] ?? "0") ?? 0
         let selectedQuestions = limit > 0 ? Array(questions.prefix(limit)) : questions
         XCTAssertFalse(selectedQuestions.isEmpty)
 
@@ -28,8 +28,8 @@ final class RealBackendQuestionAcceptanceTests: XCTestCase {
         let responder = StreamingChatResponder(
             provider: OllamaProvider(client: OllamaClient(retryLimit: 0, firstTokenTimeout: .seconds(30))),
             repository: repository,
-            selectedModel: { ProcessInfo.processInfo.environment["MACBRAIN_LIVE_CHAT_MODEL"] ?? "qwen3:8b" },
-            selectedEmbeddingModel: { ProcessInfo.processInfo.environment["MACBRAIN_LIVE_EMBEDDING_MODEL"] ?? "nomic-embed-text" },
+            selectedModel: { MacBrainEnvironment.current["MACBRAIN_LIVE_CHAT_MODEL"] ?? "qwen3:8b" },
+            selectedEmbeddingModel: { MacBrainEnvironment.current["MACBRAIN_LIVE_EMBEDDING_MODEL"] ?? "nomic-embed-text" },
             fallback: LocalMockChatResponder(),
             providerStatusTimeout: .seconds(8),
             retrievalTimeout: .seconds(10)

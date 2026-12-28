@@ -4,16 +4,16 @@ import XCTest
 
 final class OllamaLiveIntegrationTests: XCTestCase {
     private static var chatModel: String {
-        ProcessInfo.processInfo.environment["MACBRAIN_LIVE_CHAT_MODEL"] ?? "qwen3:8b"
+        MacBrainEnvironment.current["MACBRAIN_LIVE_CHAT_MODEL"] ?? "qwen3:8b"
     }
 
     private static var embeddingModel: String {
-        ProcessInfo.processInfo.environment["MACBRAIN_LIVE_EMBEDDING_MODEL"] ?? "nomic-embed-text"
+        MacBrainEnvironment.current["MACBRAIN_LIVE_EMBEDDING_MODEL"] ?? "nomic-embed-text"
     }
 
     func testLocalOllamaServesConfiguredModelsEmbeddingAndVisibleChatTokens() async throws {
         try XCTSkipUnless(
-            ProcessInfo.processInfo.environment["MACBRAIN_LIVE_OLLAMA"] == "1",
+            MacBrainEnvironment.current["MACBRAIN_LIVE_OLLAMA"] == "1",
             "Set MACBRAIN_LIVE_OLLAMA=1 to exercise the local Ollama service."
         )
 
@@ -41,7 +41,7 @@ final class OllamaLiveIntegrationTests: XCTestCase {
 
     func testLocalOllamaCanAnswerFromInjectedMacContext() async throws {
         try XCTSkipUnless(
-            ProcessInfo.processInfo.environment["MACBRAIN_LIVE_OLLAMA"] == "1",
+            MacBrainEnvironment.current["MACBRAIN_LIVE_OLLAMA"] == "1",
             "Set MACBRAIN_LIVE_OLLAMA=1 to exercise the local Ollama service."
         )
 
@@ -76,7 +76,7 @@ final class OllamaLiveIntegrationTests: XCTestCase {
 
     func testLocalOllamaGroundsASyntheticConnectedSource() async throws {
         try XCTSkipUnless(
-            ProcessInfo.processInfo.environment["MACBRAIN_LIVE_OLLAMA"] == "1",
+            MacBrainEnvironment.current["MACBRAIN_LIVE_OLLAMA"] == "1",
             "Set MACBRAIN_LIVE_OLLAMA=1 to exercise the local Ollama service."
         )
 
@@ -138,7 +138,7 @@ final class OllamaLiveIntegrationTests: XCTestCase {
     /// that the token itself never reaches the caller.
     func testLocalOllamaSaysWhenItsSourcesDoNotHoldTheAnswer() async throws {
         try XCTSkipUnless(
-            ProcessInfo.processInfo.environment["MACBRAIN_LIVE_OLLAMA"] == "1",
+            MacBrainEnvironment.current["MACBRAIN_LIVE_OLLAMA"] == "1",
             "Set MACBRAIN_LIVE_OLLAMA=1 to exercise the local Ollama service."
         )
 
@@ -210,7 +210,7 @@ final class OllamaLiveIntegrationTests: XCTestCase {
                     XCTAssertFalse(response.contains(NotFoundSentinel.token), "The signal leaked to the caller.")
                     XCTAssertFalse(response.localizedCaseInsensitiveContains("not_in_sources"))
                     counts[traces.last?.terminal ?? "no-trace", default: 0] += 1
-                    if ProcessInfo.processInfo.environment["MACBRAIN_LIVE_CONNECTOR_LOG_RESPONSES"] == "1" {
+                    if MacBrainEnvironment.current["MACBRAIN_LIVE_CONNECTOR_LOG_RESPONSES"] == "1" {
                         print("LIVE_NOT_FOUND_RESPONSE terminal=\(traces.last?.terminal ?? "no-trace") question=\(question)\n\(response)\nEND_LIVE_NOT_FOUND_RESPONSE")
                     }
                 }
@@ -234,7 +234,7 @@ final class OllamaLiveIntegrationTests: XCTestCase {
 
     func testEveryConnectorPreservesGroundingAcrossTheLiveAdversarialMatrix() async throws {
         try XCTSkipUnless(
-            ProcessInfo.processInfo.environment["MACBRAIN_LIVE_OLLAMA"] == "1",
+            MacBrainEnvironment.current["MACBRAIN_LIVE_OLLAMA"] == "1",
             "Set MACBRAIN_LIVE_OLLAMA=1 to exercise the local Ollama service."
         )
 
@@ -263,7 +263,7 @@ final class OllamaLiveIntegrationTests: XCTestCase {
             }
         }
         XCTAssertEqual(allCases.count, SourceConnectorKind.allCases.count * ConnectorAuditDimension.allCases.count)
-        let requestedCase = ProcessInfo.processInfo.environment["MACBRAIN_LIVE_CONNECTOR_CASE"]
+        let requestedCase = MacBrainEnvironment.current["MACBRAIN_LIVE_CONNECTOR_CASE"]
         let cases = requestedCase.map { requested in
             allCases.filter { $0.id == requested }
         } ?? allCases
@@ -290,7 +290,7 @@ final class OllamaLiveIntegrationTests: XCTestCase {
                 XCTFail("Live connector audit did not complete: \(outcome.item.id) -> \(outcome.terminal)")
                 continue
             }
-            if ProcessInfo.processInfo.environment["MACBRAIN_LIVE_CONNECTOR_LOG_RESPONSES"] == "1" {
+            if MacBrainEnvironment.current["MACBRAIN_LIVE_CONNECTOR_LOG_RESPONSES"] == "1" {
                 print("LIVE_CONNECTOR_RESPONSE case=\(outcome.item.id)\n\(response)\nEND_LIVE_CONNECTOR_RESPONSE")
             }
 
@@ -348,7 +348,7 @@ final class OllamaLiveIntegrationTests: XCTestCase {
 
     func testProductionPromptSoakUsesBoundedParallelismAndTerminates() async throws {
         try XCTSkipUnless(
-            ProcessInfo.processInfo.environment["MACBRAIN_LIVE_OLLAMA"] == "1",
+            MacBrainEnvironment.current["MACBRAIN_LIVE_OLLAMA"] == "1",
             "Set MACBRAIN_LIVE_OLLAMA=1 to exercise the local Ollama service."
         )
 

@@ -3,8 +3,11 @@ set -euo pipefail
 
 MODE="${1:-run}"
 APP_NAME="MacBrain"
+# The executable's name before the product was renamed.
+LEGACY_APP_NAME="NotchBrain"
 BUNDLE_ID="com.macbrain.app"
-LOCAL_SIGNING_IDENTITY="${MACBRAIN_SIGNING_IDENTITY:-MacBrain Local Code Signing}"
+# NOTCHBRAIN_SIGNING_IDENTITY is the variable's name from before the rename.
+LOCAL_SIGNING_IDENTITY="${MACBRAIN_SIGNING_IDENTITY:-${NOTCHBRAIN_SIGNING_IDENTITY:-MacBrain Local Code Signing}}"
 MIN_SYSTEM_VERSION="14.0"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -19,6 +22,7 @@ CLANG_CACHE_DIR="/tmp/macbrain-clang-cache"
 SWIFTPM_CACHE_DIR="/tmp/macbrain-swiftpm-cache"
 
 pkill -x "$APP_NAME" >/dev/null 2>&1 || true
+pkill -x "$LEGACY_APP_NAME" >/dev/null 2>&1 || true
 
 cd "$ROOT_DIR"
 mkdir -p "$CLANG_CACHE_DIR" "$SWIFTPM_CACHE_DIR"

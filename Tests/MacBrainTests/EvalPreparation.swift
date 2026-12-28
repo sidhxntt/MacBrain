@@ -53,8 +53,10 @@ struct EvalPreparationOptions: Equatable, Sendable {
     /// by commas), `MACBRAIN_EVAL_PREPARE_BUDGET_MIN` (minutes, default 30)
     /// and `MACBRAIN_EVAL_PREPARED_CACHE` (`1` to cache). A value it does
     /// not understand is an error, so a typo never runs an unprepared eval
-    /// that looks like a prepared one.
+    /// that looks like a prepared one. The legacy `NOTCHBRAIN_*` names are
+    /// read when the `MACBRAIN_*` ones are not set.
     static func parse(environment: [String: String]) throws -> EvalPreparationOptions {
+        let environment = MacBrainEnvironment.resolved(environment)
         var steps = [EvalPreparationStep]()
         for raw in (environment["MACBRAIN_EVAL_PREPARE"] ?? "").split(separator: ",") {
             let name = raw.trimmingCharacters(in: .whitespaces).lowercased()

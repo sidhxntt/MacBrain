@@ -1006,13 +1006,15 @@ struct StreamingChatResponder: ChatResponder {
                 // The blocks a failed reply cited lead a fallback: the model
                 // found its answer there, though it misquoted it.
                 var citedByModel = CitationValidator.citationIDs(in: answer)
-                if case .unsupported(let failed) = verdict {
-                    support = CitationSupportTrace(first: .init(failed), retried: true)
-                    Self.logSupport(failed, outcome: "retry")
-                    let corrected = Self.correcting(
-                        assembly.messages,
-                        with: CitationSupportCheck.correction(for: failed, citationIDs: evidence.map(\.citationID))
-                    )
+                if let correction = Self.correction(for: verdict, citationIDs: evidence.map(\.citationID)),
+                   let failed = verdict.support {
+                    support = CitationSupportTrace(first: .init(failed), retried: true, contentFree: verdict.isContentFree)
+                    if verdict.isContentFree {
+                        Self.logger.notice("stage=citation-support outcome=content-free-retry")
+                    } else {
+                        Self.logSupport(failed, outcome: "retry")
+                    }
+                    let corrected = Self.correcting(assembly.messages, with: correction)
                     var retryAnswer = ""
                     var retryCompletion = ChatCompletion.unknown
                     do {
@@ -1031,12 +1033,14 @@ struct StreamingChatResponder: ChatResponder {
                         citedByModel.formUnion(CitationValidator.citationIDs(in: retryAnswer))
                         verdict = Self.verdict(on: answer, evidence: evidence, question: request.question, checker: checker)
                         support?.retry = verdict.support.map(CitationSupportTrace.Attempt.init)
+                        support?.retryContentFree = verdict.isContentFree
                     } catch let error as OllamaClientError where error.isContextOverflow {
                         // The corrective request did not fit: the first
                         // answer's verdict stands.
                         Self.logger.notice("stage=citation-support outcome=retry-overflow")
                     }
                     if case .unsupported(let again) = verdict { Self.logSupport(again, outcome: "fallback") }
+                    if verdict.isContentFree { Self.logger.notice("stage=citation-support outcome=content-free-fallback") }
                 } else if let result = verdict.support {
                     support = CitationSupportTrace(first: .init(result))
                 }
@@ -1054,7 +1058,10 @@ struct StreamingChatResponder: ChatResponder {
                         continuation.yield("\n\n" + sources)
                         returnedAnswer += "\n\n" + sources
                     }
-                case .unsupported, .rejected:
+                case .unsupported, .contentFree, .rejected:
+                    // A reply still content-free after its corrective request
+                    // is shown as the blocks it cited: they hold the answer
+                    // the reply only pointed at.
                     returnedAnswer = Self.directEvidenceFallback(evidence, leadingWith: citedByModel)
                     continuation.yield(returnedAnswer)
                     terminal = "citation-fallback"
@@ -1124,14 +1131,33 @@ struct StreamingChatResponder: ChatResponder {
         /// Cited, but a cited sentence says what its blocks do not, or cites
         /// an ID no block has: worth one corrective request.
         case unsupported(CitationSupportCheck.Result)
+        /// Cited and supported, but its prose without the citations says
+        /// nothing beyond the question (`ContentFreeReplyCheck`): the
+        /// citation stands in for the answer. Worth one corrective request.
+        case contentFree(CitationSupportCheck.Result)
         /// Uncited, or missing a labelled fact the question asked for.
         case rejected
 
         var support: CitationSupportCheck.Result? {
             switch self {
-            case .accepted(let result), .unsupported(let result): result
+            case .accepted(let result), .unsupported(let result), .contentFree(let result): result
             case .notFound, .rejected: nil
             }
+        }
+
+        var isContentFree: Bool {
+            if case .contentFree = self { return true }
+            return false
+        }
+    }
+
+    /// The correction for the one corrective request `verdict` is worth, or
+    /// `nil` when it is worth none.
+    private static func correction(for verdict: AnswerVerdict, citationIDs: [String]) -> String? {
+        switch verdict {
+        case .unsupported(let failed): CitationSupportCheck.correction(for: failed, citationIDs: citationIDs)
+        case .contentFree: ContentFreeReplyCheck.correction
+        case .notFound, .accepted, .rejected: nil
         }
     }
 
@@ -1150,7 +1176,9 @@ struct StreamingChatResponder: ChatResponder {
         let support = checker.check(answer, evidence: evidence, question: question)
         guard support.isSupported, isCited else { return .unsupported(support) }
         let isComplete = !requiresEveryLabeledFact(question) || includesEveryLabeledFact(answer, evidence: evidence)
-        return isComplete ? .accepted(support) : .rejected
+        guard isComplete else { return .rejected }
+        if ContentFreeReplyCheck.isContentFree(answer, question: question) { return .contentFree(support) }
+        return .accepted(support)
     }
 
     /// `messages` with `correction` after the question, for the one

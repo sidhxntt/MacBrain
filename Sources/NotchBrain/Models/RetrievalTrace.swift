@@ -221,11 +221,26 @@ struct CitationSupportTrace: Equatable, Sendable {
     var retry: Attempt?
     /// A corrective request was sent.
     var retried: Bool
+    /// The first answer was supported but content-free
+    /// (`ContentFreeReplyCheck`), and the corrective request asked for the
+    /// answer itself.
+    var contentFree: Bool
+    /// The answer to that corrective request was content-free too, so the
+    /// cited blocks were shown instead.
+    var retryContentFree: Bool
 
-    init(first: Attempt, retry: Attempt? = nil, retried: Bool = false) {
+    init(
+        first: Attempt,
+        retry: Attempt? = nil,
+        retried: Bool = false,
+        contentFree: Bool = false,
+        retryContentFree: Bool = false
+    ) {
         self.first = first
         self.retry = retry
         self.retried = retried
+        self.contentFree = contentFree
+        self.retryContentFree = retryContentFree
     }
 
     /// The answer shown was checked and supported.

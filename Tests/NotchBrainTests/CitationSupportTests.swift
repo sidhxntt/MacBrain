@@ -448,6 +448,88 @@ final class CitationSupportResponderTests: XCTestCase {
         XCTAssertNil(fixture.traces.last?.citationSupport)
     }
 
+    // MARK: Content-free replies
+
+    func testAContentFreeReplyIsAskedOnceForTheAnswerItself() async throws {
+        let fixture = try await makeFixture(answers: [
+            "The plumber is mentioned in [S1].",
+            "Dev from Harbor Plumbing quoted 480 dollars [S1].",
+            "Never asked for.",
+        ])
+        let asked = "Who is the plumber?"
+
+        let answer = try await fixture.ask(asked)
+
+        let trace = try XCTUnwrap(fixture.traces.last)
+        XCTAssertEqual(trace.terminal, "ready")
+        XCTAssertTrue(answer.hasPrefix("Dev from Harbor Plumbing quoted 480 dollars [S1]."), answer)
+        XCTAssertEqual(fixture.provider.chatCallCount, 2, "One corrective request.")
+        let correction = try XCTUnwrap(fixture.provider.calls.last?.last?.content)
+        XCTAssertTrue(correction.hasPrefix(asked), "The question, then the correction.")
+        XCTAssertTrue(correction.hasSuffix(ContentFreeReplyCheck.correction), correction)
+        XCTAssertFalse(correction.contains("mentioned in"), "The correction carries nothing of the reply.")
+        let support = try XCTUnwrap(trace.citationSupport)
+        XCTAssertTrue(support.retried)
+        XCTAssertTrue(support.contentFree)
+        XCTAssertFalse(support.retryContentFree)
+        XCTAssertTrue(support.finalSupported)
+    }
+
+    func testAReplyContentFreeTwiceFallsBackLedByTheBlockItCited() async throws {
+        let fixture = try await makeFixture(answers: [
+            "Harbor Plumbing quoted, and they are booked [S2].",
+            "Harbor Plumbing quoted and they are booked, according to [S2].",
+            "Never asked for.",
+        ])
+
+        let answer = try await fixture.ask("What did Harbor Plumbing quote and when are they booked?")
+
+        let trace = try XCTUnwrap(fixture.traces.last)
+        XCTAssertEqual(trace.terminal, "citation-fallback")
+        XCTAssertEqual(trace.evidence.count, 2, "Both blocks reach the model.")
+        XCTAssertEqual(fixture.provider.chatCallCount, 2, "One corrective request, no more.")
+        XCTAssertTrue(answer.hasPrefix(StreamingChatResponder.evidenceFallbackOpening))
+        let shown = answer.split(separator: "\n").filter { $0.hasPrefix("- [S") }.map { String($0.prefix(6)) }
+        XCTAssertEqual(shown.first, "- [S2]", answer)
+        let support = try XCTUnwrap(trace.citationSupport)
+        XCTAssertTrue(support.contentFree)
+        XCTAssertTrue(support.retryContentFree)
+    }
+
+    func testAContentFreeRetryThatIsUnsupportedStillNeverReachesTheUser() async throws {
+        let fixture = try await makeFixture(answers: [
+            "The plumber is mentioned in [S1].",
+            "The plumber is Arjun, who quoted 520 dollars [S1].",
+            "Never asked for.",
+        ])
+
+        let answer = try await fixture.ask("Who is the plumber?")
+
+        XCTAssertEqual(fixture.traces.last?.terminal, "citation-fallback")
+        XCTAssertEqual(fixture.provider.chatCallCount, 2)
+        XCTAssertFalse(answer.contains("Arjun"))
+        XCTAssertFalse(answer.contains("520"))
+        XCTAssertEqual(fixture.traces.last?.citationSupport?.finalSupported, false)
+    }
+
+    func testAShortYesOrNoReplyIsNotContentFree() async throws {
+        for (asked, reply) in [
+            ("Is Harbor Plumbing booked for Thursday at nine?", "Harbor Plumbing is booked for Thursday at nine [S2]."),
+            ("Did Harbor Plumbing quote for the kitchen sink?", "Yes [S1]."),
+            ("What did Harbor Plumbing quote for the bathroom sink?", "Harbor Plumbing did not quote for the bathroom sink [S1]."),
+        ] {
+            let fixture = try await makeFixture(answers: [reply, "Never asked for."])
+
+            let answer = try await fixture.ask(asked)
+
+            XCTAssertEqual(fixture.traces.last?.terminal, "ready", asked)
+            XCTAssertFalse(fixture.traces.last?.evidence.isEmpty ?? true, "The reply was checked against blocks: \(asked)")
+            XCTAssertEqual(fixture.provider.chatCallCount, 1, asked)
+            XCTAssertTrue(answer.hasPrefix(reply), answer)
+            XCTAssertEqual(fixture.traces.last?.citationSupport?.contentFree, false)
+        }
+    }
+
     func testCorrectionMaySayNotFound() async throws {
         let fixture = try await makeFixture(answers: ["Harbor Plumbing quoted 520 dollars [S1].", "NOT_IN_SOURCES"])
 

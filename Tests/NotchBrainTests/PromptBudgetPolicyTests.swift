@@ -484,7 +484,7 @@ final class PromptBudgetPolicyTests: XCTestCase {
         let trace = try XCTUnwrap(traces.last)
         XCTAssertEqual(trace.terminal, "ready")
         XCTAssertEqual(trace.evidence.map(\.citationID), (1...blocks[1]).map { "S\($0)" })
-        XCTAssertTrue(answer.hasPrefix("The balances are listed. [S1]"))
+        XCTAssertTrue(answer.hasPrefix("The ledger records the quarterly mooring fees. [S1]"))
     }
 
     func testSecondRefusalFailsTheRequestInsteadOfRetryingAgain() async throws {
@@ -543,7 +543,7 @@ final class PromptBudgetPolicyTests: XCTestCase {
         let answer = try await Self.answer(responder)
 
         XCTAssertEqual(provider.requests.count, 2, "One retry, not more.")
-        XCTAssertTrue(answer.hasPrefix("The balances are listed. [S1]" + StreamingChatResponder.cutAnswerNote))
+        XCTAssertTrue(answer.hasPrefix("The ledger records the quarterly mooring fees. [S1]" + StreamingChatResponder.cutAnswerNote))
         XCTAssertEqual(ChatCitationCard.parse(from: answer).map(\.citationID), ["S1"])
     }
 
@@ -812,7 +812,7 @@ private final class BudgetProbeProvider: InferenceProvider, @unchecked Sendable 
                 continuation.finish(throwing: refusal)
                 return
             }
-            continuation.yield(.token("The balances are listed. [S1]"))
+            continuation.yield(.token("The ledger records the quarterly mooring fees. [S1]"))
             continuation.yield(.finished(completion))
             continuation.finish()
         }

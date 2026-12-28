@@ -28,6 +28,9 @@ struct SourceVocabulary: Sendable {
         for (kind, phrases) in Self.phrasesByKind where normalized.containsAnyPhrase(phrases) {
             kinds.insert(kind)
         }
+        for (kind, nouns) in Self.recordNounsByKind where Self.asksWhichRecord(nouns, in: normalized.tokens) {
+            kinds.insert(kind)
+        }
         for record in records {
             let displayName = Self.normalize(record.displayName).text
             guard displayName.count >= 3,
@@ -68,6 +71,56 @@ struct SourceVocabulary: Sendable {
         })
         return kinds.isEmpty ? nil : kinds
     }
+
+    /// "Which contact is my landlord?", "What contact do I call about the
+    /// rent?", "Which contact manages the flat?": "which" or "what" right
+    /// before a kind's singular record noun asks for one of the user's
+    /// records of that kind, as the plural noun does ("contacts").
+    ///
+    /// The noun must head its phrase, so a compound with a public meaning
+    /// ("which contact lens", "what contact sport", "what contact
+    /// information") sets no scope. It does when the question ends after it,
+    /// or the next word is one that cannot continue a compound
+    /// (`recordNounContinuations`: "is", "do", "for", "my" …), or the word
+    /// after that one opens an object (`recordNounObjects`: "manages the",
+    /// "handles my"), which makes the word between a verb.
+    static func asksWhichRecord(_ nouns: Set<String>, in tokens: [String]) -> Bool {
+        for index in tokens.indices.dropLast()
+        where ["which", "what"].contains(tokens[index]) && nouns.contains(tokens[index + 1]) {
+            let next = index + 2
+            guard next < tokens.count else { return true }
+            if recordNounContinuations.contains(tokens[next]) { return true }
+            if next + 1 < tokens.count, recordNounObjects.contains(tokens[next + 1]) { return true }
+        }
+        return false
+    }
+
+    /// Singular nouns that, after "which" or "what", name one record of
+    /// their kind (`asksWhichRecord`). Only nouns with no common public
+    /// sense in that position: "what note is middle C", "what event started
+    /// the war", "which book should I read" and "which email is safest" ask
+    /// general questions, so notes, calendar, books and mail have none.
+    private static let recordNounsByKind: [SourceConnectorKind: Set<String>] = [
+        .contacts: ["contact"],
+        .reminders: ["reminder"],
+    ]
+
+    /// Words that end a record noun's phrase: auxiliaries and modals, the
+    /// possessive "s", relative words, prepositions and first-person words.
+    private static let recordNounContinuations: Set<String> = [
+        "is", "s", "was", "are", "were", "do", "does", "did", "should", "would", "could",
+        "can", "will", "has", "have", "had", "might", "must",
+        "that", "who", "whose",
+        "of", "for", "from", "in", "at", "on", "about", "with", "to", "by",
+        "i", "my", "me", "we", "our", "you",
+    ]
+
+    /// Words that open an object: after "which contact <word>", they make
+    /// that word a verb ("manages the", "sent me").
+    private static let recordNounObjects: Set<String> = [
+        "my", "me", "the", "a", "an", "our", "us", "this", "that", "these", "those",
+        "his", "her", "their", "them", "him", "it", "your",
+    ]
 
     private static let phrasesByKind: [SourceConnectorKind: [String]] = [
         .appleNotes: [

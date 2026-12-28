@@ -16,6 +16,10 @@ import Foundation
 /// to "Who booked the flight?"). When the question has one ("Which site did
 /// I use …"), the reply's speaker words only turn the question around.
 ///
+/// A single letter is content too: it can be the whole answer ("Your
+/// flight leaves from gate B [S1]."). The contraction and possessive
+/// fragments ("it's", "Dana's") are function words already.
+///
 /// Pure and text-only: it never logs and never sees the blocks.
 enum ContentFreeReplyCheck {
     static func isContentFree(_ reply: String, question: String) -> Bool {
@@ -28,7 +32,7 @@ enum ContentFreeReplyCheck {
         return words(in: prose).allSatisfy { word in
             if word.allSatisfy(\.isNumber) { return asked.contains(word) }
             if speakerWords.contains(word) { return questionNamesASpeaker }
-            return word.count < 2 || replyFunctionWords.contains(word) || asked.contains(stem(word))
+            return replyFunctionWords.contains(word) || asked.contains(stem(word))
         }
     }
 

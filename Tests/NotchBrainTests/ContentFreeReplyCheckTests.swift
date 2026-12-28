@@ -11,6 +11,10 @@ struct ContentFreeReplyCheckTests {
         ("What did Dana say about the venue?", "Dana said this about the venue [S4]."),
         ("Find the email about my booking", "Here is the email about your booking [S1]."),
         ("What is the code?", "[S1]"),
+        ("What did Dana say about the venue?", "That's what Dana said about the venue [S4]."),
+        ("What is Dana's code?", "Dana's code is in [S1]."),
+        ("What is the tracker called?", "It's called [S2]."),
+        ("What is the tracker called?", "It\u{2019}s called [S2]."),
     ])
     func contentFree(question: String, reply: String) {
         #expect(ContentFreeReplyCheck.isContentFree(reply, question: question))
@@ -23,6 +27,9 @@ struct ContentFreeReplyCheckTests {
         ("What did Dana say about the venue?", "Dana said the venue is too small [S4]."),
         ("Where was the invoice sent?", "It went to billing@example.com [S1]."),
         ("Who booked the café?", "Zoë booked the cafe [S1]."),
+        ("Which gate does my flight leave from?", "Your flight leaves from gate B [S1]."),
+        ("What grade did I get in chemistry?", "Your chemistry grade is B [S1]."),
+        ("Which row are we sitting in?", "You are sitting in row F [S2]."),
     ])
     func hasContent(question: String, reply: String) {
         #expect(!ContentFreeReplyCheck.isContentFree(reply, question: question))

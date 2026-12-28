@@ -13,6 +13,8 @@ final class ChunkAndInstanceChoiceTests: XCTestCase {
     /// The note leads the candidates, but its answer is in its second
     /// chunk, which ranks below eight other notes' first chunks. Offered at
     /// the note's own place, it takes a slot; with the rule off, it does not.
+    /// The note is short enough to be shown whole, which is turned off here
+    /// so that the chunks a longer record offers are what is tested.
     func testLeadingNoteOffersItsSecondChunk() async throws {
         let fixture = try await makeFixture()
         var random = SeededWords(seed: 5)
@@ -35,14 +37,14 @@ final class ChunkAndInstanceChoiceTests: XCTestCase {
         }
         let question = "how many plants do I need for the garden plan"
 
-        let off = try await fixture.retriever(.init(leadingRecordChunks: 1)).search(question)
+        let off = try await fixture.retriever(.init(leadingRecordChunks: 1, wholeLeadingRecordCharacters: 0)).search(question)
         XCTAssertEqual(off.evidence.first?.chunkID, plan[0].id, "The note leads.")
         XCTAssertFalse(
             off.evidence.contains { $0.chunkID == plan[1].id },
             "Without the rule the second chunk waits behind every other document: the failure this guards against."
         )
 
-        let result = try await fixture.retriever().search(question)
+        let result = try await fixture.retriever(.init(wholeLeadingRecordCharacters: 0)).search(question)
         XCTAssertEqual(result.evidence.count, 6)
         XCTAssertEqual(
             result.evidence.filter { $0.sourceTitle == "Garden plan" }.map(\.chunkID), [plan[0].id, plan[1].id],
@@ -79,6 +81,153 @@ final class ChunkAndInstanceChoiceTests: XCTestCase {
         let result = try await fixture.retriever().search("garden handbook")
         XCTAssertTrue(result.evidence.contains { $0.chunkID == handbook[0].id })
         XCTAssertFalse(result.evidence.contains { $0.chunkID == handbook[1].id })
+        XCTAssertEqual(
+            result.evidence.first { $0.chunkID == handbook[0].id }?.excerpt,
+            handbook[0].text.trimmingCharacters(in: .whitespacesAndNewlines),
+            "A bulk document is never shown whole."
+        )
+    }
+
+    // MARK: The leading record shown whole
+
+    /// A six-chunk note leads. The question is a paraphrase ("second" for a
+    /// numbered line), so the chunk holding the fact holds none of its words
+    /// and is not even a candidate; the two chunks the note offers by
+    /// coverage miss it (final diagnosis, RC-A). Shown whole, as one block
+    /// at the note's place, the note holds it, and the slot its second
+    /// chunk took goes to another document. The trace's candidates, the
+    /// block's chunk ID and its signals stay those of the note's strongest
+    /// chunk, and the keyword stage still shows chunks.
+    func testShortLeadingNoteIsShownWholeInPlaceOfItsChunks() async throws {
+        let fixture = try await makeFixture()
+        var random = SeededWords(seed: 21)
+        let notes = try await fixture.source(.appleNotes)
+        let fact = "2. Headlamp with spare batteries in the red pouch. "
+        let list = try await fixture.store(
+            source: notes, title: "Packing list",
+            chunks: [
+                ("Camping trip packing list, first item: tent and poles. " + random.words(25), 0.80),
+                (fact + random.words(25), 0.30),
+                ("Camping trip stove item and gas canister. " + random.words(25), 0.66),
+                ("Camping trip item: rain jackets. " + random.words(25), 0.65),
+                ("Snacks for the drive. " + random.words(25), 0.64),
+                ("Camping trip item to borrow: a cooler. " + random.words(25), 0.63),
+            ]
+        )
+        for index in 0..<8 {
+            try await fixture.store(
+                source: notes, title: "Camping note \(index)",
+                chunks: [("Camping " + random.words(30), 0.70 - 0.01 * Double(index))]
+            )
+        }
+        for index in 0..<4 {
+            try await fixture.store(source: fixture.mail, title: "Thread \(index)", chunks: [(random.words(40), 0.50)])
+        }
+        let question = "what is the second item on my camping trip packing list"
+        let wholeText = try await fixture.database.storedDocuments(ids: [list[0].documentID])[list[0].documentID]?.text
+        let noteText = try XCTUnwrap(wholeText)
+
+        let chunks = try await fixture.retriever(.init(wholeLeadingRecordCharacters: 0)).search(question)
+        XCTAssertEqual(chunks.evidence.first?.chunkID, list[0].id, "The note leads.")
+        XCTAssertEqual(chunks.evidence.filter { $0.sourceTitle == "Packing list" }.count, 2)
+        XCTAssertFalse(
+            chunks.evidence.contains { $0.excerpt.contains("Headlamp") },
+            "Two chunks by coverage miss the fact: the failure this guards against."
+        )
+
+        let result = try await fixture.retriever().search(question)
+        let note = result.evidence.filter { $0.sourceTitle == "Packing list" }
+        XCTAssertEqual(note.count, 1, "One block in place of the note's chunks.")
+        let block = try XCTUnwrap(note.first)
+        XCTAssertEqual(result.evidence.first?.citationID, block.citationID, "At the note's place.")
+        XCTAssertEqual(block.chunkID, list[0].id)
+        XCTAssertEqual(block.excerpt, noteText.trimmingCharacters(in: .whitespacesAndNewlines))
+        XCTAssertTrue(block.excerpt.contains("Headlamp"))
+        XCTAssertEqual(block.startOffset, 0)
+        XCTAssertEqual(block.endOffset, noteText.utf16.count)
+        XCTAssertEqual(block.signals, chunks.evidence.first?.signals)
+        XCTAssertEqual(result.evidence.count, 6)
+        XCTAssertEqual(
+            result.evidence.filter { $0.sourceTitle != "Packing list" }.count,
+            chunks.evidence.filter { $0.sourceTitle != "Packing list" }.count + 1,
+            "The second chunk's slot goes to another document."
+        )
+        XCTAssertEqual(result.evidence.map(\.citationID), (1...6).map { "S\($0)" })
+        XCTAssertEqual(result.isLowConfidence, chunks.isLowConfidence)
+        XCTAssertEqual(
+            result.rankedCandidates.map(\.chunkID), chunks.rankedCandidates.map(\.chunkID),
+            "The trace lists the fused candidates as they were."
+        )
+        XCTAssertEqual(result.fitting().evidence, result.evidence, "Within the prompt's evidence budget.")
+
+        let keyword = try await fixture.retriever().searchLexical(question)
+        XCTAssertFalse(
+            keyword.evidence.contains { $0.excerpt.count > list.map(\.text.count).max() ?? 0 },
+            "The keyword stage, which the relevance gate reads, shows chunks."
+        )
+    }
+
+    /// A note longer than `wholeLeadingRecordCharacters` offers its two
+    /// strongest chunks, as before.
+    func testLongLeadingNoteOffersChunks() async throws {
+        let fixture = try await makeFixture()
+        var random = SeededWords(seed: 23)
+        let notes = try await fixture.source(.appleNotes)
+        let journal = try await fixture.store(
+            source: notes, title: "Trip journal",
+            chunks: (0..<6).map { index in
+                ("Trip journal day \(index + 1). " + random.words(180), index == 0 ? 0.80 : 0.66 - 0.01 * Double(index))
+            }
+        )
+        let text = try await fixture.database.storedDocuments(ids: [journal[0].documentID])[journal[0].documentID]?.text
+        XCTAssertGreaterThan(try XCTUnwrap(text).count, RetrievalConfiguration.standard.wholeLeadingRecordCharacters)
+        for index in 0..<4 {
+            try await fixture.store(
+                source: notes, title: "Trip note \(index)",
+                chunks: [("Trip " + random.words(30), 0.70 - 0.01 * Double(index))]
+            )
+        }
+
+        let result = try await fixture.retriever().search("trip journal")
+        let note = result.evidence.filter { $0.sourceTitle == "Trip journal" }
+        XCTAssertEqual(note.count, 2)
+        XCTAssertEqual(note.first?.chunkID, journal[0].id)
+        for block in note {
+            XCTAssertEqual(block.excerpt, journal.first { $0.id == block.chunkID }?.text.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+    }
+
+    /// The leading record is a note behind two long mails that take most
+    /// of the budget: its whole text no longer fits, so it offers its
+    /// chunks instead of losing its place.
+    func testWholeRecordThatNoLongerFitsOffersItsChunks() async throws {
+        let fixture = try await makeFixture()
+        var random = SeededWords(seed: 25)
+        for index in 0..<2 {
+            try await fixture.store(
+                source: fixture.mail, title: "Harbour mail \(index)",
+                chunks: [("Harbour ferry " + random.words(220), 0.85 - 0.01 * Double(index))]
+            )
+        }
+        let notes = try await fixture.source(.appleNotes)
+        let ferry = try await fixture.store(
+            source: notes, title: "Ferry plans",
+            chunks: (0..<6).map { index in
+                ("Ferry plans part \(index + 1). " + random.words(150), index == 0 ? 0.80 : 0.62 - 0.01 * Double(index))
+            }
+        )
+        let text = try await fixture.database.storedDocuments(ids: [ferry[0].documentID])[ferry[0].documentID]?.text
+        let length = try XCTUnwrap(text).count
+        XCTAssertLessThanOrEqual(length, RetrievalConfiguration.standard.wholeLeadingRecordCharacters)
+
+        let result = try await fixture.retriever().search("harbour ferry plans")
+        XCTAssertEqual(result.evidence.prefix(2).map(\.sourceType), Array(repeating: SourceConnectorKind.appleMail.rawValue, count: 2))
+        let mails = result.evidence.prefix(2).reduce(0) { $0 + $1.excerpt.count }
+        XCTAssertGreaterThan(mails + length, RetrievalConfiguration.standard.contextCharacterBudget, "The whole note would not fit.")
+        let note = result.evidence.filter { $0.sourceTitle == "Ferry plans" }
+        XCTAssertEqual(note.count, 2, "The note offers its chunks.")
+        XCTAssertEqual(note.first?.chunkID, ferry[0].id)
+        XCTAssertTrue(note.allSatisfy { $0.excerpt.count < length })
     }
 
     // MARK: Which chunk leads a document

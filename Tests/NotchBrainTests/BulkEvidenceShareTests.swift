@@ -276,7 +276,9 @@ final class BulkEvidenceShareTests: XCTestCase {
 
     /// Within a document, a chunk holding most of the question's words
     /// leads one only close in meaning, even when the close one is nearer
-    /// (cosine 0.90 against none) and fusion ranks it first.
+    /// (cosine 0.90 against none) and fusion ranks it first. The note is
+    /// short enough to be shown whole, which is turned off for the chunk
+    /// order and checked last.
     func testKeywordCoverageLeadsCosineWithinADocument() async throws {
         let fixture = try await makeFixture(mailCount: 0, mailText: { _, _ in "" })
         let chunks = try await fixture.insert(
@@ -288,10 +290,15 @@ final class BulkEvidenceShareTests: XCTestCase {
         )
         let (close, covering) = (chunks[0], chunks[1])
 
-        let result = try await fixture.retriever().search("boathouse deposit lake")
+        let result = try await fixture.retriever(.init(wholeLeadingRecordCharacters: 0)).search("boathouse deposit lake")
 
         XCTAssertEqual(result.rankedCandidates.map(\.chunkID), [close.id, covering.id], "Fusion ranks the close chunk first.")
         XCTAssertEqual(result.evidence.map(\.chunkID), [covering.id, close.id], "Coverage leads within the document.")
+
+        let whole = try await fixture.retriever().search("boathouse deposit lake")
+        XCTAssertEqual(whole.evidence.map(\.chunkID), [covering.id], "Shown whole, the note keeps the leading chunk's identity.")
+        XCTAssertTrue(whole.evidence.first?.excerpt.contains(close.text) == true)
+        XCTAssertTrue(whole.evidence.first?.excerpt.contains(covering.text) == true)
     }
 
     // MARK: Fixture

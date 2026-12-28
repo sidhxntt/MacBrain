@@ -426,7 +426,18 @@ struct RetrievalConfiguration: Sendable, Equatable {
     /// own right. A note's answer is often in its second chunk while its
     /// first fills the note's one slot (scale diagnosis 3, RC5). Still
     /// bounded by `maximumEvidencePerDocument`; 1 or less turns this off.
+    /// A short leading record is shown whole instead
+    /// (`wholeLeadingRecordCharacters`).
     var leadingRecordChunks: Int
+    /// The leading record (see `leadingRecordChunks`) is shown whole, as
+    /// one evidence block in place of its chunks, when its whole text has
+    /// at most this many characters (and fits `contextCharacterBudget`).
+    /// Which of a note's chunks to offer is chosen by the share of the
+    /// question's words each holds, and a paraphrased question leaves the
+    /// chunk holding the fact with the lowest share: in a six-chunk note of
+    /// 5,590 characters it was never shown (final diagnosis, RC-A). Longer
+    /// records offer `leadingRecordChunks` chunks. 0 turns this off.
+    var wholeLeadingRecordCharacters: Int
     /// Chunks of a recurring bulk document's copies that one extra keyword
     /// search reads when no copy among the candidates holds every word of
     /// the question: the words the copies' shared title and sender do not
@@ -467,6 +478,7 @@ struct RetrievalConfiguration: Sendable, Equatable {
         bulkEvidenceShare: Double = 0.5,
         maximumEvidencePerRecurringTitle: Int = 2,
         leadingRecordChunks: Int = 2,
+        wholeLeadingRecordCharacters: Int = 6_000,
         recurringInstanceProbeLimit: Int = 64
     ) {
         self.candidateLimit = candidateLimit
@@ -488,6 +500,7 @@ struct RetrievalConfiguration: Sendable, Equatable {
         self.bulkEvidenceShare = bulkEvidenceShare
         self.maximumEvidencePerRecurringTitle = maximumEvidencePerRecurringTitle
         self.leadingRecordChunks = leadingRecordChunks
+        self.wholeLeadingRecordCharacters = wholeLeadingRecordCharacters
         self.recurringInstanceProbeLimit = recurringInstanceProbeLimit
     }
 

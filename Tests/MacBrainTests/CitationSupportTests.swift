@@ -445,8 +445,7 @@ final class CitationSupportResponderTests: XCTestCase {
             )
         }
         func shown(_ text: String) -> [String] {
-            text.split(separator: "\n").filter { $0.hasPrefix("- [S") && $0.contains(": Excerpt") }
-                .map { String($0.dropFirst(3).prefix(2)) }
+            ChatCitationCard.parse(from: text).map(\.citationID)
         }
 
         XCTAssertEqual(shown(StreamingChatResponder.directEvidenceFallback(evidence)), ["S1", "S2", "S3"])
@@ -460,7 +459,8 @@ final class CitationSupportResponderTests: XCTestCase {
         )
         let text = StreamingChatResponder.directEvidenceFallback(evidence, leadingWith: ["S4"])
         XCTAssertTrue(text.hasPrefix(StreamingChatResponder.evidenceFallbackOpening))
-        XCTAssertFalse(text.contains("Excerpt 3."), "Still at most three blocks.")
+        XCTAssertFalse(text.contains("Excerpt"), "Sources to open, never their text.")
+        XCTAssertFalse(text.contains("Block 3"), "Still at most three sources.")
     }
 
     func testAnInventedCitationIDIsCorrectedWithTheValidOnes() async throws {
@@ -478,15 +478,16 @@ final class CitationSupportResponderTests: XCTestCase {
         XCTAssertEqual(fixture.traces.last?.citationSupport?.first.unknownCitationIDs, 1)
     }
 
-    func testAnUncitedAnswerIsNotRetried() async throws {
-        let fixture = try await makeFixture(answers: ["Harbor Plumbing quoted 480 dollars.", "Never asked for."])
+    func testAnUncitedAnswerIsRetriedOnceThenFallsBack() async throws {
+        let fixture = try await makeFixture(answers: ["Harbor Plumbing quoted 480 dollars.", "It was 480 dollars.", "Never asked for."])
 
         let answer = try await fixture.ask(question)
 
         XCTAssertEqual(fixture.traces.last?.terminal, "citation-fallback")
         XCTAssertTrue(answer.hasPrefix(StreamingChatResponder.evidenceFallbackOpening))
-        XCTAssertEqual(fixture.provider.chatCallCount, 1)
-        XCTAssertNil(fixture.traces.last?.citationSupport)
+        XCTAssertEqual(fixture.provider.chatCallCount, 2, "One corrective request, no more.")
+        XCTAssertEqual(fixture.traces.last?.citationSupport?.retried, true)
+        XCTAssertEqual(fixture.traces.last?.citationSupport?.finalSupported, false)
     }
 
     // MARK: Content-free replies
@@ -600,6 +601,84 @@ final class CitationSupportResponderTests: XCTestCase {
         XCTAssertEqual(fixture.traces.last?.citationSupport?.retryContentFree, false)
     }
 
+    func testEachChipUnderAFallbackShowsItsOwnPassage() async throws {
+        for (id, first) in [("S1", "Plumber quote"), ("S2", "Plumber visit")] {
+            let wrong = "Harbor Plumbing asked for 950 dollars [\(id)]."
+            let fixture = try await makeFixture(answers: [wrong, wrong])
+
+            let answer = try await fixture.ask(question)
+
+            XCTAssertEqual(fixture.traces.last?.terminal, "citation-fallback")
+            let evidence = fixture.traces.last?.evidence.map(\.item.documentTitle) ?? []
+            XCTAssertEqual(evidence, ["Plumber quote", "Plumber visit"])
+            let chips = await passages(under: answer, chunkIDs: fixture.grounding.chunkIDs, repository: fixture.repository)
+            XCTAssertEqual(chips.count, 2, answer)
+            XCTAssertEqual(chips.first?.title, first, "The source the reply cited leads.")
+            for chip in chips {
+                let own = chip.title == "Plumber quote" ? "480 dollars" : "Thursday at nine"
+                XCTAssertTrue(chip.passage?.contains(own) == true, "\(chip.title): \(chip.passage ?? "nothing")")
+            }
+        }
+    }
+
+    func testEachChipUnderLabeledFactsShowsItsOwnPassage() async throws {
+        let fixture = try await makeFixture(answers: ["The booking is for Friday [S2].", "The booking is for Friday [S2]."], notes: [
+            ("Plumber quote", "Harbor Plumbing quote\nPrice: 480 dollars\nWork: kitchen sink"),
+            ("Plumber visit", "Harbor Plumbing visit\nDay: Thursday\nHour: nine"),
+        ])
+
+        let answer = try await fixture.ask("List every labeled fact in my notes about Harbor Plumbing")
+
+        XCTAssertEqual(fixture.traces.last?.terminal, "citation-fallback")
+        XCTAssertTrue(answer.contains("**Price:** 480 dollars") && answer.contains("**Day:** Thursday"), answer)
+        let chips = await passages(under: answer, chunkIDs: fixture.grounding.chunkIDs, repository: fixture.repository)
+        XCTAssertEqual(chips.count, 2, answer)
+        for chip in chips {
+            let own = chip.title == "Plumber quote" ? "480 dollars" : "Thursday"
+            XCTAssertTrue(chip.passage?.contains(own) == true, "\(chip.title): \(chip.passage ?? "nothing")")
+        }
+    }
+
+    /// Earlier versions stored a fallback's chunks in retrieval order.
+    func testAPassageOfAnotherRecordIsNeverShown() async throws {
+        let fixture = try await makeFixture(answers: ["He quoted 480 dollars [S1], and comes Thursday at nine [S2]."])
+        _ = try await fixture.ask(question)
+        XCTAssertEqual(fixture.grounding.chunkIDs.count, 2)
+        let chips = await passages(
+            under: "Here is the matching local evidence:\n\n- [S2] Plumber visit: Harbor\n\n### Sources\n"
+                + "- [S2] [appleNotes] Plumber visit\n- [S1] [appleNotes] Plumber quote\n",
+            chunkIDs: fixture.grounding.chunkIDs, repository: fixture.repository
+        )
+        XCTAssertEqual(chips.map(\.title), ["Plumber visit", "Plumber quote"])
+        XCTAssertEqual(chips.compactMap(\.passage), [])
+    }
+
+    /// `[S1, S2]` cites both blocks, so both are checked and both are listed.
+    func testCombinedMarkersAreCheckedAndListed() async throws {
+        let combined = try await makeFixture(answers: [
+            "Harbor Plumbing quoted 480 dollars [S1]. They come on Thursday at nine [S1, S2].",
+        ])
+        let answer = try await combined.ask(question)
+        XCTAssertEqual(combined.traces.last?.terminal, "ready")
+        XCTAssertEqual(ChatCitationCard.parse(from: answer).map(\.citationID), ["S1", "S2"])
+
+        // What the eval scorers read: the trace's citations, and the
+        // markers in the prose.
+        for written in ["[S1, S2]", "(S1, S2)", "[S1-S2]", "([S1], [S2])", "**[S1]** [S2]"] {
+            let fixture = try await makeFixture(answers: ["Harbor Plumbing quoted 480 dollars and comes on Thursday at nine \(written)."])
+            let answer = try await fixture.ask(question)
+            let trace = try XCTUnwrap(fixture.traces.last)
+            XCTAssertEqual(trace.terminal, "ready", written)
+            XCTAssertEqual(trace.citations.map(\.citationID), ["S1", "S2"], written)
+            XCTAssertEqual(CitationValidator.citationIDs(in: EvalText.prose(of: answer)), ["S1", "S2"], written)
+        }
+
+        let wrong = "Harbor Plumbing quoted 480 dollars [S1]. They come on 14 March 2041 [S1, S2]."
+        let unsupported = try await makeFixture(answers: [wrong, wrong])
+        _ = try await unsupported.ask(question)
+        XCTAssertEqual(unsupported.traces.last?.terminal, "citation-fallback", "The second sentence is a cited claim too.")
+    }
+
     func testCorrectionMaySayNotFound() async throws {
         let fixture = try await makeFixture(answers: ["Harbor Plumbing quoted 520 dollars [S1].", "NOT_IN_SOURCES"])
 
@@ -617,10 +696,10 @@ final class CitationSupportResponderTests: XCTestCase {
             ChatMessage(role: .assistant, text: earlier),
         ]
 
-        _ = try await fixture.ask(question, history: history)
+        _ = try await fixture.ask("And what did they quote for it?", history: history)
 
         let sent = fixture.provider.lastMessages.dropFirst().filter { $0.role == .assistant }
-        XCTAssertEqual(sent.map(\.content), ["The visit is on Thursday at nine.\n\n### Sources\n- [appleNotes] Plumber visit\n\n"])
+        XCTAssertEqual(sent.map(\.content), ["The visit is on Thursday at nine."], "Neither the markers nor the list of sources.")
         XCTAssertFalse(fixture.provider.lastMessages.dropFirst().contains { $0.content.contains("[S3]") })
     }
 
@@ -689,12 +768,28 @@ final class CitationSupportResponderTests: XCTestCase {
         )
     }
 
-    private func makeFixture(answers: [String]) async throws -> SupportFixture {
+    private func makeFixture(
+        answers: [String], notes: [(title: String, text: String)] = SupportFixture.plumberNotes
+    ) async throws -> SupportFixture {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("macbrain-citation-support-" + UUID().uuidString, isDirectory: true)
         self.directory = directory
-        return try await SupportFixture(directory: directory, answers: answers)
+        return try await SupportFixture(directory: directory, answers: answers, notes: notes)
     }
+}
+
+/// The passage behind each chip under `answer`, with the chip's title.
+@MainActor
+private func passages(
+    under answer: String, chunkIDs: [UUID], repository: LocalSourceRepository
+) async -> [(title: String, passage: String?)] {
+    let message = ChatMessage(role: .assistant, text: answer).groundedAsAnswer(citedChunkIDs: chunkIDs)
+    let support = AnswerSupportStore(sources: repository)
+    var found = [(title: String, passage: String?)]()
+    for source in AnswerPresentation(text: message.text, chunkIDs: message.groundingChunkIDs).sources {
+        found.append((source.title, await support.excerpt(for: source)))
+    }
+    return found
 }
 
 private struct SupportFixture {
@@ -704,7 +799,12 @@ private struct SupportFixture {
     let traces = EvalTraceBox()
     let grounding = AnswerGroundingRecorder()
 
-    init(directory: URL, answers: [String]) async throws {
+    static let plumberNotes = [
+        (title: "Plumber quote", text: "Dev from Harbor Plumbing quoted 480 dollars to repair the kitchen sink."),
+        (title: "Plumber visit", text: "Harbor Plumbing is booked for Thursday at nine in the morning."),
+    ]
+
+    init(directory: URL, answers: [String], notes contents: [(title: String, text: String)]) async throws {
         let database = try MacBrainDatabase(url: directory.appendingPathComponent("macbrain.sqlite"))
         let repository = LocalSourceRepository(
             fileURL: directory.appendingPathComponent("local-sources.json"),
@@ -718,10 +818,9 @@ private struct SupportFixture {
             status: .ready,
             lastSuccessfulSync: .now
         )
-        _ = try await repository.commitSourceGeneration(record: notes, documents: [
-            Self.document(notes, "Plumber quote", "Dev from Harbor Plumbing quoted 480 dollars to repair the kitchen sink."),
-            Self.document(notes, "Plumber visit", "Harbor Plumbing is booked for Thursday at nine in the morning."),
-        ])
+        _ = try await repository.commitSourceGeneration(
+            record: notes, documents: contents.map { Self.document(notes, $0.title, $0.text) }
+        )
         let provider = SupportProbeProvider(answers: answers)
         let traces = traces
         self.repository = repository

@@ -77,13 +77,17 @@ final class SourceLibraryStore: ObservableObject {
 
     /// The reload used several times a second while a source syncs. It leaves
     /// the coverage counts as they are instead of counting the index each time.
-    private func reloadKeepingEmbeddingCoverage() async {
+    /// One still reading when the sync of `recordID` ends is dropped: it would
+    /// put the state of the running sync over the reload that follows it.
+    private func reloadKeepingEmbeddingCoverage(whileSyncing recordID: UUID) async {
         async let loadedRecords = coordinator.records()
         var health = await repository.sourceHealth()
+        let newRecords = await loadedRecords
+        guard syncingRecordIDs.contains(recordID), !Task.isCancelled else { return }
         for (sourceID, current) in indexHealthBySourceID {
             health[sourceID]?.embeddingCoverage = current.embeddingCoverage
         }
-        records = await loadedRecords
+        records = newRecords
         indexHealthBySourceID = health
     }
 
@@ -365,7 +369,7 @@ final class SourceLibraryStore: ObservableObject {
         while syncingRecordIDs.contains(recordID) && !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
-            await reloadKeepingEmbeddingCoverage()
+            await reloadKeepingEmbeddingCoverage(whileSyncing: recordID)
         }
     }
 
@@ -535,7 +539,7 @@ final class SourceLibraryStore: ObservableObject {
     /// state. There is one background task at most: a pass requested while it
     /// runs is noted and run by the same task, so a long drain never collects
     /// waiting tasks that would all reload when it ends.
-    private func startBackgroundIndexing() {
+    func startBackgroundIndexing() {
         guard indexingProvider != nil, selectedEmbeddingModel != nil else { return }
         indexingPassIsRequested = true
         guard indexingTask == nil else { return }
@@ -580,12 +584,14 @@ final class SourceLibraryStore: ObservableObject {
         for (sourceID, baseline) in embeddingCoverageBaseline {
             let embeddedSinceBaseline = (embeddedChunkCounts[sourceID] ?? 0)
                 - (embeddedChunkCountsAtBaseline[sourceID] ?? 0)
-            guard embeddedSinceBaseline > 0 else { continue }
+            // Negative after the vectors of an earlier model version were
+            // deleted.
+            guard embeddedSinceBaseline != 0 else { continue }
             var coverage = baseline
-            coverage.embeddedChunkCount = min(
+            coverage.embeddedChunkCount = max(0, min(
                 baseline.targetChunkCount,
                 baseline.embeddedChunkCount + embeddedSinceBaseline
-            )
+            ))
             health[sourceID]?.embeddingCoverage = coverage
         }
         if health != indexHealthBySourceID { indexHealthBySourceID = health }

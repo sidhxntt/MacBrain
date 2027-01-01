@@ -25,6 +25,18 @@ final class OllamaClientTests: XCTestCase {
         XCTAssertEqual(models.first?.quantization, "Q4_K_M")
     }
 
+    func testModelDigestsAreAskedOnceAndReadFromTheTagsResponse() async throws {
+        let client = OllamaClient(baseURL: URL(string: "http://127.0.0.1:11434")!, session: mockSession())
+        MockOllamaURLProtocol.handler = { _ in
+            Self.response(body: #"{"models":[{"name":"nomic-embed-text:latest","digest":"0a1b"},{"name":"qwen3:8b"}]}"#)
+        }
+
+        let digests = try await client.modelDigests()
+
+        XCTAssertEqual(digests["nomic-embed-text"], "0a1b")
+        XCTAssertNil(digests["qwen3:8b"])
+    }
+
     func testModelsNormalizesOllamaLatestTagToRequestedModelName() async throws {
         let client = OllamaClient(baseURL: URL(string: "http://127.0.0.1:11434")!, session: mockSession())
         MockOllamaURLProtocol.handler = { _ in

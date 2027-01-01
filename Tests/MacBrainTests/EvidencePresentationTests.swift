@@ -243,6 +243,39 @@ final class EvidencePresentationTests: XCTestCase {
 
     /// A mail of about 1,130 characters (one chunk): an opening, filler, `fact` about
     /// two thirds in, more filler and a closing line.
+    /// The words a follow-up is searched with stand where the first answer
+    /// was; what it asks for now is elsewhere in the same mail.
+    func testMailTheLastAnswerCitedIsNotCutForItsFollowUp() {
+        let cases: [(asked: String, followUp: String, near: String, far: String)] = [
+            ("Why did I write to Norda about the fridge?", "Which model is that?", "I write to Norda about the fridge: the seal is loose.", "Model FR-220."),
+            ("When does the ferry to Hvar leave?", "How many bags can I bring?", "The ferry to Hvar will leave at 08:40.", "Allowance: 2 cases each."),
+            ("What did the kiln repair cost?", "Who did it?", "Kiln repair cost: 310 in total.", "Regards, Ilse Brandt, workshop."),
+            ("Where is the choir rehearsal?", "Is there parking?", "Choir rehearsal in the old chapel.", "Cars can stand behind the mill."),
+            ("What does the boiler warranty cover?", "How long is it valid?", "The boiler warranty covers parts.", "It runs out after 5 years."),
+        ]
+        for item in cases {
+            let text = item.near + " " + Self.filler(190) + " " + item.far
+            let cited = Self.item(1, kind: .appleMail, excerpt: text)
+            let also = Self.item(2, kind: .appleMail, excerpt: text + " Second.")
+            let third = Self.item(3, kind: .appleMail, excerpt: text + " Third.")
+            let other = Self.item(4, kind: .appleMail, excerpt: text + " Other.")
+            let query = item.asked + "\n" + item.followUp
+            let parts = StreamingChatResponder.promptParts(
+                request: ChatRequest(question: item.followUp),
+                retrieval: Self.result([other, cited, also, third]),
+                systemProfile: Self.profile,
+                searchQuery: query,
+                followUp: FollowUpContext(earlierQuestions: [item.asked], retrievalQuery: query, citedChunkIDs: [cited.chunkID]),
+                pointedAt: [cited, also, third]
+            )
+            XCTAssertEqual(parts.evidence.map(\.chunkID), [cited, also, third, other].map(\.chunkID), item.followUp)
+            XCTAssertEqual(parts.evidence[0].excerpt, text, item.followUp)
+            XCTAssertTrue(parts.evidence[1].excerpt.contains(item.far), item.followUp)
+            XCTAssertFalse(parts.evidence[2].excerpt.contains(item.far), "Two at most.")
+            XCTAssertFalse(parts.evidence[3].excerpt.contains(item.far), "One the answer did not cite is cut.")
+        }
+    }
+
     private static func longMail(fact: String) -> String {
         "Opening line of the message. " + filler(100) + " " + fact + " " + filler(70) + " Closing line."
     }

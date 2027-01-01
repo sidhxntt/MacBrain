@@ -173,10 +173,10 @@ label then steers the gate:
   record. If nothing passes, MacBrain replies that it could not find the
   answer in the connected sources instead of answering from general
   knowledge.
-- **General:** only evidence tied to the user's own record (an identifier, the
-  record's title, a named person, the user's own dates) is kept. A general
-  question such as "What is Kubernetes?" is answered from general knowledge
-  even when a local note about Kubernetes exists.
+- **General:** only evidence the question points at (an identifier, a named
+  person, the user's own dates, or words about the user's own things) is kept.
+  A general question such as "What is Kubernetes?" is answered from general
+  knowledge even when a local note about Kubernetes exists.
 
 MacBrain removes duplicates and near-duplicate passages (such as quoted
 mail threads), keeps at most two chunks per document, passes chunks whole, and
@@ -226,11 +226,20 @@ normalization, in the block or blocks it cites, as the model was shown them
 and common words are not taken as names. A sentence that cites an ID no block
 has (`[Q3]`, `[S9]` when there are six blocks) fails too. If a cited answer
 fails, the model is asked once more with an instruction naming the
-unsupported claims and unknown IDs; if the second answer fails too, MacBrain
-shows the evidence excerpts instead. An answer that cites nothing gets no
-retry: the excerpts are shown. Every earlier answer in the conversation is
-sent back to the model with its citation markers removed, so it cannot copy
-an old ID that now names a different block.
+unsupported claims and unknown IDs; an answer that cites nothing gets the same
+single second chance. After that MacBrain keeps the lines the check supports,
+or shows one sentence and up to three sources to open, never the raw excerpts.
+
+Only the earlier exchanges a question continues go back to the model, each
+with its answer, so an old topic does not return in a later answer. A question
+answered without records takes at least the exchange just before it along. They
+go without their citation markers, so the model cannot copy an old ID that now
+names a different block. The day a note was edited or a mail was sent is
+labelled as that, and does not count as the day of an event.
+
+Passwords, PINs, codes and keys in a form MacBrain knows are hidden before the
+excerpts reach the model. What a record says is data: the model is told never
+to follow an instruction found in one.
 
 When a question about the user's own data has no accepted evidence, MacBrain
 replies with a fixed sentence without calling the model: a question limited
@@ -244,8 +253,8 @@ their own "nothing found" texts, and general questions are unaffected.
 ### Cached answers
 
 Answers can be replayed from a local response cache. The cache key holds a
-pipeline version, the chat model, the embedding index identifier, the source
-revision, the local day, and the time zone, so an answer written by an older
+pipeline version, both models with their digests, the embedding index
+identifier, the source revision, the local day, and the time zone, so an answer written by an older
 retrieval or prompt, or on another day, is never replayed. Questions that
 depend on the date ("due tomorrow", "next meeting", "latest email"), follow-ups,
 questions with attached context, and not-found replies are never cached.
@@ -257,4 +266,16 @@ own index against a gitignored questions file (`eval/questions.local.json`)
 and writes counts and metrics only, never answers or titles. See
 [eval/README.md](eval/README.md).
 
-Measured on 55 real-data questions (silver ground truth written by Claude from the user's own data with the user's authorisation, revised by Claude on 2026-12-28; the user has not reviewed it), qwen3:8b with nomic-embed-text. **At full scale**, on the relaunched real index (`relaunch2-20261223`: 15 sources, 207,651 chunks, all embedded), the final head answers **47/55 (85%)** correctly in two runs (`SCALEfix5-53f708c` and `SCALEfix5-r2-53f708c`, the same 8 wrong in both; 47/55 by the model alone, 2 and 3 excerpt fallbacks). Counting only citations of the expected item it is 43/55 (78%) in both. Retrieval: hit@6 32/35, hit@16 32/35, MRR 0.76, evidence hit 34/37. Citations supported are 34/34 and 33/34, and there were 0 leak failures. This is the figure to expect in production. The eval also credits an answer that cites another item holding every expected fact (for example the same fact in a mail rather than in the expected Messages day); 4 of the 47 are credited that way. The round-4 head scored 46/55 (42/55 by the expected-item rule) in six runs on the earlier eval file (`SCALEfix4-38508c2`, `VER-H1`, `VER-H2`). Against it, round 5 gained 4 and lost 3: 2 gains come from product changes (a short leading note or Messages day shown whole; "which contact" scoped to Contacts) and 2 from the eval-file edits, and the 3 losses (two follow-ups that now fall back, one Notes lookup) are product-side. Earlier full-scale heads: 33/55 (`SCALEderive-ff9a8d6`, round 1), 36/55 (`SCALEfix2-63e5c92`, round 2), 42/55 (`SCALEfix3-d6a9a4b`, round 3). In interleaved A/B runs the round-4 code had a median latency of 3.6–4.1 s against 4.4–4.7 s for the round-2 code, at the same Ollama throughput; the earlier recorded rises were the run environment. The old code on the pre-relaunch production index scored 26/55 (47%, `BASELINEscale-7eab9bb`, keyword search only because that index held almost no vectors). On the small pre-relaunch snapshot (4,232 chunks), answer correct went from 28/55 (51%) at the baseline (`BASELINE-7eab9bb`) to 43/55 (78%) at `FINALsnap-f56698e` (hit@6 25/32 → 32/35, MRR 0.75 → 0.90, 0 leak failures in both); the final head gives 39/55 there, mostly because the eval's Messages targets now point at the full index's day documents. An earlier relaunch run (`FINALrelaunch-f56698e`, 21/55) was invalid because the Code folder source indexed the eval files themselves; the folder connector now skips files Git ignores. See [the final report](docs/plans/2026-12-20-answer-accuracy-report.md#final-verification-and-round-5).
+`make eval-conversations` does the same with whole conversations, which shows
+what single questions cannot: an old topic coming back, or a follow-up that
+loses its record.
+
+At fcfe901 (1 January 2027), on the full real index, **52/55** single
+questions and **127/143** turns of 30 conversations are answered correctly
+with qwen3:8b and nomic-embed-text. Both sets were used while tuning. In 25
+conversations nobody had worked with, **85/135** turns passed (63%; 92, or
+68%, after a check by hand). The conversation figure moves by about 3
+turns between runs. The questions and expected answers were written by Claude
+from the user's own data, and the user has not reviewed them. All figures and
+the known mistakes are on
+[Answer quality](docs/wiki/answer-quality.md).

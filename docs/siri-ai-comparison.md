@@ -17,10 +17,10 @@ The distinction is therefore not “AI in a sidebar.” The distinction is a ded
 | Primary job | Remember, search, and cite selected work sources. | Assist across Apple devices, apps, personal context, and the web. |
 | Data scope | Only sources the user explicitly selects or captures. | System-level personal context plus application-provided context. |
 | Privacy model | Local-only by default; no cloud model calls unless the user explicitly enables them. | On-device first, with Private Cloud Compute available for more complex requests. |
-| Models | Planned user-selectable local models through Ollama, with a future bundled local backend. | Apple Foundation Models, system orchestration, and Private Cloud Compute. |
+| Models | User-selectable local models through Ollama, with a future bundled local backend. | Apple Foundation Models, system orchestration, and Private Cloud Compute. |
 | Evidence | Retrieval-backed answers should include exact citations and source-opening actions. | Optimized for conversational assistance and actions; it is not a dedicated work-source citation product. |
 | Interface | An always-available, edge-attached macOS work sidebar with its own chat tabs and local history. | A system-wide Siri, Spotlight, and context-menu experience across Apple devices. |
-| Current implementation | A polished local sidebar and chat UI with mock local replies and in-memory chat tabs. | Apple’s production assistant platform. |
+| Current implementation | A local app that indexes connected sources, answers with citations through Ollama, and keeps chats and memories on the Mac. It takes no action in other apps. | Apple’s production assistant platform. |
 
 ## The MacBrain differentiator
 
@@ -37,7 +37,7 @@ Apple Intelligence and Siri AI can be more general and more deeply integrated wi
 
 ## Current product boundary
 
-The current codebase implements the sidebar shell, local chat UI, local tab/history interactions, and deterministic mock replies. The full product described in the canonical documentation—selected-source indexing, local retrieval, citations, durable storage, and local model integration—is planned work, not yet implemented.
+The current codebase implements the sidebar, selected-source indexing, local retrieval, cited answers, durable storage, memories, and local models through Ollama. Actions in other apps are planned, not built. See [Features](./wiki/features.md).
 
 ## References
 

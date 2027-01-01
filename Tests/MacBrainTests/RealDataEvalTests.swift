@@ -12,10 +12,30 @@ final class RealDataEvalTests: XCTestCase {
             "Set MACBRAIN_EVAL=1 (or run `make eval`) to score the real pipeline against eval/questions.local.json."
         )
 
-        let repositoryRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
+        let runner = RealDataEvalRunner(
+            configuration: try Self.configuration(environment),
+            provider: OllamaProvider(client: OllamaClient(firstTokenTimeout: .seconds(60)))
+        )
+
+        let result: RealDataEvalResult
+        do {
+            result = try await runner.run()
+        } catch let skip as RealDataEvalSkip {
+            throw XCTSkip(skip.description)
+        }
+        print(EvalReportRenderer.summaryTables(result.report))
+        print(EvalReportRenderer.preparationSection(result.report))
+        print("Results: \(result.markdownURL.path)")
+    }
+
+    static let repositoryRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+
+    /// The run's configuration from the environment (`eval/README.md`),
+    /// shared by the single-question and the conversation evals.
+    static func configuration(_ environment: [String: String]) throws -> RealDataEvalConfiguration {
         let defaultDataDirectory = FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("MacBrain", isDirectory: true)
@@ -31,35 +51,26 @@ final class RealDataEvalTests: XCTestCase {
             } ?? repositoryRoot.appendingPathComponent("eval/results", isDirectory: true),
             chatModel: environment["MACBRAIN_LIVE_CHAT_MODEL"] ?? "qwen3:8b",
             embeddingModel: environment["MACBRAIN_LIVE_EMBEDDING_MODEL"] ?? "nomic-embed-text",
-            revision: Self.gitRevision(in: repositoryRoot)
+            revision: gitRevision(in: repositoryRoot)
         )
         configuration.preparation = try EvalPreparationOptions.parse(environment: environment)
         configuration.preparedCacheRoot = environment["MACBRAIN_EVAL_PREPARED_CACHE_DIR"].map {
             URL(fileURLWithPath: $0, isDirectory: true)
         } ?? repositoryRoot.appendingPathComponent("eval/snapshots", isDirectory: true)
+        configuration.now = try EvalClock.parse(environment["MACBRAIN_EVAL_NOW"])
+        configuration.relevanceFile = environment["MACBRAIN_EVAL_RELEVANCE"].map {
+            URL(fileURLWithPath: $0)
+        } ?? repositoryRoot.appendingPathComponent("eval/relevance.local.json")
         // The app's intent check, unless the run measures the rule gate
         // alone (`MACBRAIN_EVAL_INTENT=off`).
         if environment["MACBRAIN_EVAL_INTENT"] != "off" {
             configuration.intentClassifier = OllamaQuestionIntentClassifier(client: OllamaClient())
         }
-        let runner = RealDataEvalRunner(
-            configuration: configuration,
-            provider: OllamaProvider(client: OllamaClient(firstTokenTimeout: .seconds(60)))
-        )
-
-        let result: RealDataEvalResult
-        do {
-            result = try await runner.run()
-        } catch let skip as RealDataEvalSkip {
-            throw XCTSkip(skip.description)
-        }
-        print(EvalReportRenderer.summaryTables(result.report))
-        print(EvalReportRenderer.preparationSection(result.report))
-        print("Results: \(result.markdownURL.path)")
+        return configuration
     }
 
     /// Short HEAD SHA, suffixed `-dirty` when tracked files have changes.
-    private static func gitRevision(in directory: URL) -> String {
+    static func gitRevision(in directory: URL) -> String {
         guard let sha = git(["rev-parse", "--short", "HEAD"], in: directory), !sha.isEmpty else {
             return "nogit"
         }

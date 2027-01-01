@@ -619,6 +619,23 @@ enum EvalProgressLog {
 
 /// Reads the working copy through its own read-only connection, for the one
 /// question the database actor does not answer without loading document bodies.
+/// Column reads for `EvalIndexQueries.rows`.
+enum EvalSQLite {
+    static func text(_ statement: OpaquePointer, _ column: Int32) -> String {
+        sqlite3_column_text(statement, column).map { String(cString: $0) } ?? ""
+    }
+
+    static func double(_ statement: OpaquePointer, _ column: Int32) -> Double? {
+        sqlite3_column_type(statement, column) == SQLITE_NULL ? nil : sqlite3_column_double(statement, column)
+    }
+
+    static func blob(_ statement: OpaquePointer, _ column: Int32) -> Data? {
+        sqlite3_column_blob(statement, column).map {
+            Data(bytes: $0, count: Int(sqlite3_column_bytes(statement, column)))
+        }
+    }
+}
+
 enum EvalIndexQueries {
     struct QueryError: Error, CustomStringConvertible {
         let description: String

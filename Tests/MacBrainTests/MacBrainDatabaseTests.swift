@@ -201,7 +201,7 @@ final class MacBrainDatabaseTests: XCTestCase {
             .respond(to: "What's there in my notes.md?")
 
         XCTAssertEqual(matches.map(\.externalID), [document.externalID])
-        XCTAssertTrue(response.contains("Ship the local-first plan."))
+        XCTAssertEqual(ChatCitationCard.parse(from: response).map(\.title), [document.title])
         XCTAssertFalse(response.contains("not directly accessible"))
     }
 

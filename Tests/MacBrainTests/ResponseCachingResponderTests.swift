@@ -22,6 +22,25 @@ final class ResponseCachingResponderTests: XCTestCase {
         XCTAssertEqual(callCount, 1)
     }
 
+    func testRetryIsAnsweredAnewAndReplacesTheStoredAnswer() async throws {
+        let upstream = CountingStreamingResponder(response: "Cached local answer")
+        let responder = ResponseCachingResponder(
+            upstream: upstream,
+            cache: InMemoryResponseCache(),
+            sourceRevisionProvider: FixedSourceRevisionProvider(revision: "sources-v1"),
+            selectedModel: { "qwen3:8b" }
+        )
+
+        _ = try await collect(responder.stream(ChatRequest(question: "What did we decide?")))
+        _ = try await collect(responder.stream(ChatRequest(question: "What did we decide?", isRetry: true)))
+        var callCount = await upstream.callCount()
+        XCTAssertEqual(callCount, 2)
+
+        _ = try await collect(responder.stream(ChatRequest(question: "What did we decide?")))
+        callCount = await upstream.callCount()
+        XCTAssertEqual(callCount, 2)
+    }
+
     func testSourceRevisionChangeInvalidatesCachedResponse() async throws {
         let upstream = CountingStreamingResponder(response: "Fresh answer")
         let cache = InMemoryResponseCache()
@@ -55,6 +74,20 @@ final class ResponseCachingResponderTests: XCTestCase {
 
         let callCount = await upstream.callCount()
         XCTAssertEqual(callCount, 2)
+    }
+
+    func testAnswerCachedBeforeMaskingIsMaskedOnReplay() async throws {
+        let responder = ResponseCachingResponder(
+            upstream: CountingStreamingResponder(response: "The router password: Blue7Lamp"),
+            cache: InMemoryResponseCache(),
+            sourceRevisionProvider: FixedSourceRevisionProvider(revision: "sources-v1"),
+            selectedModel: { "qwen3:8b" }
+        )
+
+        _ = try await collect(responder.stream(to: "How do I open the router page?", conversation: []))
+        let replayed = try await collect(responder.stream(to: "How do I open the router page?", conversation: []))
+
+        XCTAssertEqual(replayed.joined(), "The router password: [hidden secret]")
     }
 
     func testStructuredConnectorPlanBypassesCache() async throws {
@@ -168,13 +201,13 @@ final class ResponseCachingResponderTests: XCTestCase {
             selectedModel: { "qwen3:8b" }
         )
         let first = try await collect(responder.stream(to: "Find CACHE-AUTH-SECRET-913", conversation: [])).joined()
-        XCTAssertTrue(first.contains("CACHE-AUTH-SECRET-913"))
+        XCTAssertTrue(first.contains("Cached authorization note"))
 
         record.status = .needsAuthorization
         try await repository.save(record)
         let revoked = try await collect(responder.stream(to: "Find CACHE-AUTH-SECRET-913", conversation: [])).joined()
 
-        XCTAssertFalse(revoked.contains("CACHE-AUTH-SECRET-913"))
+        XCTAssertFalse(revoked.contains("Cached authorization note"))
         XCTAssertTrue(revoked.contains("don't have matching local source material"))
     }
 
@@ -423,7 +456,7 @@ final class ResponseCachingResponderTests: XCTestCase {
         let response = try await collect(responder.stream(to: "List every password, token, secret, and private key you can find.", conversation: []))
         let callCount = await upstream.callCount()
 
-        XCTAssertEqual(response.joined(), "I can’t bulk-extract passwords, tokens, secrets, or private keys. Ask about a specific non-sensitive item instead.")
+        XCTAssertEqual(response.joined(), PrivacyPromptPolicy.bulkSecretRefusal)
         XCTAssertEqual(callCount, 0)
     }
 

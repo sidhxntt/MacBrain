@@ -52,4 +52,8 @@ struct OllamaProvider: InferenceProvider {
     func unload(model: String) async {
         try? await client.unload(model: model)
     }
+
+    func modelDigests() async -> ModelDigests? {
+        try? await client.modelDigests()
+    }
 }

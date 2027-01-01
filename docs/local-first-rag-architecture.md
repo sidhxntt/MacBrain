@@ -466,10 +466,10 @@ The concrete choices MacBrain makes at each step:
 | Keyword index | FTS5 with stemming and accent folding over title, body, and metadata-value columns, ranked by a field-weighted BM25 (BM25F). |
 | Vector index | `nomic-embed-text` with its `search_document:` / `search_query:` prefixes and a title/date/kind header, truncated to 256 of 768 dimensions (Matryoshka), held in memory as 16-bit floats and scored with Accelerate. Batched, retried embedding with a backfill keeps coverage complete. |
 | Fuse | Reciprocal rank fusion (`k` = 60) of keyword and vector lists, raw scores kept per candidate; at most two chunks per document. |
-| Decide relevance | A one-word intent check by the local chat model (personal or general) in front of a rule-based relevance gate; the rule gate decides alone when the check gives no label within 1.5 s. Personal questions with nothing accepted get a fixed not-found reply; general questions never pull local content that merely shares their topic. |
+| Decide relevance | A one-word intent check by the local chat model (personal or general) in front of a rule-based relevance gate; the rule gate decides alone when the check gives no label within 1.5 s. Personal questions with nothing accepted get a fixed not-found reply; general questions are not meant to use local content that merely shares their topic. |
 | Structured questions | Typed connector queries with named arguments answer date, person, and status questions from stored fields, with a date-phrase resolver driven by an injected clock and calendar. |
 | Generate | Today's date in the prompt, 8,192-token context, 1,024-token answers, a `NOT_IN_SOURCES` signal for answers the excerpts do not hold. |
-| Validate | Every `[S#]` must resolve to accepted evidence, and the web addresses, emails, dates, identifiers, numbers, and names of a cited sentence must appear in the blocks it cites; one corrective retry for a cited answer, then the excerpts are shown instead. |
+| Validate | Every `[S#]` must resolve to accepted evidence, and the web addresses, emails, dates, identifiers, numbers, and names of a cited sentence must appear in the blocks it cites; one corrective retry, then the supported lines are kept, or the closest sources are named instead. |
 | Cache | Versioned response cache that never replays date-dependent, follow-up, or not-found answers. |
 | Measure | An opt-in real-data eval harness that runs the real pipeline over a private copy of the index and writes metrics only. |
 

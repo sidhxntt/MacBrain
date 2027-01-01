@@ -37,6 +37,8 @@ struct MacBrainPreferencesView: View {
                     .foregroundStyle(.secondary)
             }
 
+            AnswerFeedbackSettingsSection(chatStore: coordinator.chatStore)
+
             Section("Local AI") {
                 OllamaSetupView(store: coordinator.inferenceStore)
             }

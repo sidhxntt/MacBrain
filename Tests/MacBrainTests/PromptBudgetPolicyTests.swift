@@ -18,7 +18,7 @@ final class PromptBudgetPolicyTests: XCTestCase {
         XCTAssertEqual(budget.promptTokens, 6_656)
         XCTAssertEqual(budget.maximumAttachedTurnTokens, 1_065)
         XCTAssertEqual(
-            budget.minimumEvidenceTokens, 2_281,
+            budget.minimumEvidenceTokens, 2_131,
             "Even with every other part at its maximum, two or three blocks fit."
         )
         XCTAssertEqual(
@@ -109,7 +109,7 @@ final class PromptBudgetPolicyTests: XCTestCase {
     }
 
     func testBestBlockThatAloneDoesNotFitIsCutInsteadOfTheQuestion() throws {
-        let question = String(repeating: "ab ", count: 4_800)
+        let question = String(repeating: "ab ", count: 4_600)
         let digits = String(repeating: "0123456789", count: 120)
         let assembly = budget.assemble(Self.parts(
             evidence: Self.evidence(count: 2, excerpt: digits),
@@ -142,6 +142,7 @@ final class PromptBudgetPolicyTests: XCTestCase {
         // Everything a grounded system message adds around its evidence blocks
         // and profile.
         let frame = "\n\nSelected local evidence:\n\n\nRetrieval confidence: low — clearly state uncertainty\n\n\n\n"
+            + StreamingChatResponder.hiddenSecretNote + "\n\n" + AnswerForm.date.instruction + "\n\n"
         XCTAssertLessThanOrEqual(
             budget.tokens(StreamingChatResponder.groundedInstruction + frame + StreamingChatResponder.citationReminder),
             budget.maximumInstructionTokens
@@ -278,7 +279,7 @@ final class PromptBudgetPolicyTests: XCTestCase {
         ))
 
         XCTAssertEqual(assembly.messages.last, .user("When is the review?"))
-        XCTAssertEqual(assembly.history, Array(history.suffix(4)), "Two whole exchanges (1,220) fit 1,500; three do not.")
+        XCTAssertEqual(assembly.history.map(\.id), history.suffix(4).map(\.id), "Two whole exchanges (1,220) fit 1,500; three do not.")
         XCTAssertEqual(assembly.evidence.count, 2)
     }
 
@@ -706,7 +707,12 @@ final class PromptBudgetPolicyTests: XCTestCase {
         StreamingChatResponder.promptParts(
             request: ChatRequest(question: question, attachedContext: attachedContext, conversation: history),
             retrieval: evidence,
-            systemProfile: oversizedProfile
+            systemProfile: oversizedProfile,
+            // A follow-up to every exchange, so that only the budget cuts.
+            followUp: FollowUpContext(
+                earlierQuestions: [], retrievalQuery: question, citedChunkIDs: [],
+                questionIDs: Set(history.map(\.id))
+            )
         )
     }
 

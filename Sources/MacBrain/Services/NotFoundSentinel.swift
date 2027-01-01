@@ -42,8 +42,14 @@ enum NotFoundSentinel {
 
     /// `text` with every occurrence of the token replaced by plain words, for
     /// an answer that is shown although the model used the token inside it.
+    /// A token on its own after one that says the same in words
+    /// ("Nothing confirms it yet. NOT_IN_SOURCES") is left out.
     static func redacting(_ text: String) -> String {
         text.replacingOccurrences(
+            of: #"(?i)(\b(?:no|not|nothing|none)\b[^\n]*[.!?](?: ?\[[a-z]\d+\])*)\s+[*_`]*(?-i:"# + pattern + #")[*_`]*(?:[.!]|$)"#,
+            with: "$1",
+            options: .regularExpression
+        ).replacingOccurrences(
             of: pattern,
             with: "not found in the connected sources",
             options: .regularExpression

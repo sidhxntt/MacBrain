@@ -631,6 +631,65 @@ actor MacBrainDatabase: VectorStore, EmbeddingVectorSource {
         Task { [vectorIndex] in await vectorIndex.forget(sourceID: sourceID) }
     }
 
+    /// Removes every folder or Git document whose path names a credential
+    /// file (`CredentialFiles`), with its chunks, keyword rows, vectors,
+    /// graph facts and fingerprint, and every cached answer, which may
+    /// quote one. Reads external IDs only; does nothing when none match.
+    func removeCredentialDocuments() throws {
+        try ensureMigrated()
+        let kinds = [SourceConnectorKind.folder, .gitRepository].map { SQLiteValue.text($0.rawValue) }
+        let sources = try connection.rows("SELECT id FROM sources WHERE kind IN (?, ?)", kinds).map { try $0.uuid("id") }
+        for sourceID in sources {
+            let documents = try connection.rows(
+                "SELECT id, external_id FROM documents WHERE source_id = ?",
+                [.text(sourceID.uuidString)]
+            ).compactMap { row -> ExistingSourceDocument? in
+                guard let path = CredentialFiles.filePath(ofExternalID: try row.text("external_id")),
+                      CredentialFiles.isCredentialPath(path) else { return nil }
+                return ExistingSourceDocument(
+                    id: try row.text("id"), contentHash: "", createdAt: nil, modifiedAt: nil, metadata: [:]
+                )
+            }
+            guard !documents.isEmpty else { continue }
+            try atomically {
+                try deleteSourceDocuments(documents)
+                try saveFileFingerprints(
+                    try fileFingerprints(sourceID: sourceID).filter { !CredentialFiles.isCredentialPath($0.key) },
+                    sourceID: sourceID
+                )
+                if var health = try indexHealth(sourceID: sourceID) {
+                    let counts = try sourceIndexCounts(sourceID: sourceID)
+                    health.documentCount = counts.documentCount
+                    health.chunkCount = counts.chunkCount
+                    health.contentRevision = try sourceContentRevision(sourceID: sourceID)
+                    try save(indexHealth: health)
+                    if var record = try connectorRecord(id: sourceID) {
+                        record.documentCount = counts.documentCount
+                        try save(connectorRecord: record)
+                    }
+                }
+                try connection.execute("DELETE FROM response_cache")
+            }
+        }
+    }
+
+    /// Those of `ids` that are a live chunk or document of `sourceIDs`.
+    func indexItemIDs(_ ids: Set<UUID>, in sourceIDs: Set<UUID>) throws -> Set<UUID> {
+        try ensureMigrated()
+        let permitted = Set(sourceIDs.map(\.uuidString))
+        var found = Set<UUID>()
+        for id in ids {
+            for table in ["chunks", "documents"] {
+                guard let row = try connection.row(
+                    "SELECT source_id FROM \(table) WHERE id = ? AND is_deleted = 0", [.text(id.uuidString)]
+                ) else { continue }
+                if permitted.contains(try row.text("source_id")) { found.insert(id) }
+                break
+            }
+        }
+        return found
+    }
+
     func replace(
         document: StoredDocument,
         chunks: [StoredChunk],
@@ -969,6 +1028,102 @@ actor MacBrainDatabase: VectorStore, EmbeddingVectorSource {
     }
 
     static let structuredCandidateLimit = 100_000
+
+    /// The first chunk of each of `documents`, in their order.
+    func firstChunkIDs(ofDocuments documents: [UUID]) throws -> [UUID] {
+        try ensureMigrated()
+        return try documents.compactMap { document in
+            let rows = try connection.rows(
+                "SELECT id FROM chunks WHERE document_id = ? AND is_deleted = 0 ORDER BY start_offset ASC LIMIT 1",
+                [.text(document.uuidString)]
+            )
+            return try rows.first.flatMap { try UUID(uuidString: $0.text("id")) }
+        }
+    }
+
+    /// The chunks of documents dated inside `interval` that hold the most of
+    /// `query`'s words, as keyword search matches them (title and metadata
+    /// included): one chunk per document, best first, then newest first. On
+    /// a busy day the record a question asks about is rarely among the
+    /// newest few, which `firstChunkIDsOfDocuments` returns.
+    ///
+    /// - Parameter endKey: The metadata instant a lasting record ends at (an
+    ///   event's `end`); it is dated on every day up to then.
+    func chunkIDsOfDocuments(
+        matching query: String,
+        sourceIDs: Set<UUID>,
+        datedIn interval: DateInterval,
+        metadataDateKeys: [String],
+        endKey: String? = nil,
+        limit: Int
+    ) throws -> [(id: UUID, words: Int)] {
+        try ensureMigrated()
+        let terms = LexicalQuery.terms(in: query)
+        guard !sourceIDs.isEmpty, !terms.isEmpty, limit > 0, !metadataDateKeys.isEmpty else { return [] }
+        guard (metadataDateKeys + [endKey].compactMap { $0 }).allSatisfy(Self.isSafeMetadataKey) else {
+            throw MacBrainDatabaseError.sqlite("A dated evidence query used an invalid metadata key.")
+        }
+        let orderedSourceIDs = sourceIDs.sorted { $0.uuidString < $1.uuidString }
+        let placeholders = Array(repeating: "?", count: orderedSourceIDs.count).joined(separator: ",")
+        func value(_ key: String) -> String { "NULLIF(json_extract(CAST(d.metadata AS TEXT), '$.\(key)'), '')" }
+        let keyed = metadataDateKeys.map(value)
+        let instant = keyed.count == 1 ? keyed[0] : "COALESCE(\(keyed.joined(separator: ", ")))"
+        let start = SQLiteValue.text(ConnectorMetadataDate.instantString(interval.start))
+        let end = SQLiteValue.text(ConnectorMetadataDate.instantString(interval.end))
+        let lasts = endKey.map { " OR (d.instant < ? AND \(value($0)) > ?)" } ?? ""
+        let rows = try connection.rows(
+            """
+            SELECT f.id AS row, c.id AS id, c.document_id AS document_id
+            FROM (
+                SELECT id, external_id, metadata, \(instant) AS instant
+                FROM documents d
+                WHERE d.is_deleted = 0 AND d.source_id IN (\(placeholders))
+            ) d
+            JOIN chunks c ON c.document_id = d.id AND c.is_deleted = 0
+            JOIN chunks_fts_content f ON f.c0 = c.id
+            WHERE d.instant IS NOT NULL AND ((d.instant >= ? AND d.instant < ?)\(lasts))
+            ORDER BY d.instant DESC, d.external_id ASC, c.start_offset ASC
+            LIMIT ?
+            """,
+            orderedSourceIDs.map { .text($0.uuidString) } + [start, end] + (endKey == nil ? [] : [start, start])
+                + [.integer(Self.maximumDatedChunksRead)]
+        )
+        guard !rows.isEmpty else { return [] }
+        let rowIDs = try rows.map { try $0.integer("row") }
+        let inRange = Set(rowIDs)
+        var matched = [Int: Int]()
+        for term in terms {
+            let found = try connection.rows(
+                "SELECT rowid AS row FROM chunks_fts WHERE chunks_fts MATCH ? AND rowid BETWEEN ? AND ?",
+                [
+                    .text(LexicalQuery.matchExpression(for: [term], requiringAllTerms: true)),
+                    .integer(inRange.min() ?? 0), .integer(inRange.max() ?? 0),
+                ]
+            )
+            for row in found {
+                let id = try row.integer("row")
+                if inRange.contains(id) { matched[id, default: 0] += 1 }
+            }
+        }
+        var best = [String: (place: Int, count: Int)]()
+        for (place, row) in rows.enumerated() {
+            let count = matched[rowIDs[place]] ?? 0
+            guard count > 0 else { continue }
+            let document = try row.text("document_id")
+            if let current = best[document], current.count >= count { continue }
+            best[document] = (place, count)
+        }
+        return best.values
+            .sorted { $0.count != $1.count ? $0.count > $1.count : $0.place < $1.place }
+            .prefix(limit)
+            .compactMap { best in
+                (try? UUID(uuidString: rows[best.place].text("id")) ?? nil).map { (id: $0, words: best.count) }
+            }
+    }
+
+    /// A week of a full mailbox and its chats; a longer range reads its
+    /// newest part.
+    private static let maximumDatedChunksRead = 4_000
 
     /// The first chunk of each live document of `sourceIDs` dated inside
     /// `interval`, newest first. A document's date is the first of
@@ -1399,6 +1554,101 @@ actor MacBrainDatabase: VectorStore, EmbeddingVectorSource {
         )
     }
 
+    /// The first matching chunk of each of the newest documents of
+    /// `sourceIDs` whose sender holds one of the addresses `senders` and
+    /// whose metadata (`LexicalIndexFields.meta`: sender, recipients, …)
+    /// holds every one of `terms`, newest first.
+    ///
+    /// Reads every match's document date, so a set of words that more than
+    /// `maximumMatchesDated` chunks hold (they name nothing in particular)
+    /// gives nothing.
+    func newestChunks(
+        holding terms: [String],
+        senders: Set<String>,
+        limit: Int,
+        sourceIDs: Set<UUID>
+    ) throws -> [StoredChunk] {
+        try ensureMigrated()
+        guard !terms.isEmpty, !sourceIDs.isEmpty, limit > 0, !senders.isEmpty else { return [] }
+        let expression = "{meta} : (" + LexicalQuery.matchExpression(for: terms, requiringAllTerms: true) + ")"
+        let count = try connection.integer(
+            "SELECT COUNT(*) FROM (SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT ?)",
+            [.text(expression), .integer(Self.maximumMatchesDated + 1)]
+        )
+        guard count > 0, count <= Self.maximumMatchesDated else { return [] }
+        let orderedSources = sourceIDs.sorted { $0.uuidString < $1.uuidString }
+        let orderedSenders = senders.sorted()
+        let senderClause = orderedSenders.map { _ in
+            "instr(lower(COALESCE(json_extract(CAST(d.metadata AS TEXT), '$.sender'), '')), ?) > 0"
+        }.joined(separator: " OR ")
+        var seen = Set<UUID>()
+        return Array(try connection.rows(
+            """
+            SELECT c.id, c.document_id, c.source_id, c.text, c.start_offset, c.end_offset,
+                   c.page_number, c.line_start, c.line_end
+            FROM chunks_fts
+            CROSS JOIN chunks_fts_content f ON f.id = chunks_fts.rowid
+            CROSS JOIN chunks c ON c.id = f.c0
+            CROSS JOIN documents d ON d.id = c.document_id
+            WHERE chunks_fts MATCH ? AND c.is_deleted = 0 AND d.is_deleted = 0
+              AND c.source_id IN (\(Array(repeating: "?", count: orderedSources.count).joined(separator: ","))) AND (\(senderClause))
+            ORDER BY COALESCE(d.modified_at, d.created_at, 0) DESC, d.external_id, c.start_offset
+            LIMIT ?
+            """,
+            [.text(expression)] + orderedSources.map { .text($0.uuidString) } + orderedSenders.map { .text($0) }
+                + [.integer(limit * Self.chunksReadPerDocument)]
+        ).map(StoredChunk.init(row:)).filter { seen.insert($0.documentID).inserted }.prefix(limit))
+    }
+
+    private static let maximumMatchesDated = 5_000
+    private static let chunksReadPerDocument = 4
+
+    /// The user's own mail addresses, as the mail of `sourceIDs` shows them:
+    /// the senders of the Sent mailbox. Some accounts keep sent mail with
+    /// the rest (Gmail's All Mail); there they are the address most mail is
+    /// addressed to, with every other one that gets at least a quarter as
+    /// much, if mail was also sent from it. Kept until the index changes.
+    func ownMailAddresses(sourceIDs: Set<UUID>) throws -> Set<String> {
+        try ensureMigrated()
+        guard !sourceIDs.isEmpty else { return [] }
+        let key = [try connection.integer("SELECT total_changes()"), try connection.integer("PRAGMA data_version")]
+        if let cachedOwnMailAddresses, cachedOwnMailAddresses.key == key, cachedOwnMailAddresses.sourceIDs == sourceIDs {
+            return cachedOwnMailAddresses.addresses
+        }
+        let sources = sourceIDs.sorted { $0.uuidString < $1.uuidString }.map { SQLiteValue.text($0.uuidString) }
+        let placeholders = Array(repeating: "?", count: sources.count).joined(separator: ",")
+        func counts(_ field: String, where condition: String = "") throws -> [String: Int] {
+            var counts = [String: Int]()
+            for row in try connection.rows(
+                """
+                SELECT lower(COALESCE(json_extract(CAST(metadata AS TEXT), '$.\(field)'), '')) AS people, COUNT(*) AS mails
+                FROM documents WHERE is_deleted = 0 AND source_id IN (\(placeholders))\(condition)
+                GROUP BY people
+                """,
+                sources
+            ) {
+                let mails = try row.integer("mails")
+                for address in Self.mailAddresses(in: try row.text("people")) { counts[address, default: 0] += mails }
+            }
+            return counts
+        }
+        var own = Set(try counts("sender", where: " AND json_extract(CAST(metadata AS TEXT), '$.mailboxKind') = 'sent'").keys)
+        if own.isEmpty {
+            let received = try counts("recipients")
+            let most = received.values.max() ?? 0
+            let senders = try counts("sender")
+            own = Set(received.filter { $0.value * 4 >= most && senders[$0.key] != nil }.keys)
+        }
+        cachedOwnMailAddresses = (key, sourceIDs, own)
+        return own
+    }
+
+    private static func mailAddresses(in line: String) -> Set<String> {
+        Set(line.split { $0.isWhitespace || "<>,;\"()".contains($0) }.filter { $0.contains("@") }.map(String.init))
+    }
+
+    private var cachedOwnMailAddresses: (key: [Int], sourceIDs: Set<UUID>, addresses: Set<String>)?
+
     private func lexicalChunkMatches(
         terms: [String],
         requiringAllTerms: Bool,
@@ -1811,6 +2061,34 @@ actor MacBrainDatabase: VectorStore, EmbeddingVectorSource {
             rowIDs.append(sqlite3_column_int64(statement, 0))
         }
         return rowIDs
+    }
+
+    /// Deletes up to `limit` vectors made by `embeddingModel`, under any
+    /// identifier, and says how many of each source. Empty when none is left;
+    /// the chunks the model could not embed then get another try too.
+    func deleteEmbeddings(madeBy embeddingModel: String, limit: Int) throws -> [UUID: Int] {
+        try ensureMigrated()
+        let identifiers = try connection.rows("SELECT DISTINCT index_identifier FROM embedding_revisions")
+            .map { try $0.text("index_identifier") }
+            .filter { EmbeddingIndex.identifier($0, isFor: embeddingModel) }
+        for identifier in identifiers {
+            let rows = try connection.rows(
+                "SELECT id, source_id FROM embeddings WHERE index_identifier = ? ORDER BY id LIMIT ?",
+                [.text(identifier), .integer(max(1, limit))]
+            )
+            guard let last = rows.last else { continue }
+            var deleted: [UUID: Int] = [:]
+            for row in rows { deleted[try row.uuid("source_id"), default: 0] += 1 }
+            try connection.execute(
+                "DELETE FROM embeddings WHERE index_identifier = ? AND id <= ?",
+                [.text(identifier), .integer(try last.integer("id"))]
+            )
+            return deleted
+        }
+        for identifier in identifiers {
+            try connection.execute("DELETE FROM embedding_failures WHERE index_identifier = ?", [.text(identifier)])
+        }
+        return [:]
     }
 
     /// Answered from `embeddings_identifier_source_index` alone.
@@ -3221,7 +3499,7 @@ actor MacBrainDatabase: VectorStore, EmbeddingVectorSource {
                 .text(message.role.rawValue),
                 .text(message.text),
                 .double(message.createdAt.timeIntervalSince1970),
-                .blob(try JSONEncoder().encode(message.groundingSourceIDs)),
+                .blob(try JSONEncoder().encode(message.groundingEntries)),
                 .blob(try JSONEncoder().encode(message.groundingChunkIDs.map(\.uuidString)))
             ]
         )
@@ -3932,16 +4210,32 @@ private extension StoredMessage {
         guard let role = StoredMessageRole(rawValue: try row.text("role")) else {
             throw MacBrainDatabaseError.sqlite("Unknown stored message role.")
         }
+        let entries = (try? JSONDecoder().decode([String].self, from: row.data("grounding_source_ids"))) ?? []
         self.init(
             id: try row.uuid("id"),
             conversationID: try row.uuid("conversation_id"),
             role: role,
             text: try row.text("text"),
             createdAt: try row.date("created_at"),
-            groundingSourceIDs: (try? JSONDecoder().decode([String].self, from: row.data("grounding_source_ids"))) ?? [],
+            groundingSourceIDs: entries.filter { !$0.hasPrefix(Self.usedSourcePrefix) },
             groundingChunkIDs: ((try? JSONDecoder().decode([String].self, from: row.data("grounding_chunk_ids"))) ?? [])
-                .compactMap(UUID.init(uuidString:))
+                .compactMap(UUID.init(uuidString:)),
+            usedSourceIDs: Set(entries.compactMap { entry in
+                entry.hasPrefix(Self.usedSourcePrefix)
+                    ? UUID(uuidString: String(entry.dropFirst(Self.usedSourcePrefix.count)))
+                    : nil
+            })
         )
+    }
+
+    /// Marks an entry of `messages.grounding_source_ids` that names a
+    /// connected source the answer was read from. Every other entry is a
+    /// citation ID (`S1`), which never holds a colon.
+    static let usedSourcePrefix = "source:"
+
+    /// What `grounding_source_ids` holds: the citation IDs, then the sources.
+    var groundingEntries: [String] {
+        groundingSourceIDs + usedSourceIDs.map { Self.usedSourcePrefix + $0.uuidString }.sorted()
     }
 }
 

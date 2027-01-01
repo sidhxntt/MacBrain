@@ -19,6 +19,9 @@ struct FollowUpContext: Equatable, Sendable {
     /// earlier questions and cited chunks are used
     /// (`EvidenceAcceptancePolicy.tiesNewTopic`).
     var shiftsTopic = false
+    /// The user messages of the exchanges this question continues: the ones
+    /// a prompt carries, each with its answer (`ConversationHistory`).
+    var questionIDs: Set<UUID> = []
 }
 
 /// Decides whether a question continues the previous source-grounded answer
@@ -74,18 +77,31 @@ struct FollowUpResolver: Sendable {
                   previousAsksAboutUser ?? Self.asksAboutUser(previous) else { return nil }
         }
         guard continuesConversation(question, after: asked.last) else { return nil }
+        return context(question: question, conversation: conversation, previousAnswer: previousAnswer)
+    }
 
+    /// What `question` takes from `conversation`, once it is known to
+    /// continue it.
+    private func context(
+        question: String,
+        conversation: [ChatMessage],
+        previousAnswer: ChatMessage
+    ) -> FollowUpContext {
+        let askedMessages = conversation.filter { $0.role == .user }
+        let asked = askedMessages.map(\.text)
         // "When is it due?" then "Who approved it?": walk back through the
         // follow-ups to the question that stands on its own. That one named
         // the topic, so it is always kept; of the follow-ups in between only
         // the most recent are.
         var chain = [String]()
+        var chainIDs = [UUID]()
         var seen: Set<String> = [SourceVocabulary.normalize(question).text]
         var topicIsNamed = false
         for index in asked.indices.reversed().prefix(Self.maximumChainLength) {
             let candidate = asked[index]
             if seen.insert(SourceVocabulary.normalize(candidate).text).inserted {
                 chain.append(candidate)
+                chainIDs.append(askedMessages[index].id)
             }
             let before = index > asked.startIndex ? asked[index - 1] : nil
             if !continuesConversation(candidate, after: before) {
@@ -94,8 +110,10 @@ struct FollowUpResolver: Sendable {
             }
         }
         var earlier = Array(chain.prefix(Self.maximumEarlierQuestions))
-        if topicIsNamed, let topic = chain.last, chain.count > Self.maximumEarlierQuestions {
+        var questionIDs = Array(chainIDs.prefix(Self.maximumEarlierQuestions))
+        if topicIsNamed, let topic = chain.last, let topicID = chainIDs.last, chain.count > Self.maximumEarlierQuestions {
             earlier[earlier.count - 1] = topic
+            questionIDs[questionIDs.count - 1] = topicID
         }
         earlier.reverse()
 
@@ -107,9 +125,130 @@ struct FollowUpResolver: Sendable {
             citedChunkIDs: previousAnswer.groundingChunkIDs,
             newContentTerms: newTerms,
             shiftsTopic: !newTerms.isEmpty && opensWithTopicShift(question)
-                && SourceVocabulary().scope(in: question) == nil
+                && SourceVocabulary().scope(in: question) == nil,
+            questionIDs: Set(questionIDs)
         )
     }
+
+    /// The user messages of the exchanges a question answered without local
+    /// evidence continues: the previous one and those it continues in turn,
+    /// or none when the question stands on its own.
+    func continuedQuestionIDs(question: String, conversation: [ChatMessage]) -> Set<UUID> {
+        let asked = conversation.filter { $0.role == .user }
+        guard let previousAnswer = conversation.last(where: { $0.role == .assistant }) else { return [] }
+        if Self.asksAboutTheChat(question) { return Set(asked.map(\.id)) }
+        guard continuesConversation(question, after: asked.last?.text) || Self.reworksAnswer(question) else { return [] }
+        return context(question: question, conversation: conversation, previousAnswer: previousAnswer).questionIDs
+    }
+
+    /// A follow-up whose wording does not say so, or whose subject lies
+    /// behind an unrelated turn. The caller confirms it with the intent check
+    /// before using it: the words alone cannot.
+    enum Tentative: Equatable, Sendable {
+        /// "Is parking included?" after an answer about a booking: a short
+        /// question with a noun of its own and no source, person or date to
+        /// look up on its own.
+        case ownNoun(FollowUpContext)
+        /// "What's the deadline on that?" after an unrelated general turn:
+        /// it may point past it, to the last answer from the user's sources.
+        case earlierRecord(FollowUpContext)
+
+        var context: FollowUpContext {
+            switch self {
+            case .ownNoun(let context), .earlierRecord(let context): context
+            }
+        }
+    }
+
+    /// Unrelated turns a pronoun may point past.
+    static let maximumTurnsPointedPast = 3
+    /// Longer questions say enough to be searched on their own.
+    static let maximumOwnNounTokens = 8
+
+    func tentative(question: String, conversation: [ChatMessage]) -> Tentative? {
+        let exchanges = PromptBudgetPolicy.exchanges(in: conversation)
+        let answersFromRecord = { (message: ChatMessage) in
+            !message.groundingChunkIDs.isEmpty && !ConversationHistory.isFallback(message.text)
+        }
+        guard let recordIndex = exchanges.lastIndex(where: { $0.contains(where: answersFromRecord) }),
+              let answer = exchanges[recordIndex].last(where: answersFromRecord),
+              let recordQuestion = exchanges[recordIndex].first, recordQuestion.role == .user else { return nil }
+        let turnsPast = exchanges.count - 1 - recordIndex
+        let upToRecord = exchanges[...recordIndex].flatMap { $0 }
+        if turnsPast > 0 {
+            guard turnsPast <= Self.maximumTurnsPointedPast,
+                  continuesConversation(question, after: recordQuestion.text),
+                  !Self.opensWithTopicShiftOrFragment(question), !Self.asksForAnExplanation(question) else { return nil }
+            return .earlierRecord(context(question: question, conversation: upToRecord, previousAnswer: answer))
+        }
+        let form = QuestionForm(question)
+        guard SourceVocabulary.normalize(question).tokens.count <= Self.maximumOwnNounTokens,
+              form.isQuestionShaped || Self.opensWithPreposition(question),
+              // Not advice, a judgement, a claim to check or what people in
+              // general do: those are not asked of a record.
+              form.asksToLookSomethingUp, !form.isPublic, !form.isGenerativeRequest,
+              SourceVocabulary().scope(in: question) == nil,
+              // "What did Apple announce last week?": a date of its own.
+              !form.refersToUserTime,
+              // "Which note mentions paint?": asks for a record, whichever it is.
+              !(form.tokens.count > 1 && ["which", "what"].contains(form.tokens[0]) && Self.sourceWords.contains(form.tokens[1])),
+              !continuesConversation(question, after: recordQuestion.text) else { return nil }
+        // A name the exchange has not used is a subject of its own.
+        let said = Set(SourceVocabulary.normalize(recordQuestion.text + "\n" + answer.text).tokens)
+        guard form.properNouns.allSatisfy({ $0.isSentenceInitial || said.contains($0.word) }) else { return nil }
+        return .ownNoun(context(question: question, conversation: upToRecord, previousAnswer: answer))
+    }
+
+    private static func opensWithTopicShiftOrFragment(_ question: String) -> Bool {
+        let tokens = SourceVocabulary.normalize(question).tokens
+        let text = tokens.drop(while: leadIns.contains).joined(separator: " ")
+        return topicShiftOpeners.contains { text.hasPrefix($0 + " ") } || isFragmentFollowUp(tokens)
+    }
+
+    /// "Why does that happen?", "How does it work?": about what was just
+    /// explained, not about a record further back.
+    private static func asksForAnExplanation(_ question: String) -> Bool {
+        let tokens = Array(SourceVocabulary.normalize(question).tokens.drop(while: leadIns.contains))
+        guard let first = tokens.first else { return false }
+        return first == "why" || (first == "how" && !["much", "many", "long"].contains(tokens.dropFirst().first ?? ""))
+    }
+
+    /// "For how many people?", "by which company?".
+    private static func opensWithPreposition(_ question: String) -> Bool {
+        let tokens = Array(SourceVocabulary.normalize(question).tokens.drop(while: leadIns.contains))
+        return tokens.count >= 2 && linkingPrepositions.contains(tokens[0])
+            && ["how", "which", "what", "who", "whom", "whose"].contains(tokens[1])
+    }
+
+    /// "What did I ask before?", "Summarize this chat": about the
+    /// conversation itself.
+    static func asksAboutTheChat(_ question: String) -> Bool {
+        let text = " " + SourceVocabulary.normalize(question).text + " "
+        return chatPhrases.contains { text.contains(" \($0) ") }
+    }
+
+    /// "Give me an example", "Shorter please", "In simpler words": asks for
+    /// the previous answer in another form and names nothing of its own.
+    static func reworksAnswer(_ question: String) -> Bool {
+        let tokens = SourceVocabulary.normalize(question).tokens
+        guard tokens.count <= maximumOwnNounTokens, tokens.contains(where: reworkWords.contains) else { return false }
+        return tokens.allSatisfy {
+            reworkWords.contains($0) || functionWords.contains($0) || speakerWords.contains($0)
+                || requestVerbs.contains($0) || leadIns.contains($0) || ["make", "put", "say", "another"].contains($0)
+        }
+    }
+
+    private static let chatPhrases = [
+        "this chat", "our chat", "this conversation", "our conversation", "did i ask", "did i just ask",
+        "i asked you", "did you say", "did you just say", "you said", "you told me", "your last answer",
+        "your previous answer", "my last question", "my previous question", "my first question",
+    ]
+
+    private static let reworkWords: Set<String> = [
+        "example", "examples", "shorter", "longer", "simpler", "simple", "simply", "briefly", "brief", "detail",
+        "details", "detailed", "bullets", "bullet", "points", "table", "sentence", "sentences", "words", "steps",
+        "step", "terms", "summary", "clearer", "differently", "rephrase", "shorten", "expand", "simplify",
+    ]
 
     /// The previous question when the previous answer cited nothing: the
     /// one `previousAsksAboutUser` is about.

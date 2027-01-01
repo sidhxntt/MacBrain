@@ -1,6 +1,6 @@
 # MacBrain documentation
 
-MacBrain is a native, local-first macOS knowledge assistant. It puts an edge-attached sidebar beside the work already on a Mac and searches only sources a user has explicitly connected. Questions about those sources get cited answers from local evidence. General questions are answered by the same local model without local records. The model runs in Ollama on the same Mac; there is no hosted model. Today MacBrain answers questions. It does not take actions in other apps.
+MacBrain is a native, local-first macOS knowledge assistant. It puts an edge-attached sidebar beside the work already on a Mac and searches only sources a user has explicitly connected. Questions about those sources get cited answers from local evidence. General questions get a short plain answer from the same local model. An answer never uses a record that is not about the question; that is the rule, and [Answer quality](answer-quality.md) says how often it still fails. The model runs in Ollama on the same Mac; there is no hosted model. Today MacBrain answers questions. It does not take actions in other apps.
 
 This documentation is candid about delivery state:
 
@@ -12,11 +12,11 @@ The [architecture page](architecture.md) uses its own per-layer status words (Do
 
 ## Current state
 
-- The answer-accuracy work of December 2026 is merged into `main`.
-- It added a real-data eval harness, hybrid keyword and vector retrieval with rank fusion, a local intent check in front of the relevance gate, typed queries for dates, people and status, and a citation support check. See [Roadmap: answer-accuracy work](roadmap.md#answer-accuracy-work-december-2026).
-- On 55 real-data questions at full scale, the round-5 head (53f708c) answers 47/55 correctly in two runs, 43/55 when only citations of the expected item count. The questions are silver ground truth written by Claude, not by the user. See [Features](features.md#evidence-grounded-retrieval--implemented-foundation).
-- The main open risk: the relevance gate fails the unseen held-out v4 set (general-question leaks 19/130, generic-"I" 8/20). Held-out v1 and v2 are unchanged. See [Intent check and relevance gate](retrieval-citations-memory.md#intent-check-and-relevance-gate).
-- Other open items include a release gate (there is no CI), a reranker, and defence against instructions hidden in indexed content. The [architecture checklist](architecture.md#checklist) lists every layer's status.
+- The answer-accuracy work of December 2026 gave MacBrain hybrid keyword and vector retrieval, a local intent check in front of the relevance gate, typed queries for dates, people and status, a citation support check, and an eval on real data. See [Roadmap: answer-accuracy work](roadmap.md#answer-accuracy-work-december-2026).
+- The close-out at the turn of the year fixed whole conversations: earlier topics no longer come back, an answer that cannot be supported names sources instead of printing them, credentials are hidden, records are treated as data, and the chat shows answers the way a person would write them. See [Roadmap: close-out](roadmap.md#close-out-january-2027).
+- At fcfe901, **52/55** single questions and **127/143** turns of 30 conversations are right on the full real index. The conversation figure moves by about 3 turns between runs. In 25 conversations nobody had worked with, **85/135** turns passed (63%; 92, or 68%, after a check by hand). The questions and expected answers were written by Claude from the user's own data, and the user has not reviewed them.
+- Still open: new conversations go wrong in about 1 of 3 turns, mostly in short follow-ups; some wrong facts still carry a citation; and on held-out v4 about 1 in 12 general questions close to the user's own topics cite only unrelated records. See [Answer quality](answer-quality.md#where-answers-still-go-wrong).
+- Not built: a reranker, CI (the release gate is local), and anything that acts in other apps. No build has been signed with a Developer ID or notarised. The [architecture checklist](architecture.md#checklist) lists every layer's status.
 
 ## Start here
 
@@ -28,9 +28,10 @@ The [architecture page](architecture.md) uses its own per-layer status words (Do
 6. [Technology stack](technology-stack.md) — technology choices and trade-offs.
 7. [Connectors and indexing](connectors-and-indexing.md) and [retrieval, citations, and memory](retrieval-citations-memory.md) — the local knowledge pipeline.
 8. [Privacy and permissions](privacy-and-permissions.md) — consent boundaries, recovery behavior, and known gaps.
-9. [Development and verification](development.md) — build, test, the real-data eval, and evidence levels.
-10. [Roadmap and delivery status](roadmap.md) — what is delivered, what is hardening work, and what is only planned.
-11. [Conclusion](conclusion.md) — the product’s core architectural commitments and current evidence boundary.
+9. [Answer quality](answer-quality.md) — what is measured, the latest figures, and where answers still go wrong.
+10. [Development and verification](development.md) — build, test, the evals, and evidence levels.
+11. [Roadmap and delivery status](roadmap.md) — what is delivered, what is hardening work, and what is only planned.
+12. [Conclusion](conclusion.md) — the product’s core architectural commitments and current evidence boundary.
 
 ## How MacBrain was built
 
@@ -46,24 +47,27 @@ The build sequence separates native-shell risk, local-data correctness, and mode
 | 6–9 | Can evidence, conversations, memory, and live context remain bounded? | [Knowledge workflow](phases/phase-6-9-knowledge-workflow.md) |
 | 10 | Can the product be hardened and released without overstating proof? | [Hardening and release](phases/phase-10-hardening-release.md) |
 | Later | Are answers right on a full real index, and can that be measured? | [Answer-accuracy work](roadmap.md#answer-accuracy-work-december-2026) |
+| Close-out | Does a whole conversation stay right, and is it safe to ask about anything? | [Close-out](roadmap.md#close-out-january-2027) |
 
-The answer-accuracy work changed parts of phases 5 and 6–9: the chunker, keyword ranking, vectors, fusion, the relevance gate, typed queries, and citation checks. Phase 10's release work is still open: there is no release gate, and builds are signed only locally, not for distribution or notarized. For current behavior, read [Architecture](architecture.md) rather than the phase pages.
+The answer-accuracy work changed parts of phases 5 and 6–9: the chunker, keyword ranking, vectors, fusion, the relevance gate, typed queries, and citation checks. Phase 10's release work is still open: the release gate and a release build exist, but no build has been signed with a Developer ID or notarized yet. For current behavior, read [Architecture](architecture.md) rather than the phase pages.
 
 ## Finding a topic
 
 | If you want to understand… | Read… |
 | --- | --- |
 | Why a cited answer is different from a fluent answer | [Retrieval, citations, and memory](retrieval-citations-memory.md) and [Challenge 4](engineering-challenges.md#4-keeping-a-fluent-answer-tied-to-real-evidence) |
-| How a question is labelled personal or general, and why some leak | [Intent check and relevance gate](retrieval-citations-memory.md#intent-check-and-relevance-gate) |
+| How a question is labelled personal or general, and why some labels are wrong | [Intent check and relevance gate](retrieval-citations-memory.md#intent-check-and-relevance-gate) |
 | How date, person, and count questions are answered | [Typed connector queries](retrieval-citations-memory.md#typed-connector-queries) |
 | Why indexing never exposes a partial replacement | [Connectors and indexing](connectors-and-indexing.md) and [Challenge 2](engineering-challenges.md#2-refreshing-personal-data-without-half-built-search) |
 | How permissions and personal data are bounded | [Privacy and permissions](privacy-and-permissions.md) |
 | Which class or actor owns a capability | [Engineering implementation guide](implementation-guide.md) |
 | How to build, test, or publish the Wiki | [Development and verification](development.md) and [Wiki publishing](../wiki-publishing.md) |
-| How answer accuracy is measured | [Real-data eval](development.md#real-data-eval) and [the answer-accuracy report](../plans/2026-12-20-answer-accuracy-report.md#final-verification-and-round-5) |
+| How answer accuracy is measured, and the figures | [Answer quality](answer-quality.md), [Real-data eval](development.md#real-data-eval) and [the close-out report](../plans/2026-12-31-closeout-report.md) |
+| What to do when something breaks | [Runbook](../runbook.md) |
+| What MacBrain must never do | [Operating rules](../operating-rules.md) |
 | What is not yet a release promise | [Roadmap and delivery status](roadmap.md) |
 | Which agent layers are done, partial, or open | [Architecture checklist](architecture.md#checklist) |
 
 ## Documentation maintenance rule
 
-When behavior changes, update the relevant implementation-guide row, the feature/challenge narrative, and the layer's status line in [Architecture](architecture.md) in the same change. Do not promote a planned connector, permission, model backend, or action into present tense merely because a design exists. Keep implemented, tested, and manual-runtime evidence separate. Quote eval figures with their run name and commit.
+When behavior changes, update the relevant implementation-guide row, the feature/challenge narrative, and the layer's status line in [Architecture](architecture.md) in the same change. Do not promote a planned connector, permission, model backend, or action into present tense merely because a design exists. Keep implemented, tested, and manual-runtime evidence separate. Quote eval figures with their commit, and keep the current ones on [Answer quality](answer-quality.md) instead of repeating them.

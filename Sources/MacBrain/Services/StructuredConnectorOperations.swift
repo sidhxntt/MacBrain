@@ -10,10 +10,11 @@ import Foundation
 extension LocalSourceRepository {
     /// Calendar events overlapping `range` (all of them when nil) with an
     /// attendee named `attendee`, or with that name as whole words of the
-    /// title ("1:1 Riya").
+    /// title ("1:1 Riya"). With `topic`, only events with it in the title.
     func events(
         in range: StructuredDateFilter?,
         attendee: String? = nil,
+        topic: String? = nil,
         order: StructuredOrder = .oldestFirst,
         limit: Int = StructuredQueryLimits.defaultItems,
         scope: Set<SourceConnectorKind>? = nil,
@@ -30,7 +31,8 @@ extension LocalSourceRepository {
         }
         let filter = StructuredDocumentFilter(
             predicates: predicates,
-            refinements: Self.names(attendee, keys: ["attendees"], titleTokens: true),
+            refinements: Self.names(attendee, keys: ["attendees"], titleTokens: true)
+                + (topic.map { [.titleHolds(words: $0)] } ?? []),
             orderKey: "start",
             order: order
         )
@@ -43,6 +45,7 @@ extension LocalSourceRepository {
     func mail(
         from sender: String?,
         to recipient: String? = nil,
+        direction: MailDirection = .any,
         in range: StructuredDateFilter?,
         order: StructuredOrder = .newestFirst,
         limit: Int = StructuredQueryLimits.defaultItems,
@@ -52,7 +55,8 @@ extension LocalSourceRepository {
         let filter = StructuredDocumentFilter(
             predicates: Self.instant("sentDate", in: range),
             refinements: Self.names(sender, keys: ["sender", "senderName"])
-                + Self.names(recipient, keys: ["recipients"]),
+                + Self.names(recipient, keys: ["recipients"])
+                + (direction == .any ? [] : [.mailDirection(direction)]),
             orderKey: "sentDate",
             order: order
         )
@@ -203,12 +207,14 @@ extension StructuredQueryExecution where Item == ConnectorDocument {
                     totalMessages: result.totalMessages,
                     capturedAt: result.capturedAt,
                     coverage: result.coverage,
-                    breakdown: result.breakdown
+                    breakdown: result.breakdown,
+                    sourceIDs: result.sourceIDs
                 ),
                 sourceKinds: kinds
             )
         case .notConnected(let kinds): .notConnected(requestedKinds: kinds)
         case .permissionNeeded(let kinds): .permissionNeeded(sourceKinds: kinds)
+        case .paused(let kinds): .paused(sourceKinds: kinds)
         case .indexUnavailable(let kinds): .indexUnavailable(sourceKinds: kinds)
         case .failed(let message): .failed(message)
         }

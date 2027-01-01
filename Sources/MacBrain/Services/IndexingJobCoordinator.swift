@@ -64,6 +64,9 @@ actor IndexingJobCoordinator {
         /// Chunks one graph-extraction page loads, extracts and saves in one
         /// transaction. Bounds memory and how long the database is held.
         var graphExtractionPageSize = 500
+        /// Vectors of an earlier embedding model version deleted in one
+        /// transaction. Bounds how long the database is held.
+        var staleVectorDeletionPageSize = 5_000
         /// Pages a graph job does before it checks for other open index work
         /// and, if there is any, steps aside until the next pass.
         var graphPagesBeforeYield = 4
@@ -185,8 +188,9 @@ actor IndexingJobCoordinator {
         }
     }
 
-    /// Chunks embedded per source since this process started. The jobs keep
-    /// these counts anyway, so reading progress costs no database query.
+    /// Chunks embedded per source since this process started, less the vectors
+    /// deleted because the embedding model changed. The jobs keep these counts
+    /// anyway, so reading progress costs no database query.
     func embeddedChunkCounts() -> [UUID: Int] {
         embeddedChunkCountBySource
     }
@@ -215,6 +219,7 @@ actor IndexingJobCoordinator {
         var embeddingIsHalted = request.embeddingModel.isEmpty || embeddingResumeNotBefore != nil
         if !embeddingIsHalted {
             await recheckLearnedOutputDimension(request)
+            if await !dropVectorsOfAnotherModelVersion(request) { embeddingIsHalted = true }
         }
         let indexIdentifier = await currentIndexIdentifier(embeddingModel: request.embeddingModel)
 
@@ -288,6 +293,55 @@ actor IndexingJobCoordinator {
                     }
                 }
             }
+        }
+    }
+
+    /// Compares the installed embedding model with the one the stored vectors
+    /// came from (`EmbeddingIndex.modelDigestMetadataPrefix`). Vectors of two
+    /// versions of a model are not comparable, so when the digest changed
+    /// the old ones are deleted, and the backfill of this pass embeds every
+    /// chunk again. Keyword search is not affected.
+    ///
+    /// An index with no recorded digest keeps its vectors and records the
+    /// installed one: that is the first pass after an upgrade from a version
+    /// that did not record it, or a new index. Without a reply from the
+    /// provider nothing changes.
+    ///
+    /// The new digest is recorded only after the last old vector is gone, so
+    /// an interrupted deletion goes on in the next pass and a finished one is
+    /// never repeated. Returns false when this pass must not embed anything.
+    private func dropVectorsOfAnotherModelVersion(_ request: DrainRequest) async -> Bool {
+        let model = EmbeddingModelConfiguration.canonicalName(of: request.embeddingModel)
+        guard let digest = await request.provider.modelDigests()?[model] else { return true }
+        let key = EmbeddingIndex.modelDigestMetadataPrefix + model
+        do {
+            let recorded = try await database.metadata(key)
+            guard recorded != digest else { return true }
+            if recorded != nil {
+                var deletedCount = 0
+                while true {
+                    guard !Task.isCancelled else { return false }
+                    let deleted = try await database.deleteEmbeddings(
+                        madeBy: request.embeddingModel,
+                        limit: configuration.staleVectorDeletionPageSize
+                    )
+                    guard !deleted.isEmpty else { break }
+                    for (sourceID, count) in deleted {
+                        embeddedChunkCountBySource[sourceID, default: 0] -= count
+                        deletedCount += count
+                    }
+                    await Task.yield()
+                }
+                logger.notice(
+                    "Embedding model version changed: deleted \(deletedCount, privacy: .public) vectors of the earlier version; every chunk is embedded again"
+                )
+            }
+            try await database.setMetadata(key, value: digest)
+            return true
+        } catch {
+            // Embedding now could mix two versions. The next pass tries again.
+            logger.error("Could not check the embedding model version against the stored vectors")
+            return false
         }
     }
 

@@ -20,6 +20,8 @@ struct InferenceModel: Codable, Sendable, Equatable, Identifiable {
     let size: Int64?
     let parameterSize: String?
     let quantization: String?
+    /// Identifies the installed weights and settings behind `name`.
+    var digest: String? = nil
 
     var id: String { name }
 }
@@ -53,6 +55,10 @@ struct ChatCompletion: Sendable, Equatable {
     let doneReason: String?
     let promptTokens: Int?
     let answerTokens: Int?
+    /// How long the runtime spent loading the model for this answer. A few
+    /// tens of milliseconds when it was already in memory; seconds when it
+    /// was not. `nil` when unknown.
+    var loadMilliseconds: Int? = nil
 
     static let unknown = ChatCompletion(doneReason: nil, promptTokens: nil, answerTokens: nil)
 
@@ -87,11 +93,16 @@ protocol InferenceProvider: Sendable {
     func embeddingsOnce(model: String, input: [String]) async throws -> [InferenceEmbedding]
     func pull(model: String) -> AsyncThrowingStream<OllamaPullProgress, Error>
     func unload(model: String) async
+    /// The installed models' digests as they are now, or `nil` when the
+    /// provider cannot say (it is not running, or has none).
+    func modelDigests() async -> ModelDigests?
 }
 
 extension InferenceProvider {
     /// Providers that cannot explicitly unload retain their existing lifecycle behavior.
     func unload(model: String) async {}
+
+    func modelDigests() async -> ModelDigests? { nil }
 
     /// Providers that do not retry internally need no separate path.
     func embeddingsOnce(model: String, input: [String]) async throws -> [InferenceEmbedding] {

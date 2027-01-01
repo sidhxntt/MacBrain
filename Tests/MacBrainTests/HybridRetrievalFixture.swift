@@ -135,7 +135,9 @@ struct HybridRetrievalFixture {
         }
         history += [
             ChatMessage(role: .user, text: question),
-            ChatMessage(role: .assistant, text: answer).groundedAsAnswer(citedChunkIDs: grounding.chunkIDs),
+            ChatMessage(role: .assistant, text: answer).groundedAsAnswer(
+                citedChunkIDs: grounding.chunkIDs, usedSourceIDs: grounding.sourceIDs
+            ),
         ]
         return answer
     }

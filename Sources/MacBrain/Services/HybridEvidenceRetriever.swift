@@ -16,6 +16,10 @@ import Foundation
 /// each small kind its own keyword list, fused as further lists. Over a
 /// large index the global lists hold only long mail and folder chunks, while
 /// the note or reminder a question is about ranks first within its own kind.
+///
+/// Ranking by words and meaning cannot tell a mail the user wrote to a
+/// company from the many it sent them. Records a question's wording points
+/// at like that lead what fusion found (`LeadingRecordSearch`).
 actor HybridEvidenceRetriever {
     private let database: MacBrainDatabase
     private let provider: (any InferenceProvider)?
@@ -31,6 +35,9 @@ actor HybridEvidenceRetriever {
     /// Recurring bulk documents whose further copies one search reads
     /// (`probeRecurringInstances`), those ranked first.
     static let maximumProbedGroups = 2
+    /// Records holding every word of the question that get a place even when
+    /// fusion ranks them below the evidence (`givingPlaces`).
+    static let maximumWholeMatches = 2
 
     init(database: MacBrainDatabase, provider: (any InferenceProvider)? = nil, embeddingModel: String = "", configuration: RetrievalConfiguration = .init()) {
         self.database = database
@@ -98,6 +105,14 @@ actor HybridEvidenceRetriever {
             limit: candidateLimit,
             groups: federation.keywordKinds
         )) ?? [:]
+        // A follow-up is searched with the questions it continues, whose
+        // words can drown its own.
+        let wording = LeadingRecordWording(query: query)
+        let ownWords: [LexicalChunkMatch] = if configuration.federatedRetrievalEnabled, let own = wording.ownWordsToSearch {
+            (try? await database.searchLexicalChunks(matching: own, limit: Self.ownWordMatchesRead, sourceIDs: sourceIDs)) ?? []
+        } else {
+            []
+        }
         let semanticSearchResult = await semanticSearch
 
         var fusion = Fusion(rankConstant: configuration.fusionRankConstant)
@@ -138,7 +153,10 @@ actor HybridEvidenceRetriever {
             limit: limit,
             query: query,
             documentsFirst: configuration.federatedRetrievalEnabled,
-            probeScope: ProbeScope(sourceIDs: sourceIDs)
+            probeScope: ProbeScope(sourceIDs: sourceIDs),
+            wording: wording,
+            keywordLeader: lexical.first,
+            ownWholeMatch: ownWords.first(where: \.matchedAllTerms)
         )
         result.semanticSearch = semanticSearchResult.summary
         result.topCosine = semanticSearchResult.matches.first.map { Double($0.cosineSimilarity) }
@@ -310,6 +328,10 @@ actor HybridEvidenceRetriever {
         }
     }
 
+    /// Matches read to find the best one that holds every new word of a
+    /// follow-up.
+    private static let ownWordMatchesRead = 3
+
     private func focusMatches(
         _ focusQuery: String?,
         limit: Int,
@@ -378,6 +400,13 @@ actor HybridEvidenceRetriever {
     ///   - probeScope: Read further copies of a recurring bulk document
     ///     (`probeRecurringInstances`) within this scope; `nil` (the keyword
     ///     stage) reads none.
+    ///   - wording: What the question says about the record it wants beyond
+    ///     its words; `nil` (the keyword stage) reads no leading records.
+    ///   - keywordLeader: The best keyword match.
+    ///   - ownWholeMatch: The best match that holds every word of a
+    ///     follow-up's own line. It gets a place behind the leaders: it is
+    ///     often the record asked about, and when it is not, it must not
+    ///     come before the records the conversation is about.
     ///
     /// Documents are read here, not while the lists are fused: the titles
     /// of every candidate for the trace in one read, and whole documents
@@ -387,7 +416,10 @@ actor HybridEvidenceRetriever {
         limit: Int,
         query: String,
         documentsFirst: Bool = false,
-        probeScope: ProbeScope? = nil
+        probeScope: ProbeScope? = nil,
+        wording: LeadingRecordWording? = nil,
+        keywordLeader: LexicalChunkMatch? = nil,
+        ownWholeMatch: LexicalChunkMatch? = nil
     ) async throws -> EvidenceSearchResult {
         let fused = fusion.ranked
         var titles = try await database.documentTitles(ids: Array(Set(fused.map(\.chunk.documentID))))
@@ -422,6 +454,30 @@ actor HybridEvidenceRetriever {
                 metadata: headers[documentID]?.metadata ?? [:],
                 text: ranked[index].chunk.text
             )
+        }
+        if let wording {
+            let leads = await leadingRecords(wording: wording, scope: probeScope?.sourceIDs, keywordLeader: keywordLeader)
+            for record in leads.records {
+                headers[record.header.id] = record.header
+                titles[record.header.id] = record.header.title
+            }
+            var own = [Candidate]()
+            if let ownWholeMatch, !ranked.contains(where: { $0.chunk.id == ownWholeMatch.chunk.id }),
+               let header = try await database.documentHeaders(ids: [ownWholeMatch.chunk.documentID]).values.first, !header.isDeleted {
+                headers[header.id] = header
+                titles[header.id] = header.title
+                own.append(candidate(for: ownWholeMatch, header: header, terms: terms, order: ranked.count))
+            }
+            for sourceID in Set(leads.records.map(\.match.chunk.sourceID) + own.map(\.chunk.sourceID)) where sources[sourceID] == nil {
+                sources[sourceID] = try await database.source(id: sourceID)
+            }
+            ranked = leading(ranked, with: leads, terms: terms) + own
+            ranked = ranked.compactMap { candidate in
+                guard let source = sources[candidate.chunk.sourceID] else { return nil }
+                var candidate = candidate
+                candidate.sourceKind = source.kind
+                return candidate
+            }
         }
         let strongest = Self.leadingWithStrongestChunk(ranked, configuration: configuration)
         let probed = probeScope == nil ? [] : await probeRecurringInstances(
@@ -470,10 +526,20 @@ actor HybridEvidenceRetriever {
                 : leading,
             limit: limit
         )
+        if let wording {
+            let whole = leading
+                .filter { !$0.isPointedAt && $0.signals.matchedAllTerms && ($0.signals.queryTermCount ?? 0) >= 2 }
+                .sorted { ($0.signals.lexicalScore ?? 0) > ($1.signals.lexicalScore ?? 0) }
+            picked = givingPlaces(to: Self.firstOfEachDocument(whole).prefix(Self.maximumWholeMatches), in: picked, limit: limit)
+        }
         if documentsFirst {
             let place = Dictionary(leading.enumerated().map { ($1.chunk.id, $0) }, uniquingKeysWith: min)
             picked.sort { place[$0.chunk.id, default: .max] < place[$1.chunk.id, default: .max] }
         }
+        if let ownWholeMatch, let own = leading.first(where: { $0.chunk.documentID == ownWholeMatch.chunk.documentID }) {
+            picked = Self.behindTheLeaders(own.chunk.documentID, in: givingPlaces(to: [own], in: picked, limit: limit), limit: limit)
+        }
+        picked = leadingWithIdentified(picked, among: ranked, query: query, titles: titles, limit: limit)
         let unread = Set(picked.map(\.chunk.documentID)).subtracting(documents.keys)
         if !unread.isEmpty {
             documents.merge(try await database.storedDocuments(ids: Array(unread))) { read, _ in read }
@@ -492,6 +558,176 @@ actor HybridEvidenceRetriever {
                 return traceItem(candidate, documentTitle: title, source: source)
             }
         )
+    }
+
+    // MARK: Records the question points at
+
+    private struct Leads {
+        var records = [LeadingRecord]()
+        /// Read because visited pages lead (`LeadingRecordSearch.besidesPages`).
+        var areBesidePages = false
+    }
+
+    private func leadingRecords(
+        wording: LeadingRecordWording,
+        scope: Set<UUID>?,
+        keywordLeader: LexicalChunkMatch?
+    ) async -> Leads {
+        guard let sizes = try? await database.sourceSizes() else { return Leads() }
+        let search = LeadingRecordSearch(
+            database: database,
+            wording: wording,
+            kindOfSource: sizes.filter { scope?.contains($0.key) ?? true }.mapValues(\.kind)
+        )
+        var leads = Leads(records: await search.sentByUser())
+        if leads.records.isEmpty {
+            leads.records = await search.besidesPages(leading: keywordLeader)
+            leads.areBesidePages = true
+        }
+        return leads
+    }
+
+    /// `ranked` behind the records the question points at.
+    private func leading(
+        _ ranked: [Candidate],
+        with leads: Leads,
+        terms: Set<String>
+    ) -> [Candidate] {
+        guard !leads.records.isEmpty else { return ranked }
+        let documents = Set(leads.records.map(\.header.id))
+        let front = leads.records.enumerated().map { index, record in
+            let found = ranked.first { $0.chunk.id == record.match.chunk.id }
+            var lead = candidate(
+                for: record.match, header: record.header, terms: terms, metWords: record.metWords,
+                order: found?.order ?? ranked.count + index, signals: found?.signals ?? .none
+            )
+            lead.score = ranked.first?.score ?? 0
+            lead.isPointedAt = true
+            lead.isBesidePages = leads.areBesidePages
+            return lead
+        }
+        let frontIDs = Set(front.map(\.chunk.id))
+        return front + ranked.compactMap { candidate in
+            guard !frontIDs.contains(candidate.chunk.id) else { return nil }
+            var candidate = candidate
+            candidate.isPointedAt = documents.contains(candidate.chunk.documentID)
+            return candidate
+        }
+    }
+
+    /// A candidate no fused list ranked, with the share of the question's
+    /// words it holds as its keyword coverage. `metWords` count as held.
+    private func candidate(
+        for match: LexicalChunkMatch,
+        header: StoredDocument,
+        terms: Set<String>,
+        metWords: Set<String> = [],
+        order: Int,
+        signals: RetrievalSignals = .none
+    ) -> Candidate {
+        var candidate = Candidate(chunk: match.chunk, order: order)
+        let rest = terms.subtracting(metWords)
+        let held = Self.rawCoverage(of: rest, title: header.title, metadata: header.metadata, text: match.chunk.text) ?? 1
+        let coverage = terms.isEmpty ? 0 : (Double(rest.count) * held + Double(terms.count - rest.count)) / Double(terms.count)
+        candidate.rawCoverage = coverage
+        candidate.signals = signals
+        candidate.signals.lexicalScore = max(signals.lexicalScore ?? 0, match.bm25)
+        candidate.signals.lexicalScorer = match.scorer
+        candidate.signals.queryTermCount = terms.count
+        candidate.signals.lexicalCoverage = max(signals.lexicalCoverage ?? 0, coverage)
+        candidate.signals.matchedAllTerms = signals.matchedAllTerms || coverage == 1
+        return candidate
+    }
+
+    private static func firstOfEachDocument(_ candidates: [Candidate]) -> [Candidate] {
+        var seen = Set<UUID>()
+        return candidates.filter { seen.insert($0.chunk.documentID).inserted }
+    }
+
+    /// `picked` with a place for each of `wanted` whose document has none,
+    /// at the end. Fusion adds lists up, so chunks near in meaning that hold
+    /// half of the question's words rank above the one that holds them all
+    /// and is not near. The weakest picked chunk gives way: the last one that
+    /// holds less than the whole question and is not pointed at. The first
+    /// stays, and so does everything when no chunk can go.
+    private func givingPlaces(
+        to wanted: some Sequence<Candidate>,
+        in picked: [Candidate],
+        limit: Int
+    ) -> [Candidate] {
+        var result = picked
+        let kept = Set(wanted.map(\.chunk.id))
+        for candidate in wanted where !result.contains(where: { $0.chunk.documentID == candidate.chunk.documentID }) {
+            guard !isCopy(candidate, of: result) else { continue }
+            var next = result
+            while next.count >= limit || !fits(next + [candidate]) {
+                guard let weakest = next.lastIndex(where: { !$0.isPointedAt && !kept.contains($0.chunk.id) && $0.coverage < 1 }),
+                      weakest > 0, next.count > result.count - 2 else { next = []; break }
+                next.remove(at: weakest)
+            }
+            if !next.isEmpty { result = next + [candidate] }
+        }
+        return result
+    }
+
+    /// `picked` with `document` in the last place that a follow-up keeps:
+    /// the places after it go to the chunks the previous answer cited
+    /// (`EvidenceSearchResult.carryingOver`).
+    private static func behindTheLeaders(_ document: UUID, in picked: [Candidate], limit: Int) -> [Candidate] {
+        let last = max(1, limit - EvidenceSearchResult.maximumCarriedOverEvidence - 1)
+        guard let place = picked.firstIndex(where: { $0.chunk.documentID == document }), place > last else { return picked }
+        var result = picked
+        result.insert(result.remove(at: place), at: last)
+        return result
+    }
+
+    private func fits(_ candidates: [Candidate]) -> Bool {
+        candidates.reduce(0) { $0 + excerpt(of: $1.chunk).count } <= configuration.contextCharacterBudget
+    }
+
+    private func isCopy(_ candidate: Candidate, of others: [Candidate]) -> Bool {
+        let own = Self.shingles(of: candidate.chunk.text)
+        return others.contains { Self.isContained(own, in: Self.shingles(of: $0.chunk.text), threshold: configuration.nearDuplicateContainment) }
+    }
+
+    // MARK: Selection
+
+    /// `picked` with the best record of each identifier the question asks
+    /// about in front: the user means that booking or order, whatever else
+    /// is close in meaning. Its further records keep their place, so that
+    /// six mails about one booking do not come before the record that
+    /// answers ("the cab for the flight on booking QX7R2T").
+    ///
+    /// Fusion ranks a chunk that only holds the code below those found by
+    /// both its words and its meaning. When no record of the code was
+    /// picked, the best one of `ranked` takes the place of the last chunk
+    /// picked. Nothing else is left out.
+    private func leadingWithIdentified(
+        _ picked: [Candidate],
+        among ranked: [Candidate],
+        query: String,
+        titles: [UUID: String],
+        limit: Int
+    ) -> [Candidate] {
+        guard !picked.isEmpty, let identifiers = DistinctiveIdentifiers(in: query) else { return picked }
+        var first = [Candidate]()
+        for value in identifiers.values {
+            let isMeant = { (candidate: Candidate) in
+                identifiers.means(value, by: [titles[candidate.chunk.documentID] ?? "", candidate.chunk.text])
+            }
+            guard let best = picked.first(where: isMeant) ?? ranked.first(where: isMeant) else { continue }
+            // Another chunk of its record may have been picked.
+            let place = picked.first { $0.chunk.documentID == best.chunk.documentID } ?? best
+            if !first.contains(where: { $0.chunk.id == place.chunk.id }) { first.append(place) }
+        }
+        let leading = Set(first.map(\.chunk.id))
+        var rest = picked.filter { !leading.contains($0.chunk.id) }
+        guard first.count + rest.count > picked.count else { return first + rest }
+        while !rest.isEmpty, first.count + rest.count > limit
+            || (first + rest).reduce(0, { $0 + excerpt(of: $1.chunk).count }) > configuration.contextCharacterBudget {
+            rest.removeLast()
+        }
+        return first + rest
     }
 
     /// Up to `limit` of `ordered`, kept in their order.
@@ -580,7 +816,7 @@ actor HybridEvidenceRetriever {
                 return false
             }
             if !waiting.isEmpty { return true }
-            guard isBulk, selected.count(where: { self.isBulk($0.candidate) }) >= bulkShare else { return false }
+            guard isBulk, selected.count(where: { self.isBulk($0.candidate) && !$0.candidate.isBesidePages }) >= bulkShare else { return false }
             return selected.count + 1 + competitiveWaiting(after: position) > limit
         }
         func take(_ position: Int) {
@@ -1122,7 +1358,7 @@ actor HybridEvidenceRetriever {
             sourceURL: location.url,
             metadata: document.metadata,
             signals: candidate.signals
-        )
+        ).maskingSecrets()
     }
 
     private func traceItem(_ candidate: Candidate, documentTitle: String, source: StoredSource) -> RetrievalTraceItem {
@@ -1218,6 +1454,12 @@ private struct Candidate: Sendable {
     /// a document's chunks and among a recurring mail's copies; never a
     /// signal the relevance gate reads.
     var rawCoverage: Double?
+    /// A chunk of a record the question's wording points at
+    /// (`LeadingRecordSearch`).
+    var isPointedAt = false
+    /// One of those read because pages lead (`besidesPages`): it takes none
+    /// of the places of the pages themselves.
+    var isBesidePages = false
 
     /// The keyword list's coverage, or the raw coverage when higher.
     var coverage: Double {

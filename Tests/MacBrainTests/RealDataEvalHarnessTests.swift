@@ -284,7 +284,39 @@ final class RealDataEvalHarnessTests: XCTestCase {
         XCTAssertThrowsError(try titles.documents(connector: "appleMail"))
     }
 
-    func testFallbackAnswerCountsOnlyInTheLenientColumn() async throws {
+    /// A typed answer cites nothing, so only the sources it was read from
+    /// tell the next question to leave it out, as the app does.
+    func testATypedAnswerStaysOutOfALaterGeneralPrompt() async throws {
+        let dataDirectory = try await seededDataDirectory()
+        let workspace = try temporaryDirectory("typed-history")
+        let questionsFile = workspace.appendingPathComponent("questions.local.json")
+        try writeQuestions([
+            EvalQuestion(
+                id: "notes-count", question: "How many notes do I have?",
+                connector: "appleNotes", expectedItemTitle: "", expectedFacts: ["1"], category: .structured
+            ),
+            EvalQuestion(
+                id: "public-kubernetes", question: "What is Kubernetes?",
+                connector: "", expectedItemTitle: "", expectedFacts: ["orchestrates containers"],
+                category: .public, followUpOf: "notes-count"
+            ),
+        ], to: questionsFile)
+        let provider = ScriptedEvalProvider(answers: ["Kubernetes": "Kubernetes orchestrates containers."])
+
+        _ = try await RealDataEvalRunner(
+            configuration: configuration(
+                dataDirectory: dataDirectory,
+                questionsFile: questionsFile,
+                resultsDirectory: workspace.appendingPathComponent("results", isDirectory: true)
+            ),
+            provider: provider
+        ).run()
+
+        let messages = try XCTUnwrap(provider.messages(forPromptContaining: "What is Kubernetes?"))
+        XCTAssertEqual(messages.map(\.role), [.system, .user])
+    }
+
+    func testFallbackReplyIsNotACorrectAnswerInEitherColumn() async throws {
         let dataDirectory = try await seededDataDirectory()
         let workspace = try temporaryDirectory("fallback")
         let questionsFile = workspace.appendingPathComponent("questions.local.json")
@@ -303,18 +335,19 @@ final class RealDataEvalHarnessTests: XCTestCase {
                 questionsFile: questionsFile,
                 resultsDirectory: workspace.appendingPathComponent("results", isDirectory: true)
             ),
-            // No citation: the responder replaces the answer with raw excerpts.
+            // No citation: the responder replaces the answer with one sentence
+            // and the closest sources.
             provider: ScriptedEvalProvider(answers: ["AUDITNOTES417": "Somebody owns it."])
         ).run()
 
         let score = try XCTUnwrap(result.report.questions.first)
         XCTAssertEqual(score.terminal, "citation-fallback")
         XCTAssertTrue(score.fallback)
-        XCTAssertTrue(score.answerCorrect, "The excerpt dump contains the fact and cites the note.")
+        XCTAssertFalse(score.answerCorrect, "It names the note but states no fact.")
         XCTAssertFalse(score.answerCorrectModel)
         let overall = try XCTUnwrap(result.report.summary.first)
         XCTAssertEqual(overall.fallbacks, 1)
-        XCTAssertEqual(overall.answerCorrect.hits, 1)
+        XCTAssertEqual(overall.answerCorrect.hits, 0)
         XCTAssertEqual(overall.answerCorrectModel.hits, 0)
     }
 

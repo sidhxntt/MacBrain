@@ -151,11 +151,11 @@ final class SourceConnectorTests: XCTestCase {
         let documents = try await FolderConnector().sync(record: record)
         let paths = Set(documents.compactMap { $0.metadata["relativePath"] })
 
-        XCTAssertTrue(paths.contains(".env"))
-        XCTAssertTrue(paths.contains(".env.local"))
-        XCTAssertTrue(paths.contains("credentials.json"))
-        XCTAssertTrue(paths.contains("private.key"))
-        XCTAssertTrue(paths.contains("certificate.pem"))
+        XCTAssertFalse(paths.contains(".env"))
+        XCTAssertFalse(paths.contains(".env.local"))
+        XCTAssertFalse(paths.contains("credentials.json"))
+        XCTAssertFalse(paths.contains("private.key"))
+        XCTAssertFalse(paths.contains("certificate.pem"))
         XCTAssertTrue(paths.contains(".config/settings.json"))
         XCTAssertFalse(paths.contains("node_modules/package/index.txt"))
         XCTAssertFalse(paths.contains("dist/app.txt"))
@@ -878,7 +878,7 @@ final class SourceConnectorTests: XCTestCase {
 
         let documents = try await connector.sync(record: record)
 
-        XCTAssertEqual(documents.count, 3)
+        XCTAssertEqual(documents.count, 2)
         let commit = try XCTUnwrap(documents.first { $0.metadata["author"] == "Ava" })
         let file = try XCTUnwrap(documents.first {
             $0.metadata["tracked"] == "true" && $0.metadata["relativePath"] == "Sources/App.swift"
@@ -888,7 +888,7 @@ final class SourceConnectorTests: XCTestCase {
         XCTAssertTrue(commit.metadata["changedFiles"]?.contains("App.swift") == true)
         XCTAssertEqual(file.metadata["relativePath"], "Sources/App.swift")
         XCTAssertTrue(file.text.contains("local = true"))
-        XCTAssertTrue(documents.contains { $0.metadata["relativePath"] == ".env" })
+        XCTAssertFalse(documents.contains { $0.metadata["relativePath"] == ".env" })
         XCTAssertFalse(documents.contains { $0.metadata["relativePath"] == "node_modules/package/index.txt" })
     }
 
@@ -1064,7 +1064,7 @@ final class SourceConnectorTests: XCTestCase {
         let response = try await LocalKnowledgeResponder(repository: repository).respond(to: "What did we decide about local retrieval?")
 
         XCTAssertTrue(response.contains("Architecture decision"))
-        XCTAssertTrue(response.contains("Use only local retrieval for work context."))
+        XCTAssertFalse(response.contains("Use only local retrieval for work context."), "Sources to open, not their text.")
         XCTAssertTrue(response.contains("[folder] Architecture decision"))
     }
 

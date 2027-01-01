@@ -21,19 +21,52 @@ struct ChatRequest: Sendable {
     /// answer that is held back until it is complete. `nil` when the caller
     /// does not watch for it.
     let activity: ResponseActivityReporter?
+    /// The user asked for this answer again (Retry): a stored answer is not
+    /// replayed.
+    let isRetry: Bool
+    /// `question` is a follow-up already written out as a whole question, so
+    /// the prompt needs no earlier exchange to understand it.
+    private(set) var isWrittenOut = false
 
     init(
         question: String,
         attachedContext: String = "",
         conversation: [ChatMessage] = [],
         grounding: AnswerGroundingRecorder? = nil,
-        activity: ResponseActivityReporter? = nil
+        activity: ResponseActivityReporter? = nil,
+        isRetry: Bool = false
     ) {
         self.question = question
         self.attachedContext = attachedContext
         self.conversation = conversation
         self.grounding = grounding
         self.activity = activity
+        self.isRetry = isRetry
+    }
+
+    func replacingConversation(with conversation: [ChatMessage]) -> ChatRequest {
+        ChatRequest(
+            question: question,
+            attachedContext: attachedContext,
+            conversation: conversation,
+            grounding: grounding,
+            activity: activity,
+            isRetry: isRetry
+        )
+    }
+
+    /// The same request asking `question` instead: a follow-up written out.
+    func asking(_ question: String) -> ChatRequest {
+        var request = ChatRequest(
+            question: question,
+            attachedContext: attachedContext,
+            conversation: conversation,
+            grounding: grounding,
+            activity: activity,
+            isRetry: isRetry
+        )
+        request.isWrittenOut = question != self.question
+        return request
     }
 
     /// The user turn sent to the model: the question, followed by the
@@ -51,6 +84,7 @@ struct ChatRequest: Sendable {
 final class AnswerGroundingRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var recorded = [UUID]()
+    private var recordedSources = Set<UUID>()
     private var provisional = false
 
     /// Chunks the answer cited, in citation order. Empty until the answer
@@ -61,6 +95,16 @@ final class AnswerGroundingRecorder: @unchecked Sendable {
 
     func record(_ chunkIDs: [UUID]) {
         lock.withLock { recorded = chunkIDs }
+    }
+
+    /// Connected sources the answer was read from without citing index
+    /// chunks (`ChatMessage.usedSourceIDs`).
+    var sourceIDs: Set<UUID> {
+        lock.withLock { recordedSources }
+    }
+
+    func recordSources(_ sourceIDs: Set<UUID>) {
+        lock.withLock { recordedSources = sourceIDs }
     }
 
     /// The answer was decided by a stand-in for a check that could not run
@@ -93,24 +137,27 @@ enum ResponseActivity: String, Sendable, Equatable {
 final class ResponseActivityReporter: @unchecked Sendable {
     private let lock = NSLock()
     private let minimumInterval: Duration
+    private let clock: any SyncClock
     private let handler: @Sendable (ResponseActivity) -> Void
     private var lastActivity: ResponseActivity?
-    private var lastReportedAt: ContinuousClock.Instant?
+    private var lastReportedAt: Duration?
 
     init(
         minimumInterval: Duration = .milliseconds(250),
+        clock: any SyncClock = ContinuousSyncClock(),
         handler: @escaping @Sendable (ResponseActivity) -> Void
     ) {
         self.minimumInterval = minimumInterval
+        self.clock = clock
         self.handler = handler
     }
 
     func report(_ activity: ResponseActivity) {
-        let now = ContinuousClock.now
+        let now = clock.now()
         let passesOn = lock.withLock { () -> Bool in
             if activity == lastActivity,
                let lastReportedAt,
-               lastReportedAt.duration(to: now) < minimumInterval {
+               now - lastReportedAt < minimumInterval {
                 return false
             }
             lastActivity = activity

@@ -10,7 +10,7 @@ struct ChatSession: Identifiable, Equatable, Sendable {
 
     init(
         id: UUID = UUID(),
-        title: String = "Untitled",
+        title: String = ChatTitleGenerator.placeholder,
         messages: [ChatMessage],
         greeting: String = MacBrainGreeting.random(),
         modelIdentifier: String = "local",

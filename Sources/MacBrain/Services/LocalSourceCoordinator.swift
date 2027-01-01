@@ -310,7 +310,7 @@ actor LocalSourceCoordinator {
             record.documentCount = priorVerifiedHealth?.documentCount ?? record.documentCount
             record.lastSuccessfulSync = priorVerifiedHealth?.lastSuccessfulSync
             record.syncProgress = nil
-            try? await repository.save(record)
+            await saveUnlessPaused(record)
             throw CancellationError()
         } catch let error as ConnectorError {
             if error.isAuthorizationFailure {
@@ -320,7 +320,7 @@ actor LocalSourceCoordinator {
             }
             record.lastError = error.localizedDescription
             record.syncProgress = nil
-            try? await repository.save(record)
+            await saveUnlessPaused(record)
             logger.notice("Connector authorization or source failure: \(record.kind.rawValue, privacy: .public)")
             throw error
         } catch {
@@ -335,10 +335,24 @@ actor LocalSourceCoordinator {
             Self.markFailed(&record, at: .now)
             record.lastError = message
             record.syncProgress = nil
-            try? await repository.save(record)
-            logger.error("Connector sync failed: \(record.kind.rawValue, privacy: .public): \(String(describing: error), privacy: .public)")
+            await saveUnlessPaused(record)
+            logger.error("Connector sync failed: \(record.kind.rawValue, privacy: .public): category \(Self.logCategory(of: error), privacy: .public)")
             throw ConnectorError.failed(message)
         }
+    }
+
+    /// Records how a sync ended, unless the source was paused meanwhile: a
+    /// failed sync must not make a paused source usable again.
+    private func saveUnlessPaused(_ record: ConnectorRecord) async {
+        if let latest = await repository.record(id: record.id), latest.status == .paused { return }
+        try? await repository.save(record)
+    }
+
+    /// An error as the log may name it: its domain and code. Its description
+    /// can hold a file path or text from a source.
+    static func logCategory(of error: any Error) -> String {
+        let error = error as NSError
+        return "\(error.domain)#\(error.code)"
     }
 
     private struct FileBackedSyncOutcome {

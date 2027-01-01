@@ -27,7 +27,6 @@ struct ChatComposer: View {
                     .onSubmit(sendMessage)
 
                 Divider()
-                    .overlay(.white.opacity(0.12))
 
                 HStack(spacing: 12) {
                     Button("Add local source", systemImage: "plus", action: onManageSources)
@@ -64,7 +63,8 @@ struct ChatComposer: View {
                             .buttonStyle(.plain)
                             .frame(width: 30, height: 30)
                             .adaptiveGlass(role: .assistantMessage, in: RoundedRectangle(cornerRadius: 8))
-                            .help("Stop local generation")
+                            .keyboardShortcut(".", modifiers: .command)
+                            .help("Stop local generation (⌘.)")
                     } else {
                         Button("Send message", systemImage: "arrow.up", action: sendMessage)
                     .labelStyle(.iconOnly)

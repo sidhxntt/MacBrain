@@ -2,8 +2,16 @@ import Foundation
 
 /// Writes the answer to a typed operation: a sentence with the count and the
 /// resolved range in words, one cited line per item, a note on how an
-/// ambiguous phrase was read, and the source cards.
+/// ambiguous phrase was read, and the source cards. The items of a long list
+/// behind a count go under a `disclosureHeading`, which the chat shows
+/// closed (`AnswerPresentation`).
 struct StructuredAnswerRenderer: Sendable {
+    /// Opens the heading over items that are detail to the sentence before
+    /// them ("### Show emails").
+    static let disclosureHeading = "### Show "
+    /// The most items listed openly under a count.
+    static let openItems = 5
+
     let now: Date
     let timeZone: TimeZone
     /// Sentences added after the list: how a word was read, what the index
@@ -26,9 +34,9 @@ struct StructuredAnswerRenderer: Sendable {
 
     func events(_ result: StructuredQueryResult<CalendarEventItem>, query: EventQuery) -> Rendered {
         let noun = Self.plural(result.totalCount, "event", "events")
-        let scope = [rangeText(query.range), query.attendee.map { "with \($0)" }]
+        let scope = [sentenceRange(query.range), query.attendee.map { "with \($0)" }]
             .compactMap { $0 }.joined(separator: " ")
-        // "You had 3 events on Fri 18 Dec" once the whole range has passed.
+        // "You had 3 events on Friday 18 December" once the whole range has passed.
         let verb = isPast(query.range) ? "You had" : "You have"
         return render(
             headline: headline(count: result.totalCount, noun: noun, qualifier: scope, verb: verb),
@@ -37,10 +45,11 @@ struct StructuredAnswerRenderer: Sendable {
             totalCount: result.totalCount,
             range: query.range,
             kind: .calendar,
-            order: query.order
+            order: query.order,
+            listing: .init(query.presentation, noun: "events")
         ) { index in
             let item = result.items[index]
-            var parts = [item.title, eventTime(item)]
+            var parts = [eventTime(item)]
             if let location = item.location { parts.append(location) }
             if let attendees = item.attendees { parts.append("with \(attendees)") }
             return parts.joined(separator: " · ")
@@ -52,28 +61,42 @@ struct StructuredAnswerRenderer: Sendable {
         let scope = [
             query.sender.map { "from \($0)" },
             query.recipient.map { "to \($0)" },
-            rangeText(query.range, verb: "sent"),
+            sentenceRange(query.range),
         ].compactMap { $0 }.joined(separator: " ")
+        // Mail someone sent the user was received; without a direction the
+        // count may hold both, so it claims neither.
+        let verb = switch query.direction {
+        case .sent: "You sent"
+        case .received: "You got"
+        case .any: query.sender != nil && query.recipient == nil ? "You got" : "I found"
+        }
+        let isOneDay = query.range.map { $0.bound == .within && $0.named.firstDay == $0.named.lastDay } ?? false
         return render(
-            headline: headline(count: result.totalCount, noun: noun, qualifier: scope, verb: "I found"),
-            emptyLine: "I found no emails\(Self.prefixed(scope))\(lastSyncClause(result.coverage)).",
+            headline: headline(count: result.totalCount, noun: noun, qualifier: scope, verb: verb),
+            emptyLine: "\(verb) no emails\(Self.prefixed(scope))\(lastSyncClause(result.coverage)).",
             documents: result.items.map(\.document),
             totalCount: result.totalCount,
             range: query.range,
             kind: .appleMail,
-            order: query.order
+            order: query.order,
+            listing: .init(query.presentation, noun: "emails")
         ) { index in
             let item = result.items[index]
-            var parts = [item.subject.isEmpty ? "(no subject)" : item.subject]
-            if let sender = item.sender { parts.append("from \(sender)") }
-            if let sent = item.sent { parts.append(dateTime(sent)) }
+            var parts: [String] = []
+            if query.direction == .sent {
+                if let recipients = item.recipients { parts.append("to \(recipients)") }
+            } else if let sender = item.senderDisplayName {
+                parts.append("from \(sender)")
+            }
+            // The sentence already names the day.
+            if let sent = item.sent { parts.append(isOneDay ? time(sent) : dateTime(sent)) }
             return parts.joined(separator: " · ")
         }
     }
 
     func messages(_ result: StructuredQueryResult<MessageConversationItem>, query: MessageQuery) -> Rendered {
         let conversations = Self.plural(result.totalCount, "conversation", "conversations")
-        let scope = [query.person.map { "with \($0)" }, rangeText(query.range)]
+        let scope = [query.person.map { "with \($0)" }, sentenceRange(query.range)]
             .compactMap { $0 }.joined(separator: " ")
         let headline: String
         if query.presentation == .count, query.countUnit == .messages,
@@ -97,10 +120,11 @@ struct StructuredAnswerRenderer: Sendable {
             totalCount: result.totalCount,
             range: query.range,
             kind: .messages,
-            order: query.order
+            order: query.order,
+            listing: .init(query.presentation, noun: "conversations")
         ) { index in
             let item = result.items[index]
-            var parts = [item.title]
+            var parts: [String] = []
             if let count = item.messageCount { parts.append("\(count) \(count == 1 ? "message" : "messages")") }
             if let first = item.firstMessage {
                 let last = item.lastMessage.map { " – \(time($0))" } ?? ""
@@ -119,7 +143,7 @@ struct StructuredAnswerRenderer: Sendable {
         }
         let noun = adjective + Self.plural(result.totalCount, "reminder", "reminders")
         let rangeVerb = query.status == .completed ? "completed" : "due"
-        let scope = rangeText(query.range, verb: rangeVerb) ?? ""
+        let scope = sentenceRange(query.range, verb: rangeVerb) ?? ""
         return render(
             headline: headline(count: result.totalCount, noun: noun, qualifier: scope, verb: "You have"),
             emptyLine: "You have no \(adjective)reminders\(Self.prefixed(scope)).",
@@ -127,10 +151,11 @@ struct StructuredAnswerRenderer: Sendable {
             totalCount: result.totalCount,
             range: query.range,
             kind: .reminders,
-            order: query.order
+            order: query.order,
+            listing: .init(query.presentation, noun: "reminders")
         ) { index in
             let item = result.items[index]
-            var parts = [item.title]
+            var parts: [String] = []
             if item.isCompleted {
                 parts.append(item.completedAt.map { "completed \(dateTime($0))" } ?? "completed")
             } else if let due = item.due {
@@ -148,7 +173,7 @@ struct StructuredAnswerRenderer: Sendable {
 
     func notes(_ result: StructuredQueryResult<NoteItem>, query: NoteQuery) -> Rendered {
         let noun = Self.plural(result.totalCount, "note", "notes")
-        let scope = [rangeText(query.range, verb: "modified"), query.folder.map { "in the \($0) folder" }]
+        let scope = [sentenceRange(query.range, verb: "modified"), query.folder.map { "in the \($0) folder" }]
             .compactMap { $0 }.joined(separator: " ")
         return render(
             headline: headline(count: result.totalCount, noun: noun, qualifier: scope, verb: "You have"),
@@ -157,10 +182,11 @@ struct StructuredAnswerRenderer: Sendable {
             totalCount: result.totalCount,
             range: query.range,
             kind: .appleNotes,
-            order: query.order
+            order: query.order,
+            listing: .init(query.presentation, noun: "notes")
         ) { index in
             let item = result.items[index]
-            var parts = [item.title]
+            var parts: [String] = []
             if let modified = item.modified { parts.append("modified \(dateTime(modified))") }
             if let folder = item.folder { parts.append("folder: \(folder)") }
             return parts.joined(separator: " · ")
@@ -186,7 +212,7 @@ struct StructuredAnswerRenderer: Sendable {
                 noun = Self.plural(result.totalCount, "photo", "photos")
             }
         }
-        let scope = rangeText(query.range, verb: "taken") ?? ""
+        let scope = sentenceRange(query.range, verb: "taken") ?? ""
         return render(
             headline: headline(count: result.totalCount, noun: noun, qualifier: scope, verb: "You have"),
             emptyLine: "You have no \(query.mediaType == "Video" ? "videos" : "photos")\(Self.prefixed(scope)).",
@@ -194,10 +220,11 @@ struct StructuredAnswerRenderer: Sendable {
             totalCount: result.totalCount,
             range: query.range,
             kind: .photos,
-            order: query.order
+            order: query.order,
+            listing: .init(query.presentation, noun: query.mediaType == "Video" ? "videos" : "photos")
         ) { index in
             let item = result.items[index]
-            var parts = [item.title]
+            var parts: [String] = []
             if let created = item.created { parts.append("taken \(dateTime(created))") }
             if item.isFavorite { parts.append("favorite") }
             return parts.joined(separator: " · ")
@@ -230,6 +257,19 @@ struct StructuredAnswerRenderer: Sendable {
         "\(verb) \(count) \(noun)\(Self.prefixed(qualifier))"
     }
 
+    /// How the items under the sentence are listed.
+    private struct Listing {
+        /// The question asked how many, not which.
+        let isCount: Bool
+        let noun: String
+
+        init(_ presentation: StructuredPresentation, noun: String) {
+            isCount = presentation == .count
+            self.noun = noun
+        }
+    }
+
+    /// - Parameter details: What follows the title in an item's line.
     private func render(
         headline: String,
         emptyLine: String,
@@ -238,13 +278,17 @@ struct StructuredAnswerRenderer: Sendable {
         range: StructuredDateFilter?,
         kind: SourceConnectorKind,
         order: StructuredOrder,
-        line: (Int) -> String
+        listing: Listing,
+        details: (Int) -> String
     ) -> Rendered {
         var paragraphs: [String] = []
+        let shown = documents.count
+        let isDisclosed = listing.isCount && shown > Self.openItems
         if documents.isEmpty {
             paragraphs.append(emptyLine)
+        } else if isDisclosed {
+            paragraphs.append("\(headline).")
         } else {
-            let shown = documents.count
             if totalCount > shown {
                 let rest = switch (order, shown) {
                 case (.oldestFirst, 1): "The first is:"
@@ -261,24 +305,39 @@ struct StructuredAnswerRenderer: Sendable {
         var lines: [String] = []
         for (index, document) in documents.enumerated() {
             let citationID = "S\(index + 1)"
-            lines.append("- \(line(index)) [\(citationID)]")
+            // As in the source card, so the two can be matched up again.
+            let title = document.title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            let line = [title.isEmpty ? "(no title)" : title, details(index)]
+                .filter { !$0.isEmpty }.joined(separator: AnswerRecordParser.separator)
+            lines.append("- \(line) [\(citationID)]")
             evidence.append(Self.evidence(for: document, kind: kind, citationID: citationID))
         }
-        if !lines.isEmpty { paragraphs.append(lines.joined(separator: "\n")) }
-        if let note = ambiguityNote(range) { paragraphs.append(note) }
-        paragraphs += notes
+        let remarks = [ambiguityNote(range)].compactMap { $0 } + notes
+        if isDisclosed {
+            // What qualifies the count stays next to it, before the detail.
+            paragraphs += remarks
+            var heading = [Self.disclosureHeading + listing.noun]
+            if totalCount > shown {
+                heading.append(order == .oldestFirst ? "The first \(shown) of \(totalCount):" : "The \(shown) most recent of \(totalCount):")
+            }
+            paragraphs.append((heading + lines).joined(separator: "\n"))
+        } else {
+            if !lines.isEmpty { paragraphs.append(lines.joined(separator: "\n")) }
+            paragraphs += remarks
+        }
         var text = paragraphs.joined(separator: "\n\n")
         let sources = CitationValidator.renderedSources(for: evidence)
         if !sources.isEmpty { text += "\n\n" + sources }
         return Rendered(text: text, evidence: evidence, documents: documents)
     }
 
-    /// The resolved range in words: "on Fri 25 Dec", "between Mon 14 Dec
-    /// and Sun 20 Dec", "since Mon 1 Jun", …, after `verb` when given.
-    func rangeText(_ range: StructuredDateFilter?, verb: String? = nil) -> String? {
+    /// The resolved range in words, days written out: "on Friday 25
+    /// December", "between Monday 14 December and Sunday 20 December",
+    /// "since Monday 1 June", …, after `verb` when given.
+    func sentenceRange(_ range: StructuredDateFilter?, verb: String? = nil) -> String? {
         guard let range else { return nil }
-        let first = day(range.named.firstDay)
-        let last = day(range.named.lastDay)
+        let first = day(range.named.firstDay, writtenOut: true)
+        let last = day(range.named.lastDay, writtenOut: true)
         let text: String = switch range.bound {
         case .within:
             range.named.firstDay == range.named.lastDay ? "on \(first)" : "between \(first) and \(last)"
@@ -401,20 +460,20 @@ struct StructuredAnswerRenderer: Sendable {
     // MARK: Formatting
 
     /// "Fri 25 Dec", with the year when it is not the current one.
-    private func day(_ isoDay: String) -> String {
+    private func day(_ isoDay: String, writtenOut: Bool = false) -> String {
         let strategy = Date.ISO8601FormatStyle(timeZone: timeZone).year().month().day()
         guard let date = try? Date(isoDay, strategy: strategy) else { return isoDay }
-        return dayText(date)
+        return dayText(date, writtenOut: writtenOut)
     }
 
-    private func dayText(_ date: Date) -> String {
+    private func dayText(_ date: Date, writtenOut: Bool = false) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.timeZone = timeZone
         let sameYear = ConnectorMetadataDate.dayString(date, timeZone: timeZone).prefix(4)
             == ConnectorMetadataDate.dayString(now, timeZone: timeZone).prefix(4)
-        formatter.dateFormat = sameYear ? "EEE d MMM" : "EEE d MMM yyyy"
+        formatter.dateFormat = (writtenOut ? "EEEE d MMMM" : "EEE d MMM") + (sameYear ? "" : " yyyy")
         return formatter.string(from: date)
     }
 
@@ -461,6 +520,6 @@ struct StructuredAnswerRenderer: Sendable {
             score: 1,
             sourceURL: location.url,
             metadata: document.metadata
-        )
+        ).maskingSecrets()
     }
 }

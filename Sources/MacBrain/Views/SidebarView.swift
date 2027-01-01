@@ -41,7 +41,6 @@ struct SidebarView: View {
                 .padding(.vertical, 10)
 
                 Divider()
-                    .overlay(.white.opacity(0.12))
 
                 ChatConversationView(store: chatStore)
 

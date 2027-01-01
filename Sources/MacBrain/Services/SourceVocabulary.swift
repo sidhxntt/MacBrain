@@ -37,10 +37,28 @@ struct SourceVocabulary: Sendable {
                   normalized.paddedText.contains(" \(displayName) ") else {
                 continue
             }
+            // A folder or repository is named by the user, often with the
+            // name of a project that mails, messages and notes are about too
+            // ("Which error code does Atlas show?" with a folder "Atlas").
+            // The name alone therefore does not limit the question to it.
+            if Self.freelyNamedKinds.contains(record.kind),
+               Self.fileContainerWords.isDisjoint(with: normalized.tokens) {
+                continue
+            }
             kinds.insert(record.kind)
         }
         return kinds.isEmpty ? nil : kinds
     }
+
+    /// Kinds whose display name is a word of the user's own choosing. The
+    /// other kinds are named after what they hold ("Apple Notes").
+    private static let freelyNamedKinds: Set<SourceConnectorKind> = [.folder, .gitRepository]
+
+    /// Words that say a question means the folder or repository itself.
+    private static let fileContainerWords: Set<String> = [
+        "folder", "folders", "directory", "directories", "file", "files",
+        "repo", "repos", "repository", "repositories", "codebase",
+    ]
 
     static func normalize(_ prompt: String) -> NormalizedSourcePrompt {
         let tokens = prompt
@@ -70,6 +88,63 @@ struct SourceVocabulary: Sendable {
             prompt.containsAnyPhrase(nouns) ? kind : nil
         })
         return kinds.isEmpty ? nil : kinds
+    }
+
+    /// The kind whose items `phrase` names, when it is one count noun
+    /// ("contacts", "browser records") and nothing else.
+    static func countNounKind(of phrase: String) -> SourceConnectorKind? {
+        let kinds = countNounsByKind.compactMap { kind, nouns in nouns.contains(phrase) ? kind : nil }
+        return kinds.count == 1 ? kinds.first : nil
+    }
+
+    /// A word of a question, or the name of a source or its items in it.
+    struct Piece {
+        let text: String
+        /// The source it names; `nil` for any other word.
+        let kind: SourceConnectorKind?
+        /// One item ("photo"), which the next word may turn into something
+        /// else ("photo albums").
+        let isSingular: Bool
+    }
+
+    /// `prompt` in order, with each name of a source or its items ("my
+    /// browsing history", "contacts", a connected source's own name) as one
+    /// piece, the longest that fits.
+    func pieces(of prompt: NormalizedSourcePrompt) -> [Piece] {
+        var names = [(words: [String], kind: SourceConnectorKind)]()
+        for (kind, phrases) in Self.phrasesByKind.merging(Self.countNounsByKind, uniquingKeysWith: +) {
+            names += phrases.map { (Self.normalize($0).tokens, kind) }
+        }
+        names += [(["address", "book"], .contacts)]
+        names += records.map { (Self.normalize($0.displayName).tokens, $0.kind) }.filter { $0.0.joined(separator: " ").count >= 3 }
+        names.sort { ($0.words.count, $1.kind.rawValue) > ($1.words.count, $0.kind.rawValue) }
+        var pieces = [Piece](), rest = prompt.tokens[...]
+        while let word = rest.first {
+            if let name = names.first(where: { rest.starts(with: $0.words) }) {
+                pieces.append(Piece(
+                    text: name.words.joined(separator: " "), kind: name.kind,
+                    isSingular: name.words.last.map(Self.singularItemNouns.contains) ?? false
+                ))
+                rest = rest.dropFirst(name.words.count)
+            } else {
+                pieces.append(Piece(text: word, kind: nil, isSingular: false))
+                rest = rest.dropFirst()
+            }
+        }
+        return pieces
+    }
+
+    private static let singularItemNouns: Set<String> = [
+        "note", "email", "event", "meeting", "reminder", "contact", "message", "photo", "book", "file", "document", "bookmark",
+    ]
+
+    /// The count noun of the only kind whose nouns are in `prompt`, the
+    /// longest one it holds.
+    static func countNoun(in prompt: NormalizedSourcePrompt) -> (kind: SourceConnectorKind, noun: String)? {
+        let found = countNounsByKind.compactMap { kind, nouns in
+            nouns.filter(prompt.containsPhrase).max { $0.count < $1.count }.map { (kind: kind, noun: $0) }
+        }
+        return found.count == 1 ? found.first : nil
     }
 
     /// "Which contact is my landlord?", "What contact do I call about the
@@ -168,7 +243,10 @@ struct SourceVocabulary: Sendable {
         .calendar: ["event", "events", "meeting", "meetings"],
         .reminders: ["reminder", "reminders"],
         .contacts: ["contact", "contacts"],
-        .browserProfile: ["browser item", "browser items", "bookmark", "bookmarks"],
+        .browserProfile: [
+            "browser item", "browser items", "browser record", "browser records", "browser entry", "browser entries",
+            "browser history", "browsing history", "history items", "visited pages", "bookmark", "bookmarks",
+        ],
         .messages: ["message", "messages", "imessage", "imessages"],
         .photos: ["photo", "photos"],
         .books: ["book", "books"],

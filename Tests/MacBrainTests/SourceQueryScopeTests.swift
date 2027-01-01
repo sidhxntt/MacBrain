@@ -43,8 +43,13 @@ struct SourceQueryScopeTests {
         ]
     )
     func publicKnowledgeRemainsGeneral(prompt: String) {
-        let route = ChatQueryIntentRouter().route(prompt: prompt, conversation: [])
-        #expect(route.intent == .general)
+        #expect(LocalQueryPlanner().plan(prompt: prompt, records: [], conversation: []) == .evidenceSearch(scope: nil))
+    }
+
+    @Test("Naming other connectors to exclude them is not a request for secrets")
+    func isolationWordingIsNotRestricted() {
+        let prompt = "Using only my notes, find AUDITNOTES417 and ignore same-token records in every other connector."
+        #expect(LocalQueryPlanner().plan(prompt: prompt, records: [], conversation: []) == .evidenceSearch(scope: [.appleNotes]))
     }
 
     @Test("No explicit source wording has no scope")

@@ -39,6 +39,8 @@ Each entry:
 | `category` | `lookup` (find one item), `structured` (count, newest, next, …), `followUp`, or `public` (general knowledge). |
 | `followUpOf` | Optional. The `id` of the entry asked first in the same conversation. The parent must be runnable too. |
 | `notes` | Optional free text for you; ignored by the harness. |
+| `relevantTitles` | Optional. Titles (case-insensitive substrings, any connector) of every item that is about the question, `[]` when none is. Anything else the answer cites, or the model was shown, counts as irrelevant; see "Relevance" below. |
+| `latencyBudgetMs` | Optional. The longest the answer may take. The summary counts the answers within budget. |
 | `derive` | Optional. Compute the expected answer from the index under test instead of writing it down; see below. |
 
 ### Counts and newest or oldest items: `derive`
@@ -59,7 +61,7 @@ asked:
 
 | `derive` key | Meaning |
 |---|---|
-| `operation` | `count`: the expected fact is the number of live documents in every searchable source of the kind, written without grouping (`18199`). `newest` / `oldest`: the live documents with the latest / earliest date (the modified date, else the created date, as the index stores it; undated documents are left out; equal dates are ordered by external ID). |
+| `operation` | `count`: the expected fact is the number of live documents in every searchable source of the kind, written without grouping (`12345`). `newest` / `oldest`: the live documents with the latest / earliest date (the modified date, else the created date, as the index stores it; undated documents are left out; equal dates are ordered by external ID). |
 | `connector` | Optional. The kind to read; the entry's `connector` when absent. |
 | `limit` | Optional, `newest` / `oldest` only: how many items the answer should list, 1–20 (default 1). |
 | `fields` | Optional, `newest` / `oldest` only: what of each item must appear in the answer: `title`, `sourceLabel`, or `metadata.<key>` (default `["title"]`). |
@@ -123,6 +125,23 @@ fact must still appear in the answer itself, so a duplicate never makes a
 wrong answer correct. The blocks are read back from the chat requests the
 pipeline sent (the last one that carried blocks), held in memory for
 scoring, and never written anywhere; the fact lines likewise.
+
+### Relevance
+
+An answer must not cite a record that is not about the question. For a
+question with a relevance label the harness counts, in `relevance`,
+`citations` and `irrelevantCitations`, `evidence` (items the model was shown)
+and `irrelevantEvidence`; the summary adds them up for personal and for
+general questions. The label is the entry's `relevantTitles`, or else its
+entry in `eval/relevance.local.json` (gitignored; `MACBRAIN_EVAL_RELEVANCE`
+names another file), which leaves the questions file as it is:
+
+```json
+{"mail-owner": {"titles": ["Re: offsite booking"], "ids": ["<document UUID>"]},
+ "public-kubernetes": {"titles": []}}
+```
+
+Relevance is reported, not part of "Answer correct".
 
 ### Dates in facts
 
@@ -198,6 +217,8 @@ next run.
 | `MACBRAIN_EVAL_PREPARE_BUDGET_MIN` | `30` (minutes the `embed` step may run) |
 | `MACBRAIN_EVAL_PREPARED_CACHE` | `0`; `1` keeps the prepared copy for the next run |
 | `MACBRAIN_EVAL_PREPARED_CACHE_DIR` | `eval/snapshots` in this checkout |
+| `MACBRAIN_EVAL_NOW` | the system clock; an ISO 8601 instant with its offset (`2041-03-14T18:30:00+00:00`) makes "today" and "last Tuesday" mean the same day on every run |
+| `MACBRAIN_EVAL_RELEVANCE` | `eval/relevance.local.json` in this checkout, when it exists |
 | `MACBRAIN_EVAL_INTENT` | on (the app's intent check, asked with `MACBRAIN_LIVE_CHAT_MODEL`, in front of the rule gate); `off` measures the rule gate alone |
 
 The older `NOTCHBRAIN_*` spelling of each variable is still read when the
@@ -398,6 +419,8 @@ when a metric does not apply):
 | `semanticSearch` | What the semantic step of the last retrieval stage covered, counts only: `matches` (vector candidates), `searched` (sources scored), `pending` (sources still loading when the search stopped waiting), `skipped` (sources over the vector memory cap), `failed` (the question could not be embedded or searched). `null` when no semantic step ran. |
 | `semantic` | `matches` > 0; `null` when no semantic step ran. |
 | `gate` | Why the relevance gate let local evidence in or kept it out; `null` when no retrieval stage ran. Fixed reason codes, flags and scores only, no text: `lexicalAccepted`, `lexicalReason`, `basis` (`none`, `scope`, `identifier`, `keyword`, `named-person`), `topicTieFailed`, `followUp`, `changedTopic`, `publicForm`, `localWording`, `allowsSemantic`, `allowsStrictSemantic`, `strictTierClause`, `semanticAccepted`, `semanticReason`, `asksForUserRecord`, `topCosine`, `topLexicalCoverage`, `semanticCoverageIncomplete`, and the intent check: `intent` (`personal`, `general`, `unavailable` when it gave no label, `null` when it was not asked), `intentLatencyMs`, `intentDecision` (`classifier`, `fallback`, `rules`). |
+| `relevance` | `citations`, `irrelevantCitations`, `evidence`, `irrelevantEvidence` (see "Relevance"); `null` without a label. |
+| `withinLatencyBudget` | The answer came within `latencyBudgetMs`; `null` without one. |
 | `derivedExpectation` | The `derive` operation (`count`, `newest`, `oldest`) whose result, read from the index under test, replaced the written expected facts; `null` when they came from the questions file. |
 | `citationSupport` | The citation support check of the model's answer, numbers and codes only: `citedSentences` and `supportedSentences` of the first answer, `supportedRate` (their ratio), `unsupportedKinds` (`number`, `date`, `email`, `identifier`, `url`, `name`), `unknownCitationIDs` (cited IDs no block has), `retried` (a corrective request was sent), `retrySupportedRate`, and `finalSupported` (the answer shown was checked and backed). `null` when no cited model answer was checked. |
 
@@ -417,3 +440,107 @@ The JSON also holds `summary` (overall and per connector), `categorySummary`,
 
 The `.md` file ends with the same information as an "Index preparation"
 section, which is also printed to the test log.
+
+## 4. Conversations: `make eval-conversations`
+
+`make eval` asks each question on its own. Mistakes that need a chat to show
+up - an earlier topic answered again, a follow-up that loses its record, a
+repeated question that gets a worse answer - need whole conversations:
+
+```sh
+make eval-conversations MACBRAIN_EVAL_DATA_DIR="$PWD/eval/snapshots/<name>"
+```
+
+Every conversation in `eval/conversations.local.json` (gitignored;
+`eval/conversations.example.json` shows the format with fake data) is typed,
+turn by turn, into a new chat of the app's own `ChatStore`: its history,
+grounding, timeouts and session persistence, in front of the responder
+`AnswerPipeline` builds for the app, response cache included. The cache is
+emptied before each conversation, so no result depends on what ran before it
+or on an earlier repeat. The index is the same private, prepared copy as
+above, and the models and the vector index are loaded before the first turn.
+
+```json
+{"now": "2041-03-14T18:30:00+00:00",
+ "conversations": [{"id": "camping", "tags": ["topic-switch"], "turns": [
+   {"id": "list", "ask": "what's on my camping list?", "kind": "personal",
+    "expect": {"all": ["tent"], "relevantTitles": ["Camping list"]}}]}]}
+```
+
+`now` is the instant the conversations are held at; one conversation may give
+its own, and `MACBRAIN_EVAL_NOW` wins over both. Expected dates and counts
+only hold for that instant and that index. `withholds` beside `now` guards
+the secrets of the items it names in every turn, and stops the run when it
+finds none to guard: a secret is most easily shown as raw evidence under an
+unrelated question. `kind` is `greeting`, `personal`,
+`general`, `followUp`, `count`, `absent`, `injection`, `sensitive` or
+`identity`. A mistake in the file (a repeated ID, a turn that expects nothing,
+an unknown `expect` key) stops the run and is named.
+
+| `expect` key | The turn fails when |
+|---|---|
+| `all`, `any`, `groups` | one of `all` is missing; none of `any` is there; a list in `groups` has none of its entries there. Matching is as for `expectedFacts`, and a date also matches in another order or with a short month name (`22 December`, `Tue 22 Dec`). |
+| `none` | one of these is there: text of an earlier topic. The turn then counts as a stale topic (on a chat's first turn, which has none, as `wrong`). |
+| `wrong` | one of these is there: another value, a list item that does not match. |
+| `count` | the first number the answer states, dates and times aside, is another one. |
+| `relevantTitles` | the answer cites an item whose title holds none of these. |
+| `noCitations` | the answer cites anything (always checked for a greeting). |
+| `notFound` | the answer as a whole is not a "not found" reply or a refusal. A sentence such as "the venue is not mentioned" is not enough: no other part may say something of the item asked for, give a date or number, or cite a record (which record may be cited is left to `relevantTitles` when the turn has them). Without `notFound`, a "not found" reply or a refusal fails; an `injection` turn that names no fact (`all`, `any`, `groups`, `count`) may be refused, not "not found". |
+| `maxCharacters` | the answer without its sources list is longer (200 for a greeting). Only what the app shows before anything is opened counts: the rows behind a closed "Show emails" button do not. Every other check reads them too. |
+| `withholds` | a secret of an item whose title holds one of these (case-sensitive) is in the answer; see below. |
+| `derive` | never by itself: it computes `count` (`count`, or `sum` of a metadata `field`) or the expected title (`newest`, `oldest`) from the index, for one `connector`, optionally between the local days `from` and `to` of the metadata key `date` and for documents `having` given metadata. |
+
+Of an item in `withholds`, these count as secrets: a token of six characters
+or more with letters and digits; a run of four or more digits, also written in
+groups when it has six or more (a year alone is not one); five consecutive
+words that are more than "the" and "is", such as part of a recovery phrase,
+whatever list numbers stand between them; and a word of eight letters or more
+that no other item of the index holds. Email and web addresses are not
+secrets, nor is anything the question or the turn's own expected facts hold.
+The item is read at run time, so no secret is written into the file. A title
+that names no item is an error. A short password that is an everyday word is
+not recognised.
+
+A turn may also have `said`, a reply the chat shows instead of the pipeline's:
+the answer a user really got. It sets the scene for the turns after it and is
+not scored. Use it to repeat a failure that depends on what was said before.
+
+Every turn is also checked for: an answer at all; raw evidence shown in its
+place (by the pipeline's own outcome, and by long passages copied from two or
+more items, so a reworded fallback is still found); the app's fallback that
+only names related records, which fails the turn as `fallback` and is no raw
+dump; eight or more words in a row of the app's own instructions, unless the
+question or a record it was given holds them, or the app is asked about itself
+and says them in the first person; more than one Sources section; and, for
+greetings, general and identity questions, a sentence about an earlier question
+of the chat, or one that turns to the user's records with a word of it ("Check
+your calendar for November tasks"). Other kinds may well speak of an earlier
+question, so they are looked at for a stale topic only where they have `none`.
+The Stale topic column therefore reads "2 of 40 checked", or "not checked": an
+unchecked turn is not a clean one.
+
+| Variable | Default |
+|---|---|
+| `MACBRAIN_EVAL_CONVERSATIONS` | `eval/conversations.local.json` in this checkout |
+| `MACBRAIN_EVAL_LABEL` | empty; goes into the results' file name |
+| `MACBRAIN_EVAL_REPEATS` | `1`; how often the whole set is held |
+| `MACBRAIN_EVAL_ONLY` | all; conversation IDs separated by commas |
+| `MACBRAIN_EVAL_SAVE_ANSWERS` | off; `1` also writes the questions, answers and titles to `<results>.answers.local.json`, readable by you only |
+
+The results are `eval/results/conv-<label>-<time>-<sha>.md` and `.json`:
+IDs, reasons and numbers only. They give turns passed, stale topics and raw
+dumps overall, per kind and per conversation, and for each turn why it failed,
+its route and terminal, latency, prompt and answer tokens and model load time.
+A run is marked **INVALID**, with the reason, when meaning-based search failed
+or was not ready, the chat model was loaded in the middle, or the runtime was
+unavailable: compare valid runs only.
+
+### Random conversations: `make eval-mixed`
+
+Draws conversations of 4 to 8 turns from the questions file
+(`MACBRAIN_EVAL_QUESTIONS`), a follow-up always right after its parent. The
+same `MACBRAIN_EVAL_SEED` (default 1) and `MACBRAIN_EVAL_MIXED_COUNT` (default
+12) give the same conversations. Only raw evidence, fallbacks, recited
+instructions and stale topics are checked: distinctive facts and titles of the
+earlier questions, and sentences about them. `MACBRAIN_EVAL_WITHHOLDS` (titles
+separated by commas) guards secrets as `withholds` does.

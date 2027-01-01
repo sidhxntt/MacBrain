@@ -240,7 +240,8 @@ struct StructuredAnswerRoundOneTests {
         let answer = await fixture.service.answer(
             for: try #require(structured("how many meetings since June")), scope: nil
         )
-        #expect(answer.text.hasPrefix("You have 6 events since Mon 1 Jun:"))
+        #expect(answer.text.hasPrefix("You have 6 events since Monday 1 June."))
+        #expect(answer.text.contains("### Show events\n- "))
         #expect(answer.text.contains("Repeating events are listed by occurrence only from"))
     }
 
@@ -250,7 +251,7 @@ struct StructuredAnswerRoundOneTests {
         let answer = await fixture.service.answer(
             for: try #require(structured("What meetings did I have last Friday?")), scope: nil
         )
-        #expect(answer.text.hasPrefix("You had 1 event on Fri 18 Dec:"))
+        #expect(answer.text.hasPrefix("You had 1 event on Friday 18 December:"))
     }
 
     @Test
@@ -271,7 +272,7 @@ struct StructuredAnswerRoundOneTests {
         let answer = await fixture.service.answer(
             for: try #require(structured("emails from June")), scope: [.appleMail]
         )
-        #expect(answer.text.hasPrefix("I found 1 email sent between Mon 1 Jun and Tue 30 Jun:"))
+        #expect(answer.text.hasPrefix("I found 1 email between Monday 1 June and Tuesday 30 June:"))
         #expect(answer.text.contains("No email is from anyone called “June”, so I read it as the month."))
 
         let withJune = try await RoundOneFixture.make(.database, sources: [(.appleMail, { source in
@@ -282,7 +283,7 @@ struct StructuredAnswerRoundOneTests {
         let sender = await withJune.service.answer(
             for: try #require(structured("emails from June")), scope: [.appleMail]
         )
-        #expect(sender.text.hasPrefix("I found 1 email from June:"))
+        #expect(sender.text.hasPrefix("You got 1 email from June:"))
         #expect(sender.text.contains("Hello from June"))
     }
 
@@ -321,7 +322,7 @@ struct StructuredAnswerRoundOneTests {
         let answer = await fixture.service.answer(
             for: try #require(structured("how many messages did I send yesterday")), scope: [.messages]
         )
-        #expect(answer.text.hasPrefix("You sent 2 messages in 1 conversation on Mon 21 Dec:"), "\(answer.text)")
+        #expect(answer.text.hasPrefix("You sent 2 messages in 1 conversation on Monday 21 December:"), "\(answer.text)")
         let to = await fixture.service.answer(
             for: try #require(structured("messages to Ana yesterday")), scope: [.messages]
         )

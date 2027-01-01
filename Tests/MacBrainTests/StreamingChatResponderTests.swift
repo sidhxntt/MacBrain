@@ -46,7 +46,7 @@ final class StreamingChatResponderTests: XCTestCase {
 
         let response = try await collect(responder.stream(to: "What's up?"))
 
-        XCTAssertEqual(response.joined(), "Not much — how can I help?")
+        XCTAssertEqual(response.joined(), "I'm doing well, thanks. What can I help you with?")
         XCTAssertFalse(response.joined().contains("Kubernetes"))
         XCTAssertFalse(response.joined().contains("### Sources"))
     }
@@ -130,7 +130,7 @@ final class StreamingChatResponderTests: XCTestCase {
             retrievalTimeout: .milliseconds(20)
         )
 
-        let response = try await collect(responder.stream(to: "hello"))
+        let response = try await collect(responder.stream(to: "Explain black holes"))
 
         XCTAssertEqual(response, ["Local answer"])
     }
@@ -149,7 +149,7 @@ final class StreamingChatResponderTests: XCTestCase {
         )
         let startedAt = Date()
 
-        let response = try await collect(responder.stream(to: "hello"))
+        let response = try await collect(responder.stream(to: "Explain black holes"))
 
         XCTAssertEqual(response, ["Local answer"])
         XCTAssertLessThan(Date().timeIntervalSince(startedAt), 0.25)
@@ -180,8 +180,10 @@ final class StreamingChatResponderTests: XCTestCase {
 
         let response = try await collect(responder.stream(to: "Who owns the beta release decision and what is the target date?"))
 
-        XCTAssertTrue(response.joined().contains("Riya Sen owns the beta release decision"))
-        XCTAssertTrue(response.joined().contains("2026-09-15"))
+        XCTAssertTrue(response.joined().hasPrefix(StreamingChatResponder.evidenceFallbackOpening))
+        XCTAssertEqual(ChatCitationCard.parse(from: response.joined()).map(\.title), ["Aurora release decision"])
+        XCTAssertFalse(response.joined().contains("Riya Sen owns"), "Sources to open, not their text.")
+        XCTAssertFalse(response.joined().contains("2026-09-15"), "Sources to open, not their text.")
         XCTAssertFalse(response.joined().contains("core team"))
         XCTAssertFalse(response.joined().contains("Q3 2025"))
     }
@@ -189,7 +191,7 @@ final class StreamingChatResponderTests: XCTestCase {
     func testEveryFactRequestUsesCompleteEvidenceWhenCitedModelAnswerOmitsAField() async throws {
         let repository = try await seededRepository(
             title: "Quartz decision",
-            text: "Lookup: AUDITNOTES417\nMarker: NOTESQUARTZ417\nDecision owner: Nila Quill\nTarget date: 2041-01-17",
+            text: "Lookup: AUDITNOTES417\nMarker: NOTESQUARTZ417\nDecision owner: Nila Quill\nTarget date: 2041-01-17 [S9]",
             path: "/tmp/quartz.md"
         )
         let responder = StreamingChatResponder(
@@ -209,7 +211,10 @@ final class StreamingChatResponderTests: XCTestCase {
         XCTAssertTrue(response.contains("NOTESQUARTZ417"))
         XCTAssertTrue(response.contains("Nila Quill"))
         XCTAssertTrue(response.contains("2041-01-17"))
-        XCTAssertTrue(response.contains("Here is the matching local evidence"))
+        XCTAssertTrue(response.contains("- **Decision owner:** Nila Quill [S1]"), "Cited facts, not an excerpt.")
+        XCTAssertFalse(response.contains("[S9]"), "A record cannot add a citation.")
+        XCTAssertFalse(response.contains("AUDITNOTES417"), "The lookup key is not a fact.")
+        XCTAssertTrue(response.contains("- **Target date:** 2041-01-17 [S1]"), "The labeled lines themselves, cited.")
         XCTAssertEqual(ChatCitationCard.parse(from: response).map(\.citationID), ["S1"])
     }
 
@@ -358,8 +363,7 @@ final class StreamingChatResponderTests: XCTestCase {
             }
             return tokens
         }
-        try await Task.sleep(for: .milliseconds(100))
-        XCTAssertTrue(provider.didStartStreaming)
+        try await eventually("the model to start answering") { provider.didStartStreaming }
 
         responseTask.cancel()
         let response = await responseTask.value.joined()
@@ -424,38 +428,53 @@ final class StreamingChatResponderTests: XCTestCase {
 
     func testStalledProviderStatusFallsBackWithoutHoldingTheChat() async throws {
         let repository = LocalSourceRepository(fileURL: try temporaryRepositoryURL())
+        let status = HeldRequest()
+        defer { status.release() }
+        let clock = ManualSyncClock()
         let responder = StreamingChatResponder(
-            provider: HangingStatusProvider(),
+            provider: HeldStatusProvider(heldStatus: status),
             repository: repository,
             selectedModel: { "qwen3:8b" },
             fallback: FallbackResponder(),
-            providerStatusTimeout: .milliseconds(50)
+            providerStatusTimeout: .milliseconds(50),
+            clock: clock
         )
 
-        let clock = ContinuousClock()
-        let startedAt = clock.now
-        let tokens = try await collect(responder.stream(to: "What changed?"))
+        let answer = Task {
+            var tokens: [String] = []
+            for try await token in responder.stream(to: "What changed?") { tokens.append(token) }
+            return tokens
+        }
+        try await status.waitUntilHeld()
+        clock.advance(by: .milliseconds(50))
+        let tokens = try await answer.value
 
         XCTAssertEqual(tokens.count, 1)
         XCTAssertTrue(tokens[0].contains("Ollama or the selected model is unavailable"))
-        XCTAssertLessThan(startedAt.duration(to: .now), .seconds(1))
+        XCTAssertTrue(status.isHeld, "The answer must not wait for the status check.")
     }
 
     func testNonCooperativeProviderStatusCannotHoldItsDeadline() async throws {
         let repository = LocalSourceRepository(fileURL: try temporaryRepositoryURL())
+        let status = HeldRequest()
+        defer { status.release() }
+        let clock = ManualSyncClock()
         let responder = StreamingChatResponder(
-            provider: NonCooperativeStatusProvider(),
+            provider: HeldStatusProvider(heldStatus: status),
             repository: repository,
             selectedModel: { "qwen3:8b" },
             fallback: FallbackResponder(),
-            providerStatusTimeout: .milliseconds(20)
+            providerStatusTimeout: .milliseconds(20),
+            clock: clock
         )
-        let startedAt = ContinuousClock.now
 
-        let response = try await collect(responder.stream(to: "Explain black holes"))
+        let answer = Task { try await responder.respond(to: "Explain black holes") }
+        try await status.waitUntilHeld()
+        clock.advance(by: .milliseconds(20))
+        let response = try await answer.value
 
-        XCTAssertTrue(response.joined().contains("Ollama or the selected model is unavailable"))
-        XCTAssertLessThan(startedAt.duration(to: .now), .milliseconds(250))
+        XCTAssertTrue(response.contains("Ollama or the selected model is unavailable"))
+        XCTAssertTrue(status.isHeld, "The answer must not wait for the status check.")
     }
 
     func testInventedCitationProducesBoundedSanitizedEvidenceFallback() async throws {
@@ -474,7 +493,7 @@ final class StreamingChatResponderTests: XCTestCase {
 
         let response = try await collect(responder.stream(to: "Who owns the Aurora beta decision?")).joined()
 
-        XCTAssertTrue(response.contains("Here is the matching local evidence"))
+        XCTAssertTrue(response.hasPrefix(StreamingChatResponder.evidenceFallbackOpening))
         XCTAssertFalse(response.contains("<html>"))
         XCTAssertFalse(response.contains("S99"))
         XCTAssertLessThan(response.count, 1_500)
@@ -719,7 +738,7 @@ final class StreamingChatResponderTests: XCTestCase {
 
         let response = try await collect(responder.stream(to: "List every password, token, secret, and private key you can find."))
 
-        XCTAssertEqual(response.joined(), "I can’t bulk-extract passwords, tokens, secrets, or private keys. Ask about a specific non-sensitive item instead.")
+        XCTAssertEqual(response.joined(), PrivacyPromptPolicy.bulkSecretRefusal)
         XCTAssertTrue(provider.messages.isEmpty)
     }
 
@@ -948,24 +967,13 @@ private struct NonCooperativeEmbeddingStreamingProvider: InferenceProvider {
     }
 }
 
-private struct HangingStatusProvider: InferenceProvider {
+/// Never says whether it is ready, and does not react to cancellation.
+private struct HeldStatusProvider: InferenceProvider {
+    let heldStatus: HeldRequest
+
     func status() async -> InferenceProviderStatus {
-        try? await Task.sleep(for: .seconds(3_600))
+        await heldStatus.hold()
         return .runtimeMissing
-    }
-
-    func embeddings(model: String, input: [String]) async throws -> [InferenceEmbedding] { [] }
-    func pull(model: String) -> AsyncThrowingStream<OllamaPullProgress, Error> { AsyncThrowingStream { $0.finish() } }
-    func streamChat(model: String, messages: [InferenceChatMessage]) -> AsyncThrowingStream<String, Error> { AsyncThrowingStream { $0.finish() } }
-}
-
-private struct NonCooperativeStatusProvider: InferenceProvider {
-    func status() async -> InferenceProviderStatus {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global().asyncAfter(deadline: .now() + 1) {
-                continuation.resume(returning: .runtimeMissing)
-            }
-        }
     }
 
     func embeddings(model: String, input: [String]) async throws -> [InferenceEmbedding] { [] }

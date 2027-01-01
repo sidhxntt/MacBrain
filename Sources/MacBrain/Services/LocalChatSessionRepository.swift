@@ -71,7 +71,8 @@ private extension ChatMessage {
             text: message.text,
             createdAt: message.createdAt,
             groundingSourceIDs: message.groundingSourceIDs,
-            groundingChunkIDs: message.groundingChunkIDs
+            groundingChunkIDs: message.groundingChunkIDs,
+            usedSourceIDs: message.usedSourceIDs
         )
     }
 }
@@ -85,7 +86,8 @@ private extension StoredMessage {
             text: message.text,
             createdAt: message.createdAt,
             groundingSourceIDs: message.groundingSourceIDs,
-            groundingChunkIDs: message.groundingChunkIDs
+            groundingChunkIDs: message.groundingChunkIDs,
+            usedSourceIDs: message.usedSourceIDs
         )
     }
 }

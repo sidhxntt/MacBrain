@@ -2,7 +2,14 @@ import CryptoKit
 import Foundation
 
 protocol SourceRevisionProviding: Sendable {
+    /// Notices a permission lost since the last sync, so that the revision
+    /// asked for next no longer matches answers built on that source.
+    func refreshSourceAccess() async
     func currentSourceRevision() async -> String
+}
+
+extension SourceRevisionProviding {
+    func refreshSourceAccess() async {}
 }
 
 extension LocalSourceRepository: SourceRevisionProviding {}
@@ -65,7 +72,35 @@ struct ResponseCacheKey: Sendable, Hashable {
     ///    untyped photos are counted and header-only fact blocks are
     ///    stricter (fixes D1, D3, D4, D5, D6).
     /// 12: the assistant now calls itself MacBrain in its system prompts.
-    static let pipelineVersion = 12
+    /// 13: a folder's or repository's display name alone no longer limits
+    ///    the search to it.
+    /// 14: secrets are masked and records marked as data in every prompt,
+    ///    dates, counts and next events are read from the records, an answer
+    ///    about another thing becomes not found, every form of citation
+    ///    marker is checked, and fallbacks name sources instead of quoting
+    ///    them.
+    /// 15: a prompt carries only the exchanges its question continues, a
+    ///    follow-up reaches past unrelated turns, an uncited reply is asked
+    ///    for again and its supported lines kept, the prompt names the form
+    ///    of the answer, greetings are answered without the model, and a
+    ///    record titled as a list of credentials hides their values.
+    /// 16: a general question reads a record that holds what it names,
+    ///    booking and order codes find their record and it is read first, a
+    ///    general question its records do not answer gets a plain answer,
+    ///    and one worded about the user never does.
+    /// 17: PINs, codes and keys behind a label are masked in every record.
+    /// 18: a personal question keeps every accepted record and a general one
+    ///    reads none that only mentions its subject (undoes part of 16), a
+    ///    record that holds every word of the question and the user's own
+    ///    mail to whom it names get a place in the evidence, and a mail the
+    ///    previous answer cited is not cut for its follow-up. The day a
+    ///    record was edited, sent or opened is labelled as that and is not
+    ///    the date of an event, a promise is no outcome, a mail shows its
+    ///    sender's name, and a request for the instructions is refused.
+    /// 19: no answer is told to open with yes or no, a personal question is
+    ///    never asked again without its records, and a question answered
+    ///    without records carries the exchange just before it.
+    static let pipelineVersion = 19
 
     let value: String
     let model: String
@@ -73,6 +108,8 @@ struct ResponseCacheKey: Sendable, Hashable {
 
     /// - Parameters:
     ///   - model: The chat model.
+    ///   - digests: What is installed behind the chat and embedding model
+    ///     names: another version of a model gives another answer.
     ///   - embeddingIndex: `EmbeddingIndex.currentIdentifier` of the
     ///     embedding model: vector search ranks by it.
     ///   - currentDate: Every prompt carries the local date, so an answer
@@ -83,6 +120,7 @@ struct ResponseCacheKey: Sendable, Hashable {
         conversation: [ChatMessage],
         model: String,
         embeddingIndex: String,
+        digests: AnswerModelDigests = .unknown,
         sourceRevision: String,
         currentDate: Date,
         timeZone: TimeZone,
@@ -99,6 +137,8 @@ struct ResponseCacheKey: Sendable, Hashable {
             "pipeline=\(pipelineVersion)",
             model,
             "embedding=\(embeddingIndex)",
+            "chat-digest=\(digests.chat ?? "unknown")",
+            "embedding-digest=\(digests.embedding ?? "unknown")",
             sourceRevision,
             "day=\(PromptDate(currentDate, timeZone: timeZone).isoDate)",
             "zone=\(timeZone.identifier)",
@@ -157,6 +197,7 @@ struct ResponseCachingResponder: ChatResponder {
     let sourceRevisionProvider: any SourceRevisionProviding
     let selectedModel: @MainActor @Sendable () -> String
     let selectedEmbeddingModel: @MainActor @Sendable () -> String
+    let modelDigests: @MainActor @Sendable () async -> AnswerModelDigests
     let queryPlanner: LocalQueryPlanner
     /// The clock and time zone the prompt's date is read in
     /// (`LocalSystemProfileProvider` uses the same defaults).
@@ -169,8 +210,9 @@ struct ResponseCachingResponder: ChatResponder {
         sourceRevisionProvider: any SourceRevisionProviding,
         selectedModel: @escaping @MainActor @Sendable () -> String,
         selectedEmbeddingModel: @escaping @MainActor @Sendable () -> String = { LocalModelProfile.lightweightEmbedding.rawValue },
+        modelDigests: @escaping @MainActor @Sendable () async -> AnswerModelDigests = { .unknown },
         queryPlanner: LocalQueryPlanner = LocalQueryPlanner(),
-        now: @escaping @Sendable () -> Date = { Date() },
+        now: @escaping @Sendable () -> Date = { PipelineClock.now },
         timeZone: @escaping @Sendable () -> TimeZone = { TimeZone.autoupdatingCurrent }
     ) {
         self.upstream = upstream
@@ -178,6 +220,7 @@ struct ResponseCachingResponder: ChatResponder {
         self.sourceRevisionProvider = sourceRevisionProvider
         self.selectedModel = selectedModel
         self.selectedEmbeddingModel = selectedEmbeddingModel
+        self.modelDigests = modelDigests
         self.queryPlanner = queryPlanner
         self.now = now
         self.timeZone = timeZone
@@ -216,7 +259,9 @@ struct ResponseCachingResponder: ChatResponder {
                 )
                 // The same follow-up test retrieval uses: a follow-up is
                 // searched with earlier questions and carries chunks over.
+                // One that only may be a follow-up reaches back as far.
                 let isFollowUp = queryPlanner.followUp(prompt: prompt, conversation: conversation) != nil
+                    || FollowUpResolver().tentative(question: prompt, conversation: conversation) != nil
                 guard ResponseCachePolicy.mayUseCache(
                     question: prompt,
                     attachedContext: request.attachedContext,
@@ -229,22 +274,26 @@ struct ResponseCachingResponder: ChatResponder {
 
                 let model = await selectedModel()
                 let embeddingModel = await selectedEmbeddingModel()
+                let digests = await modelDigests()
+                await sourceRevisionProvider.refreshSourceAccess()
                 let revision = await sourceRevisionProvider.currentSourceRevision()
                 let key = ResponseCacheKey(
                     prompt: prompt,
                     conversation: conversation,
                     model: model,
                     embeddingIndex: EmbeddingIndex.currentIdentifier(embeddingModel: embeddingModel),
+                    digests: digests,
                     sourceRevision: revision,
                     currentDate: now(),
                     timeZone: timeZone()
                 )
 
                 // A stored answer the current rules would refuse is not
-                // replayed either.
-                if let cached = await cache.response(for: key), ResponseCachePolicy.mayStore(cached.text) {
+                // replayed either, nor is any when the user asks again.
+                if !request.isRetry, let cached = await cache.response(for: key), ResponseCachePolicy.mayStore(cached.text) {
                     request.grounding?.record(cached.citedChunkIDs)
-                    continuation.yield(cached.text)
+                    // Written before secrets were masked, perhaps.
+                    continuation.yield(SecretRedactor.redact(cached.text))
                     continuation.finish()
                     return
                 }

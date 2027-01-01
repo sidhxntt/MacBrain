@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- The hardened runtime refuses these unless they are declared, whatever
+	     the user grants in System Settings. MacBrain is not sandboxed. -->
+	<!-- Apple Notes and Apple Mail are read through Automation. -->
+	<key>com.apple.security.automation.apple-events</key>
+	<true/>
+	<!-- Calendar and Reminders (both are EventKit). -->
+	<key>com.apple.security.personal-information.calendars</key>
+	<true/>
+	<key>com.apple.security.personal-information.addressbook</key>
+	<true/>
+	<key>com.apple.security.personal-information.photos-library</key>
+	<true/>
+</dict>
+</plist>

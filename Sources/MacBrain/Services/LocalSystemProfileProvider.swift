@@ -5,7 +5,7 @@ struct LocalSystemProfileProvider: SystemProfileProviding {
     /// The clock the profile's date and time are read from.
     let now: @Sendable () -> Date
 
-    init(now: @escaping @Sendable () -> Date = { Date() }) {
+    init(now: @escaping @Sendable () -> Date = { PipelineClock.now }) {
         self.now = now
     }
 

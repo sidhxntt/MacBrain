@@ -20,22 +20,20 @@ The answer-accuracy work (December 2026, rounds 1–5) rebuilt most of phase 6. 
 - **Hybrid retrieval.** Every evidence search now runs keyword (BM25F) and vector lists together and fuses them by reciprocal rank fusion (k = 60). Eligibility applies to both lists. A bug that left 1.4% of chunks embedded was fixed; coverage is 100%. A vector made under another model or format is re-embedded. There is no reranker.
 - **Graph off.** Graph expansion is behind `graphExpansionEnabled`, which defaults to off, and the app never turns it on. So phase 7's graph is still built at index time, but it does not change answers.
 - **Relevance gate and intent check.** A local PERSONAL/GENERAL label (`OllamaQuestionIntentClassifier`, 1.5 s timeout) steers `EvidenceAcceptancePolicy`. A personal question with no accepted evidence gets a fixed not-found reply. See [the relevance gate](../architecture.md#retrieve-rerank-and-the-relevance-gate).
-- **Citation support check.** `CitationSupportCheck` needs each cited sentence's numbers, dates, names and identifiers to appear in its blocks. A failing answer gets one corrective request, then the raw evidence is shown.
+- **Citation support check.** `CitationSupportCheck` needs each cited sentence's numbers, dates, names and identifiers to appear in its blocks. A failing or uncited answer gets one corrective request; then its supported lines are kept, or one sentence and the closest sources are shown instead.
 - **Structured operations.** Date, person and status questions go to typed read-only queries (`StructuredQueryRouter`, `DatePhraseResolver`). See [typed operations](../architecture.md#structured-data-via-typed-operations).
-- **Chat.** A follow-up runs fresh retrieval, and model output is never evidence. Attached context reaches the prompt but is never searched. `PromptBudgetPolicy` fits each turn into an 8,192-token window. A response cache, keyed on `pipelineVersion` (now 11), skips date-dependent questions and follow-ups.
-- **Eval harness.** `make eval` scores retrieval and answers on a private copy of the index. At 53f708c it gives 47/55 correct (43/55 counting only the expected item), 0 leaks, and citations supported 34/34 and 33/34. The 47 uses an eval file revised on 2026-12-28, and the questions are silver truth written by Claude.
-- **Held-out gate sets.** v1 and v2 are unchanged at 53f708c. The unseen v4 set fails: general-question leaks 19/130 (14.6%, target ≤5%), generic-"I" leaks 8/20, personal recall 0.84.
+- **Chat.** A follow-up runs fresh retrieval, and model output is never evidence. Attached context reaches the prompt but is never searched. `PromptBudgetPolicy` fits each turn into an 8,192-token window. A response cache, keyed on `pipelineVersion` (now 19), skips date-dependent questions and follow-ups.
+- **Close-out (January 2027).** The history holds whole exchanges, and only those a question continues. Known secrets are hidden in every answer. Records are marked as data. Source chips follow the answer, the rows behind a count start closed, and answers can be rated. An answer still being written is dropped when the user leaves its chat.
+- **Evals.** `make eval` scores single questions and `make eval-conversations` whole conversations, on a private copy of the index. The figures are on [Answer quality](../answer-quality.md).
 
 Still not done from these phases:
 
 - Memories are stored but never sent to the model.
-- `ChatQueryIntentRouter` and the `LiveMacQueryRouter` it calls are used only by tests. The planner routes live questions.
-- Greetings still call the chat model.
+- The planner routes live questions.
 - The active-app chip holds the app name and bundle ID, not the window title. The repository chip looks from MacBrain's own working folder, not from the app the user is in.
-- Nothing marks indexed text as data, not instructions, and no test indexes hostile text. See [Layer 7](../architecture.md#layer-7-guardrails).
 
 ## Verification and boundary
 
-Focused suites cover each part: `HybridEvidenceRetrieverTests`, `FederatedRetrievalTests`, `HybridRelevanceGateTests`, `EvidenceAcceptancePolicyTests`, `QuestionIntentGateTests`, `CitationSupportTests`, `StructuredOperationsTests`, `StreamingChatResponderTests`, `ChatStoreTests`, `FollowUpRetrievalTests`, `KnowledgeGraphTests` (4 tests), `MemoryStoreTests` (2), `ContextSafeguardsTests` (3) and `LiveMacContextTests` (1). The leak barrages are `ProductionPromptBarrageTests` and `PublicQuestionLeakBarrageTests`. At 53f708c, `make test` ran 594 XCTest tests with 0 failures and 769 Swift Testing tests with 1 known load-sensitive issue.
+Focused suites cover each part: `HybridEvidenceRetrieverTests`, `FederatedRetrievalTests`, `HybridRelevanceGateTests`, `EvidenceAcceptancePolicyTests`, `QuestionIntentGateTests`, `CitationSupportTests`, `StructuredOperationsTests`, `StreamingChatResponderTests`, `ChatStoreTests`, `FollowUpRetrievalTests`, `KnowledgeGraphTests` (4 tests), `MemoryStoreTests` (2), `ContextSafeguardsTests` (3) and `LiveMacContextTests` (1). The leak barrages are `ProductionPromptBarrageTests` and `PublicQuestionLeakBarrageTests`. Since the close-out also `ConversationCorrectnessTests`, `AnswerPresentationTests`, `SecretRedactorTests` and `PromptInjectionTests`.
 
-Live checks are opt-in: `MACBRAIN_LIVE_OLLAMA=1`, `MACBRAIN_REAL_BACKEND_QUESTIONS=1`, and `make eval`. No release gate runs them ([Layer 9](../architecture.md#layer-9-observability-and-evals)). No suite can prove every model sentence correct or every corpus relevant. Opening the original source stays the final check.
+Live checks are opt-in: `MACBRAIN_LIVE_OLLAMA=1`, `MACBRAIN_REAL_BACKEND_QUESTIONS=1`, and `make eval`. `make gate` compares the last eval result but runs none of them ([Layer 9](../architecture.md#layer-9-observability-and-evals)). No suite can prove every model sentence correct or every corpus relevant. Opening the original source stays the final check.

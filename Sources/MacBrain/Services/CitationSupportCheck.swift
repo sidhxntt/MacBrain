@@ -13,7 +13,7 @@ import Foundation
 ///   scheme, `www.` or a trailing slash;
 /// - email addresses, ignoring case;
 /// - dates with a day number, in any form `DatePhraseResolver` reads
-///   ("23 December", "Dec 23rd, 2026", "2026-12-23", "23/12/2026"); one
+///   ("23 December", "Dec 23rd, 2026", "2026-12-23", "23-12-2026"); one
 ///   without a year matches the same day in any year. A cited block's
 ///   relative day ("tomorrow", "Friday") counts as the day it names today;
 /// - identifiers: a word mixing letters and digits ("INV-2041", "v1.2.3",
@@ -59,6 +59,9 @@ struct CitationSupportCheck: Sendable {
         var supportedSentences = 0
         /// Claims no cited block holds, in answer order, each once.
         var unsupported: [Claim] = []
+        /// The blocks whose own day, the one they were edited, sent or
+        /// opened on, a sentence gives as the date the question asks for.
+        var ownDayIDs: [String] = []
         /// Cited IDs that are no block's, sorted.
         var unknownCitationIDs: [String] = []
 
@@ -74,11 +77,19 @@ struct CitationSupportCheck: Sendable {
 
     let formatter: EvidencePromptFormatter
     let dates: DatePhraseResolver
+    /// The user's earlier questions a follow-up continues. A name they
+    /// write is the user's, like one in the question itself: "And which
+    /// terminal?" is answered with the airline the first question named.
+    var earlierQuestions: [String] = []
+
+    private func askedWords(_ question: String) -> Set<String> {
+        Self.wordSet(([question] + earlierQuestions).joined(separator: "\n"))
+    }
 
     /// - Parameters:
     ///   - timeZone: The zone the prompt's dates were written in.
     ///   - now: The instant relative dates are read from.
-    init(timeZone: TimeZone, now: @escaping @Sendable () -> Date = { .now }) {
+    init(timeZone: TimeZone, now: @escaping @Sendable () -> Date = { PipelineClock.now }) {
         formatter = EvidencePromptFormatter(timeZone: timeZone)
         dates = DatePhraseResolver(now: now, timeZone: timeZone)
     }
@@ -87,7 +98,8 @@ struct CitationSupportCheck: Sendable {
     ///   the model's claim; numbers, dates and the other kinds still need a
     ///   cited block.
     func check(_ answer: String, evidence: [RetrievalEvidence], question: String = "") -> Result {
-        let asked = Self.wordSet(question)
+        let asked = askedWords(question)
+        let asksWhenItIs = AnswerForm.asksWhenItIs(question)
         let byID = Dictionary(evidence.map { ($0.citationID, $0) }, uniquingKeysWith: { first, _ in first })
         var supports = [String: Support]()
         var result = Result()
@@ -100,12 +112,21 @@ struct CitationSupportCheck: Sendable {
             let blocks = sentence.citationIDs.compactMap { id -> Support? in
                 guard let item = byID[id] else { return nil }
                 if let support = supports[id] { return support }
-                let support = Support(text: supportText(for: item), dates: dates)
+                let support = support(for: item)
                 supports[id] = support
                 return support
             }
+            // "When is the party?": not on the day its note was saved. A
+            // sentence that gives that day as the note's own stays.
+            let hidesOwnDay = asksWhenItIs && !sentence.text.contains(Self.ownDayWord)
+            let stated = hidesOwnDay
+                ? sentence.citationIDs.compactMap { byID[$0] }.map { support(for: $0, showsOwnDay: false) }
+                : blocks
             let unsupported = claims(in: sentence.text).filter { claim in
-                !blocks.contains { $0.holds(claim, asked: asked) }
+                !(claim.kind == .date ? stated : blocks).contains { $0.holds(claim, asked: asked) }
+            }
+            result.ownDayIDs += sentence.citationIDs.filter { id in
+                unsupported.contains { supports[id]?.holds($0, asked: asked) == true }
             }
             if missing.isEmpty, unsupported.isEmpty { result.supportedSentences += 1 }
             result.unsupported += unsupported.filter { seen.insert($0).inserted }
@@ -120,10 +141,14 @@ struct CitationSupportCheck: Sendable {
     /// - Parameter citationIDs: The IDs of the blocks the model was shown.
     static func correction(for result: Result, citationIDs: [String]) -> String {
         var sentences = [String]()
-        if !result.unsupported.isEmpty {
-            let listed = result.unsupported.prefix(maximumNamedClaims)
-                .map { "\"\(String($0.text.prefix(maximumClaimCharacters)))\"" }
-                .joined(separator: ", ")
+        let listed = result.unsupported.prefix(maximumNamedClaims)
+            .map { "\"\(String($0.text.prefix(maximumClaimCharacters)))\"" }
+            .joined(separator: ", ")
+        if !result.ownDayIDs.isEmpty {
+            sentences.append(
+                "Your previous reply stated \(listed), but that is only the day on which the source record was itself edited, sent or opened. Another block may give the date the question asks for, even under a different title: look at the title, CONTENT, Starts and Due of each, and answer from the one that is about the same thing."
+            )
+        } else if !result.unsupported.isEmpty {
             sentences.append(
                 "Your previous reply stated \(listed), which the source blocks it cited do not contain."
             )
@@ -144,11 +169,43 @@ struct CitationSupportCheck: Sendable {
     static let maximumNamedClaims = 8
     static let maximumClaimCharacters = 60
 
+    nonisolated(unsafe) private static let ownDayWord = /(?i)\b(?:edited|sent|received|visited|saved)\b/
+    /// The day of a mail or a chat as its connector writes it into the text
+    /// and the title: "Date: … (2026-12-18)", "Messages with Ola on 18
+    /// December 2026".
+    nonisolated(unsafe) private static let ownDayInText =
+        /(?m)^Date: .*\(\d{4}-\d{2}-\d{2}\).*$|Messages with [^|\n]* on \d{1,2} \p{L}+ \d{4}/
+
+    /// What to say in place of an answer that took the day of a record for
+    /// the date asked for: which day it is. `nil` when `answer` did not.
+    func ownDayReply(insteadOf answer: String, evidence: [RetrievalEvidence], question: String) -> String? {
+        let ids = check(answer, evidence: evidence, question: question).ownDayIDs
+        guard let item = evidence.first(where: { ids.contains($0.citationID) }),
+              let day = item.documentDate ?? item.sourceDate else { return nil }
+        let title = "“\(item.sourceTitle.split(whereSeparator: \.isWhitespace).joined(separator: " "))”"
+        let what = switch SourceConnectorKind(rawValue: item.sourceType) {
+        case .appleNotes: "The note \(title) was last edited"
+        case .appleMail: "The mail \(title) was sent"
+        case .messages: "The messages in \(title) were sent"
+        case .browserProfile: "The page \(title) was visited"
+        default: "\(title) was saved"
+        }
+        return "\(what) on \(PromptDate(day, timeZone: dates.timeZone).longDate) [\(item.citationID)]."
+    }
+
     /// What a block is checked against: the block exactly as the prompt
-    /// showed it, and the source type's display name ("Apple Notes").
-    func supportText(for evidence: RetrievalEvidence) -> String {
+    /// showed it, the source type's display name ("Apple Notes") and the day
+    /// its title gives in two places. Without `showsOwnDay`, the day the
+    /// record was itself edited, sent or opened is left out.
+    private func support(for evidence: RetrievalEvidence, showsOwnDay: Bool = true) -> Support {
         let kind = SourceConnectorKind(rawValue: evidence.sourceType)?.displayName ?? ""
-        return formatter.block(for: evidence) + "\n" + kind
+        var formatter = formatter
+        formatter.showsOwnDay = showsOwnDay
+        var block = formatter.block(for: evidence)
+        if !showsOwnDay { block.replace(Self.ownDayInText, with: "") }
+        var support = Support(text: block + "\n" + kind, dates: dates)
+        if let day = TitleDay.day(in: evidence.sourceTitle) { support.days.append(day) }
+        return support
     }
 
     // MARK: - Sentences
@@ -233,7 +290,9 @@ struct CitationSupportCheck: Sendable {
     }
 
     private static let terminators: Set<Character> = [".", "!", "?"]
-    static let markerPattern = #"\[[A-Za-z]\d+\](?:\([^)\s]*\))?"#
+    /// A link holds no `[` (addresses encode it), so that a run of unclosed
+    /// links is read once.
+    static let markerPattern = #"\[[A-Za-z]\d+\](?:\([^)\s\[]*\))?"#
     private static let citationIDPattern = try! NSRegularExpression(pattern: #"\[([A-Za-z]\d+)\]"#)
 
     // MARK: - Claims
@@ -374,7 +433,7 @@ struct CitationSupportCheck: Sendable {
         let addressSegments: [String]
         let numbers: Set<String>
         /// Days the block names: (year, month, day).
-        let days: [DayKey]
+        var days: [DayKey]
 
         init(text: String, dates: DatePhraseResolver) {
             let lowered = CitationSupportCheck.folded(text)
@@ -411,7 +470,8 @@ struct CitationSupportCheck: Sendable {
             }
             self.numbers = numbers
             days = dates.allMatches(in: text).compactMap { match in
-                guard match.range.granularity == .day else { return nil }
+                guard match.range.granularity == .day,
+                      !CitationSupportCheck.isWeekdayOfWrittenDate(match, in: text) else { return nil }
                 return DayKey(match, resolver: dates)
             }
         }
@@ -471,6 +531,12 @@ struct CitationSupportCheck: Sendable {
         let month: Int
         let day: Int
 
+        init(month: Int, day: Int) {
+            year = nil
+            self.month = month
+            self.day = day
+        }
+
         init?(_ match: DatePhraseMatch, resolver: DatePhraseResolver) {
             var calendar = Calendar(identifier: .gregorian)
             calendar.timeZone = resolver.timeZone
@@ -491,6 +557,21 @@ struct CitationSupportCheck: Sendable {
             month == other.month && day == other.day
                 && (year == nil || other.year == nil || year == other.year)
         }
+    }
+
+    private static let monthPattern = "(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*"
+
+    /// The weekday a date already written carries ("2026-12-18 (Friday)",
+    /// "18 December, Friday"): part of that date, not the coming Friday. It
+    /// names no day of its own, so it cannot support one.
+    static func isWeekdayOfWrittenDate(_ match: DatePhraseMatch, in text: String) -> Bool {
+        guard !match.phrase.contains(where: \.isNumber), !match.phrase.contains(where: \.isWhitespace) else { return false }
+        let before = text[..<match.phraseRange.lowerBound].suffix(24)
+        return before.range(
+            of: #"(?i)(\d{4}-\d{2}-\d{2}|\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}|\d{1,2}(st|nd|rd|th)?\s+"# + Self.monthPattern
+                + #"(\s+\d{4})?|"# + Self.monthPattern + #"\s+\d{1,2}(st|nd|rd|th)?(,?\s+\d{4})?)\s*[,(]\s*$"#,
+            options: .regularExpression
+        ) != nil
     }
 
     // MARK: - Normalisation

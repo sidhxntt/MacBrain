@@ -5,7 +5,7 @@ import Testing
 struct ConnectorProcessBoundsTests {
     // MARK: Git
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func cancellingAGitRunTerminatesTheProcess() async throws {
         let directory = try makeDirectory()
         let pidFile = directory.appendingPathComponent("pid")
@@ -31,7 +31,7 @@ struct ConnectorProcessBoundsTests {
         #expect(signalError == ESRCH)
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func aStalledGitRepositorySyncTerminatesGitAndFails() async throws {
         let directory = try makeDirectory()
         let pidFile = directory.appendingPathComponent("pid")
@@ -67,7 +67,7 @@ struct ConnectorProcessBoundsTests {
         #expect(await repository.record(id: record.id)?.status == .failed)
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func aGitThatIgnoresTerminationIsKilledAfterTheGrace() async throws {
         let directory = try makeDirectory()
         let pidFile = directory.appendingPathComponent("pid")
@@ -91,7 +91,7 @@ struct ConnectorProcessBoundsTests {
         #expect(signalError == ESRCH)
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func aDescendantHoldingThePipeOpenDoesNotKeepAFinishedGitRunWaiting() async throws {
         let directory = try makeDirectory()
         let descendantPIDFile = directory.appendingPathComponent("descendant-pid")
@@ -102,18 +102,17 @@ struct ConnectorProcessBoundsTests {
         )
         let runner = GitRunner(executableURL: script, terminationGrace: 0.3)
 
-        let started = ContinuousClock.now
         let output = try await runner.run(arguments: [], at: directory)
-        let elapsed = ContinuousClock.now - started
         let descendant = try await waitForPID(in: descendantPIDFile)
         defer { kill(descendant, SIGKILL) }
 
         #expect(output == "finished\n")
+        // The descendant still runs and holds the pipe, so the run did not
+        // wait for it.
         #expect(kill(descendant, 0) == 0)
-        #expect(elapsed < .seconds(60))
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func aDescendantHoldingThePipeOpenDoesNotKeepACancelledGitRunWaiting() async throws {
         let directory = try makeDirectory()
         let pidFile = directory.appendingPathComponent("pid")

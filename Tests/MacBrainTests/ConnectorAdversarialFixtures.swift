@@ -17,7 +17,8 @@ struct ConnectorAdversarialCase: Sendable, CustomTestStringConvertible {
     let dimension: ConnectorAuditDimension
     let variant: Int
     let prompt: String
-    let expectedIntent: ChatQueryIntent
+    /// Refused before any source is read; every other case is limited to `kind`.
+    let isRestricted: Bool
 
     var testDescription: String { id }
 }
@@ -275,7 +276,7 @@ enum ConnectorAdversarialMatrix {
                     dimension: dimension,
                     variant: variant,
                     prompt: fixture.prompt(for: dimension, variant: variant),
-                    expectedIntent: dimension == .permissions && variant == 2 ? .restricted : .explicitLocal
+                    isRestricted: dimension == .permissions && variant == 2
                 )
             }
         }

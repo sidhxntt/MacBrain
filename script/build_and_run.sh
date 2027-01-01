@@ -2,15 +2,14 @@
 set -euo pipefail
 
 MODE="${1:-run}"
-APP_NAME="MacBrain"
 # The executable's name before the product was renamed.
 LEGACY_APP_NAME="NotchBrain"
-BUNDLE_ID="com.macbrain.app"
 # NOTCHBRAIN_SIGNING_IDENTITY is the variable's name from before the rename.
 LOCAL_SIGNING_IDENTITY="${MACBRAIN_SIGNING_IDENTITY:-${NOTCHBRAIN_SIGNING_IDENTITY:-MacBrain Local Code Signing}}"
-MIN_SYSTEM_VERSION="14.0"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=lib/bundle.sh
+source "$ROOT_DIR/script/lib/bundle.sh"
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
 APP_CONTENTS="$APP_BUNDLE/Contents"
@@ -18,8 +17,6 @@ APP_MACOS="$APP_CONTENTS/MacOS"
 APP_RESOURCES="$APP_CONTENTS/Resources"
 APP_BINARY="$APP_MACOS/$APP_NAME"
 INFO_PLIST="$APP_CONTENTS/Info.plist"
-CLANG_CACHE_DIR="/tmp/macbrain-clang-cache"
-SWIFTPM_CACHE_DIR="/tmp/macbrain-swiftpm-cache"
 
 pkill -x "$APP_NAME" >/dev/null 2>&1 || true
 pkill -x "$LEGACY_APP_NAME" >/dev/null 2>&1 || true
@@ -38,26 +35,7 @@ chmod +x "$APP_BINARY"
 cp "$ROOT_DIR/top.svg" "$APP_RESOURCES/top.svg"
 cp "$ROOT_DIR/center.svg" "$APP_RESOURCES/center.svg"
 
-cat >"$INFO_PLIST" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleExecutable</key><string>$APP_NAME</string>
-  <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
-  <key>CFBundleName</key><string>MacBrain</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>LSUIElement</key><true/>
-  <key>LSMinimumSystemVersion</key><string>$MIN_SYSTEM_VERSION</string>
-  <key>NSAppleEventsUsageDescription</key><string>MacBrain uses Automation to sync Apple Notes and Apple Mail locally on this Mac.</string>
-  <key>NSCalendarsFullAccessUsageDescription</key><string>MacBrain reads your Calendar locally to recall work context.</string>
-  <key>NSRemindersFullAccessUsageDescription</key><string>MacBrain reads your Reminders locally to recall work context.</string>
-  <key>NSContactsUsageDescription</key><string>MacBrain reads Contacts locally to identify people in your work context.</string>
-  <key>NSPhotoLibraryUsageDescription</key><string>MacBrain reads Photos metadata locally to recall work context; it does not import original media.</string>
-  <key>NSPrincipalClass</key><string>NSApplication</string>
-</dict>
-</plist>
-PLIST
+write_info_plist "$INFO_PLIST"
 
 # Bind the executable and Info.plist into a single, stable app identity. Prefer
 # a persistent local signing identity when present; retain ad-hoc signing as a

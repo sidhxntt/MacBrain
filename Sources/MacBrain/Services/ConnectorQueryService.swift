@@ -8,7 +8,7 @@ struct ConnectorQueryService: Sendable {
 
     init(
         repository: LocalSourceRepository,
-        now: @escaping @Sendable () -> Date = { .now },
+        now: @escaping @Sendable () -> Date = { PipelineClock.now },
         timeZone: @escaping @Sendable () -> TimeZone = { .current }
     ) {
         self.repository = repository
@@ -23,6 +23,9 @@ struct ConnectorQueryService: Sendable {
         /// The listed documents as cited evidence, `[S1]`… in `text`. Empty
         /// for operations whose answers carry no citation markers.
         var evidence: [RetrievalEvidence] = []
+        /// The sources `text` was read from, whether or not it lists them.
+        /// Empty for a reply that says why nothing was read.
+        var usedSourceIDs: Set<UUID> = []
         /// Set when a typed operation found nothing to answer with: the
         /// question goes to evidence search in this scope instead, and
         /// `text` is not shown.
@@ -56,10 +59,18 @@ struct ConnectorQueryService: Sendable {
             timeZone: timeZone
         )
         var documents = [ConnectorDocument]()
-        if case .result(let result, _) = execution, result.operation != .count {
-            documents = result.documents
+        var usedSourceIDs = Set<UUID>()
+        if case .result(let result, _) = execution {
+            if result.operation != .count { documents = result.documents }
+            // A count, or finding nothing, says something of every source
+            // queried; a listed record only of its own.
+            usedSourceIDs = documents.isEmpty ? result.sourceIDs : Set(documents.map(\.connectorID))
         }
-        return Answer(text: Self.text(for: execution, timeZone: timeZone), documents: documents)
+        return Answer(
+            text: SecretRedactor.redact(Self.text(for: execution, timeZone: timeZone)),
+            documents: documents,
+            usedSourceIDs: usedSourceIDs
+        )
     }
 
     private static func text(for execution: ConnectorQueryExecution, timeZone: TimeZone) -> String {
@@ -73,6 +84,8 @@ struct ConnectorQueryService: Sendable {
             return "\(Self.kindList(requestedKinds)) isn’t connected. Connect it in Sources first."
         case .permissionNeeded(let sourceKinds):
             return "\(Self.kindList(sourceKinds)) needs permission and is not searchable until access is restored."
+        case .paused(let sourceKinds):
+            return "\(Self.kindList(sourceKinds)) is paused. Resume it in Sources to search it."
         case .indexUnavailable(let sourceKinds):
             return "\(Self.kindList(sourceKinds)) is still building its first searchable index. I can answer after that index is verified."
         case .failed(let message):
@@ -155,7 +168,7 @@ struct ConnectorQueryService: Sendable {
                           scope: scope, fallback: fallback, renderer: renderer) { $0.events($1, query: query) }
         case .mail(var query):
             var execution = await repository.mail(
-                from: query.sender, to: query.recipient, in: query.range, order: query.order,
+                from: query.sender, to: query.recipient, direction: query.direction, in: query.range, order: query.order,
                 limit: query.limit, scope: scope, now: now
             )
             if let month = query.monthIfNoSender, let sender = query.sender, Self.isEmpty(execution) {
@@ -163,7 +176,7 @@ struct ConnectorQueryService: Sendable {
                 query.sender = nil
                 query.range = month
                 execution = await repository.mail(
-                    from: nil, to: query.recipient, in: month, order: query.order,
+                    from: nil, to: query.recipient, direction: query.direction, in: month, order: query.order,
                     limit: query.limit, scope: scope, now: now
                 )
                 renderer.notes.append("No email is from anyone called “\(sender)”, so I read it as the month.")
@@ -241,12 +254,21 @@ struct ConnectorQueryService: Sendable {
                 if let outside = renderer.outsideCoverage(range, coverage: coverage, kind: kind) {
                     // Keep how a word was read ("… so I read it as the
                     // month."): the period it names is what is outside.
-                    return Answer(text: (renderer.notes + [outside]).joined(separator: "\n\n"), documents: [])
+                    return Answer(
+                        text: (renderer.notes + [outside]).joined(separator: "\n\n"),
+                        documents: [],
+                        usedSourceIDs: result.sourceIDs
+                    )
                 }
             }
             renderer.notes += renderer.coverageNotes(range, coverage: coverage, kind: kind)
             let rendered = render(renderer, result)
-            return Answer(text: rendered.text, documents: rendered.documents, evidence: rendered.evidence)
+            return Answer(
+                text: SecretRedactor.redact(rendered.text),
+                documents: rendered.documents,
+                evidence: rendered.evidence,
+                usedSourceIDs: result.sourceIDs
+            )
         case .notConnected(let kinds):
             // A noun ("meetings") is not a request for that connector: when
             // it is not connected, search what is.
@@ -256,6 +278,8 @@ struct ConnectorQueryService: Sendable {
                 : "\(Self.kindList(kinds)) isn’t connected. Connect it in Sources first."
         case .permissionNeeded(let kinds):
             status = "\(Self.kindList(kinds)) needs permission and is not searchable until access is restored."
+        case .paused(let kinds):
+            status = "\(Self.kindList(kinds)) is paused. Resume it in Sources to search it."
         case .indexUnavailable(let kinds):
             status = "\(Self.kindList(kinds)) is still building its first searchable index. I can answer after that index is verified."
         case .failed(let message):

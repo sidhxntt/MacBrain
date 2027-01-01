@@ -1,5 +1,11 @@
 import SwiftUI
 
+extension EnvironmentValues {
+    /// Draws surfaces as on systems before Liquid Glass, which cannot be
+    /// drawn into an offscreen picture.
+    @Entry var usesPlainSurfaces = false
+}
+
 extension View {
     func adaptiveGlass<S: Shape>(
         role: AdaptiveGlassRole,
@@ -11,12 +17,13 @@ extension View {
 
 private struct AdaptiveGlassModifier<S: Shape>: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.usesPlainSurfaces) private var usesPlainSurfaces
     let role: AdaptiveGlassRole
     let shape: S
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
+        if #available(macOS 26.0, *), !usesPlainSurfaces {
             nativeGlass(content)
         } else {
             fallbackGlass(content)
@@ -46,20 +53,19 @@ private struct AdaptiveGlassModifier<S: Shape>: ViewModifier {
     private func fallbackGlass(_ content: Content) -> some View {
         content
             .background {
+                // Behind the content: the action's tint is opaque.
                 shape.fill(fallbackBackgroundStyle)
-            }
-            .overlay {
-                shape.fill(fallbackTint.opacity(role.fallbackTintOpacity))
+                    .overlay { shape.fill(fallbackTint.opacity(role.fallbackTintOpacity)) }
             }
             .overlay {
                 if role == .shell {
                     shape
-                        .stroke(.white.opacity(role.outlineOpacity), lineWidth: 1)
+                        .stroke(Color.primary.opacity(role.outlineOpacity), lineWidth: 1)
                         .mask(alignment: .leading) {
                             Rectangle().padding(.trailing, 1)
                         }
                 } else {
-                    shape.stroke(.white.opacity(role.outlineOpacity), lineWidth: 1)
+                    shape.stroke(Color.primary.opacity(role.outlineOpacity), lineWidth: 1)
                 }
             }
             .shadow(
@@ -71,7 +77,7 @@ private struct AdaptiveGlassModifier<S: Shape>: ViewModifier {
 
     private var fallbackBackgroundStyle: AnyShapeStyle {
         if reduceTransparency {
-            AnyShapeStyle(Color.black.opacity(0.88))
+            AnyShapeStyle(Color(nsColor: .windowBackgroundColor))
         } else {
             AnyShapeStyle(fallbackMaterial)
         }

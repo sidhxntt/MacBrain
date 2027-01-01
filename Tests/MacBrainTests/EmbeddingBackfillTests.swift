@@ -9,7 +9,7 @@ import Testing
 struct EmbeddingBackfillTests {
     private static let model = "test-embed"
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func largeJobIsEmbeddedInBatchesOfThirtyTwo() async throws {
         let fixture = try EmbeddingFixture()
         let sourceID = try await fixture.seedSource(chunkCount: 100)
@@ -32,7 +32,7 @@ struct EmbeddingBackfillTests {
         #expect(jobs.allSatisfy { $0.state == .completed })
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func runnerCrashIsRetriedWithExponentialBackoff() async throws {
         let fixture = try EmbeddingFixture()
         let sourceID = try await fixture.seedSource(chunkCount: 40)
@@ -63,7 +63,7 @@ struct EmbeddingBackfillTests {
         #expect(job.attempts == 3)
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func exhaustedAttemptsFailTheJobKeepProgressAndTheNextLaunchFinishesIt() async throws {
         let fixture = try EmbeddingFixture()
         let sourceID = try await fixture.seedSource(chunkCount: 70)
@@ -103,7 +103,7 @@ struct EmbeddingBackfillTests {
         #expect(try await fixture.embeddingJobs(sourceID).map(\.state) == [.completed])
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func failedSourceIsRetriedInTheSameProcessOnceItsCooldownEnds() async throws {
         let fixture = try EmbeddingFixture()
         let sourceID = try await fixture.seedSource(chunkCount: 10)
@@ -137,7 +137,7 @@ struct EmbeddingBackfillTests {
         #expect(try await fixture.embeddingJobs(sourceID).map(\.state) == [.completed])
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func resyncThatReplacesChunksIsReembeddedByTheBackfill() async throws {
         let fixture = try EmbeddingFixture()
         let sourceID = try await fixture.seedSource(chunkCount: 5)
@@ -163,7 +163,7 @@ struct EmbeddingBackfillTests {
         #expect(try await fixture.embeddingJobs(sourceID).allSatisfy { $0.state == .completed })
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func vectorsWithAStaleIndexIdentifierAreReembedded() async throws {
         let fixture = try EmbeddingFixture()
         let sourceID = try await fixture.seedSource(chunkCount: 6)
@@ -180,7 +180,7 @@ struct EmbeddingBackfillTests {
         #expect(try await fixture.coverage(sourceID, model: "old-embed")?.embeddedChunkCount == 0)
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func concurrentPassesForSeveralSourcesShareOneSerialDrain() async throws {
         let fixture = try EmbeddingFixture()
         var sourceIDs: [UUID] = []
@@ -209,7 +209,7 @@ struct EmbeddingBackfillTests {
         }
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func onePoisonChunkCostsOnlyItselfAndTheJobCompletes() async throws {
         let fixture = try EmbeddingFixture()
         let poisonedSourceID = try await fixture.seedSource(chunkCount: 80, poisonedChunkIndexes: [17])
@@ -248,7 +248,7 @@ struct EmbeddingBackfillTests {
         #expect(try await fixture.embeddingJobs(poisonedSourceID).count == 1)
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func twoPoisonChunksDoNotStarveASourceQueuedLater() async throws {
         let fixture = try EmbeddingFixture()
         let poisonedSourceID = try await fixture.seedSource(chunkCount: 80, poisonedChunkIndexes: [3, 41])
@@ -292,7 +292,7 @@ struct EmbeddingBackfillTests {
         #expect(await provider.log.requests(containing: EmbeddingFixture.poisonMarker).count == poisonRequestCount)
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func chunkSetAsideIsRetriedOnlyAfterItsRetryTimeWhichDoubles() async throws {
         let fixture = try EmbeddingFixture()
         let sourceID = try await fixture.seedSource(chunkCount: 5, poisonedChunkIndexes: [2])
@@ -341,7 +341,7 @@ struct EmbeddingBackfillTests {
         #expect(try await fixture.embeddingJobs(sourceID).allSatisfy { $0.state == .completed })
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func chunkSetAsideIsClearedWhenItsDocumentChangesOrTheIdentifierChanges() async throws {
         let fixture = try EmbeddingFixture()
         let sourceID = try await fixture.seedSource(chunkCount: 4, poisonedChunkIndexes: [1])
@@ -367,7 +367,7 @@ struct EmbeddingBackfillTests {
         #expect(try await fixture.coverage(sourceID) == EmbeddingCoverage(embeddedChunkCount: 4, liveChunkCount: 4))
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func modelThatFailsEveryInputStopsThePassAndBlamesNoChunk() async throws {
         let fixture = try EmbeddingFixture()
         let sourceID = try await fixture.seedSource(chunkCount: 40)
@@ -403,7 +403,7 @@ struct EmbeddingBackfillTests {
         #expect(try await fixture.coverage(secondSourceID)?.missingChunkCount == 0)
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func runOfChunksSetAsideEndsThatJobButNotThePass() async throws {
         let fixture = try EmbeddingFixture()
         let rejectedSourceID = try await fixture.seedSource(chunkCount: 6, textTag: "REJECTED-SOURCE")
@@ -429,7 +429,7 @@ struct EmbeddingBackfillTests {
         #expect(try await fixture.coverage(healthySourceID) == EmbeddingCoverage(embeddedChunkCount: 5, liveChunkCount: 5))
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func batchThatTimesOutIsSplitAndLaterBatchesStaySmaller() async throws {
         let fixture = try EmbeddingFixture()
         let sourceID = try await fixture.seedSource(chunkCount: 100)
@@ -462,7 +462,7 @@ struct EmbeddingBackfillTests {
         #expect(try await fixture.coverage(nextSourceID)?.missingChunkCount == 0)
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func chunkThatTimesOutAloneIsSetAsideAndTheRestEmbedAtFullSize() async throws {
         let fixture = try EmbeddingFixture()
         let sourceID = try await fixture.seedSource(chunkCount: 40, poisonedChunkIndexes: [7])
@@ -496,7 +496,7 @@ struct EmbeddingBackfillTests {
         #expect(try await fixture.coverage(nextSourceID)?.missingChunkCount == 0)
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func ollamaThatHangsStopsThePassAndBlamesNoChunk() async throws {
         let fixture = try EmbeddingFixture()
         let sourceID = try await fixture.seedSource(chunkCount: 40)
@@ -533,7 +533,7 @@ struct EmbeddingBackfillTests {
         #expect(try await fixture.coverage(secondSourceID)?.missingChunkCount == 0)
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func longJobStepsAsideSoALaterSmallJobCompletesFirst() async throws {
         let fixture = try EmbeddingFixture()
         let largeSourceID = try await fixture.seedSource(chunkCount: 200, textTag: "LARGE")
@@ -571,7 +571,7 @@ struct EmbeddingBackfillTests {
         #expect(allJobs.allSatisfy { $0.state == .completed })
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func sourceThatFailedRunsAfterSourcesThatHaveNotBeenTried() async throws {
         let fixture = try EmbeddingFixture()
         let failedSourceID = try await fixture.seedSource(chunkCount: 5, textTag: "FAILED-FIRST")
@@ -600,7 +600,7 @@ struct EmbeddingBackfillTests {
         #expect(order == ["SYNCED-LATER", "BACKFILLED-LATER", "FAILED-FIRST"])
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func graphJobInterruptedByQuitReturnsToPendingAndResumes() async throws {
         let fixture = try EmbeddingFixture()
         let sourceID = try await fixture.seedSource(chunkCount: 2)
@@ -636,7 +636,7 @@ struct EmbeddingBackfillTests {
         #expect(try await graphJobs().map(\.state) == [.completed])
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func missingModelFailsWithoutRetriesAndStopsThePass() async throws {
         let fixture = try EmbeddingFixture()
         let firstSourceID = try await fixture.seedSource(chunkCount: 3)
@@ -660,7 +660,7 @@ struct EmbeddingBackfillTests {
         #expect(states.sorted { $0.rawValue < $1.rawValue } == [.failed, .pending])
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func cancellationLeavesTheJobOpenInsteadOfFailingIt() async throws {
         let fixture = try EmbeddingFixture()
         let sourceID = try await fixture.seedSource(chunkCount: 40)
@@ -684,7 +684,7 @@ struct EmbeddingBackfillTests {
         #expect(try await fixture.coverage(sourceID)?.missingChunkCount == 0)
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func chunkRemovedWhileItsBatchWasEmbeddingIsSkippedNotFailed() async throws {
         let fixture = try EmbeddingFixture()
         let sourceID = try await fixture.seedSource(chunkCount: 4)
@@ -712,7 +712,7 @@ struct EmbeddingBackfillTests {
 /// every path that commits a generation is followed by an indexing pass.
 struct EmbeddingCoverageWiringTests {
     @MainActor
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func sourceHealthReportsEmbeddingCoverageCounts() async throws {
         let fixture = try await StoreFixture()
         let record = try await fixture.coordinator.create(kind: .appleNotes, displayName: "Notes", configuration: .init())
@@ -732,7 +732,7 @@ struct EmbeddingCoverageWiringTests {
     }
 
     @MainActor
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func launchBackfillsChunksThatEarlierRunsLeftWithoutVectors() async throws {
         let fixture = try await StoreFixture()
         let record = try await fixture.coordinator.create(kind: .appleNotes, displayName: "Notes", configuration: .init())
@@ -755,7 +755,7 @@ struct EmbeddingCoverageWiringTests {
     }
 
     @MainActor
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func manualSyncIsFollowedByAnIndexingPass() async throws {
         let fixture = try await StoreFixture()
         let record = try await fixture.coordinator.create(kind: .appleNotes, displayName: "Notes", configuration: .init())
@@ -773,7 +773,7 @@ struct EmbeddingCoverageWiringTests {
     }
 
     @MainActor
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func scheduledRefreshIsFollowedByAnIndexingPass() async throws {
         let fixture = try await StoreFixture()
         let record = try await fixture.coordinator.create(kind: .appleNotes, displayName: "Notes", configuration: .init())
@@ -789,7 +789,7 @@ struct EmbeddingCoverageWiringTests {
     }
 
     @MainActor
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func endOfAFailureCooldownStartsARetryPassWithNoSyncEvent() async throws {
         // The job coordinator's clock is the real one plus every wait the
         // store has been asked to sit out, so a wait of 240 seconds takes none.
@@ -836,7 +836,7 @@ struct EmbeddingCoverageWiringTests {
     /// pass must not queue up counts for its end, and showing progress must
     /// not count at all.
     @MainActor
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func refreshCyclesAndProgressDuringALongPassAddNoCoverageCounts() async throws {
         let gate = RequestGate()
         let provider = ScriptedEmbeddingProvider { call, _ in await gate.wait(forRequest: call) }
@@ -861,9 +861,9 @@ struct EmbeddingCoverageWiringTests {
         // Progress moves on the job coordinator's counters, with no count.
         await gate.open(request: 1)
         try await gate.waitUntilRequestArrives(2)
-        while store.indexHealthBySourceID[record.id]?.embeddingCoverage
-            != EmbeddingCoverage(embeddedChunkCount: 32, liveChunkCount: 40) {
-            try await Task.sleep(for: .milliseconds(5))
+        try await eventually("the progress of the first batch") {
+            store.indexHealthBySourceID[record.id]?.embeddingCoverage
+                == EmbeddingCoverage(embeddedChunkCount: 32, liveChunkCount: 40)
         }
         try await Task.sleep(for: .milliseconds(100))
         #expect(await fixture.database.embeddingCoverageQueryCount == countsBeforeProgress)
@@ -878,7 +878,7 @@ struct EmbeddingCoverageWiringTests {
     }
 
     @MainActor
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func embeddingProgressUpdatesDuringAPassWithoutHoldingTheSyncState() async throws {
         let gate = RequestGate()
         let provider = ScriptedEmbeddingProvider { call, _ in await gate.wait(forRequest: call) }
@@ -893,10 +893,10 @@ struct EmbeddingCoverageWiringTests {
         // The first embed request is held. The sync itself is over: the source
         // is ready, can be synced again, and embedding shows as its own state.
         try await gate.waitUntilRequestArrives(1)
-        while store.isSyncing(record) || store.records.first?.status != .ready
-            || store.indexHealthBySourceID[record.id]?.embeddingCoverage
-                != EmbeddingCoverage(embeddedChunkCount: 0, liveChunkCount: 40) {
-            try await Task.sleep(for: .milliseconds(5))
+        try await eventually("the finished sync, with nothing embedded yet") {
+            !store.isSyncing(record) && store.records.first?.status == .ready
+                && store.indexHealthBySourceID[record.id]?.embeddingCoverage
+                    == EmbeddingCoverage(embeddedChunkCount: 0, liveChunkCount: 40)
         }
         #expect(store.records.first?.status == .ready)
         #expect(store.isBuildingSemanticIndex)
@@ -905,9 +905,9 @@ struct EmbeddingCoverageWiringTests {
         // store from here, so only the progress updates can move the counts.
         await gate.open(request: 1)
         try await gate.waitUntilRequestArrives(2)
-        while store.indexHealthBySourceID[record.id]?.embeddingCoverage
-            != EmbeddingCoverage(embeddedChunkCount: 32, liveChunkCount: 40) {
-            try await Task.sleep(for: .milliseconds(5))
+        try await eventually("the progress of the first batch") {
+            store.indexHealthBySourceID[record.id]?.embeddingCoverage
+                == EmbeddingCoverage(embeddedChunkCount: 32, liveChunkCount: 40)
         }
         #expect(store.isBuildingSemanticIndex)
         #expect(!store.isSyncing(record))
@@ -936,7 +936,7 @@ struct EmbeddingIndexMigrationTests {
         #expect(output.contains("documents_deleted_index"))
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func populatedVersionThirteenDatabaseUpgradesInPlace() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("macbrain-embedding-upgrade-\(UUID().uuidString)", isDirectory: true)
@@ -1087,7 +1087,7 @@ struct EmbeddingIndexMigrationTests {
 }
 
 struct IndexDiagnosticsScriptTests {
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func diagnosticsPrintCountsAndNeverContent() async throws {
         let fixture = try EmbeddingFixture()
         let embeddedSourceID = try await fixture.seedSource(chunkCount: 5)
@@ -1135,7 +1135,7 @@ struct IndexDiagnosticsScriptTests {
     /// The app is not running: there is no write-ahead log. The script must
     /// read the one file as it is, without creating anything beside it or
     /// anywhere else, even when it could.
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.hangGuard)
     func diagnosticsReadADatabaseAtRestWithoutCreatingOrCopyingAnything() async throws {
         let fixture = try EmbeddingFixture()
         let sourceID = try await fixture.seedSource(chunkCount: 6, poisonedChunkIndexes: [4])
@@ -1441,11 +1441,8 @@ private actor RequestGate {
         await withCheckedContinuation { waiters[request, default: []].append($0) }
     }
 
-    /// Polls, so a request that never comes ends at the test's time limit.
     nonisolated func waitUntilRequestArrives(_ request: Int) async throws {
-        while await !hasArrived(request) {
-            try await Task.sleep(for: .milliseconds(5))
-        }
+        try await eventually("embed request \(request)") { await hasArrived(request) }
     }
 
     private func hasArrived(_ request: Int) -> Bool {

@@ -56,7 +56,8 @@ final class RetrievalTraceTests: XCTestCase {
         let trace = try XCTUnwrap(traces.last)
         XCTAssertEqual(trace.terminal, "citation-fallback")
         XCTAssertEqual(trace.answer, response)
-        XCTAssertTrue(response.hasPrefix("Here is the matching local evidence:"))
+        XCTAssertTrue(response.hasPrefix(StreamingChatResponder.evidenceFallbackOpening))
+        XCTAssertFalse(response.contains("2041-01-17"), "The reply lists records to open, not their text.")
         XCTAssertEqual(trace.citations.map(\.citationID), ["S1"])
     }
 

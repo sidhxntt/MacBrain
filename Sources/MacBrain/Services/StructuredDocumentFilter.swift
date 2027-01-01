@@ -32,12 +32,18 @@ enum StructuredRefinement: Equatable, Sendable {
     /// `StructuredNameMatcher` against `keys` and, whole tokens only, the
     /// title when `titleTokens` is set. Only the best-matching tier is kept.
     case names(query: String, keys: [String], titleTokens: Bool)
+    /// Documents whose title holds every one of `words`, folded as
+    /// `EvidencePresentation.matchKey` folds them ("flights", "Flight").
+    case titleHolds(words: String)
     /// Leaves out a reminder whose `due` is a local midnight (a reminder with
     /// a date and no time) on or after `startOfToday`: due today is not
     /// overdue yet.
     case notDateOnlyFrom(startOfToday: Date, timeZone: TimeZone)
     /// Conversations in which the user wrote (`senders` includes "Me").
     case writtenByMe
+    /// Mail inside the Sent mailbox (`.sent`) or outside it (`.received`),
+    /// by the `mailboxKind` the Mail connector stores.
+    case mailDirection(MailDirection)
 }
 
 /// The conditions, order and limit of one typed operation.
@@ -100,6 +106,9 @@ struct StructuredDocumentFilter: Equatable, Sendable {
                         exactOnlyFields: titleTokens ? [document.title] : []
                     )
                 }
+            case .titleHolds(let words):
+                let asked = HybridEvidenceRetriever.wordKeys(of: words)
+                documents = documents.filter { asked.isSubset(of: HybridEvidenceRetriever.wordKeys(of: $0.title)) }
             case let .notDateOnlyFrom(startOfToday, timeZone):
                 var calendar = Calendar(identifier: .gregorian)
                 calendar.timeZone = timeZone
@@ -112,6 +121,11 @@ struct StructuredDocumentFilter: Equatable, Sendable {
                     (document.metadata["senders"] ?? "")
                         .split(separator: ",")
                         .contains { $0.trimmingCharacters(in: .whitespaces) == "Me" }
+                }
+            case .mailDirection(let direction):
+                guard direction != .any else { continue }
+                documents = documents.filter { document in
+                    (document.metadata["mailboxKind"] == "sent") == (direction == .sent)
                 }
             }
         }

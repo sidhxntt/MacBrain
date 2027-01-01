@@ -98,7 +98,7 @@ enum ResponseCachePolicy {
     }
 
     /// Whether an answer may be kept for replay. Only a complete model answer
-    /// is: never one that ended in a fallback (the raw evidence shown in
+    /// is: never one that ended in a fallback (the closest sources listed in
     /// place of an uncited answer), a "not found" reply, an answer the model
     /// was cut off in, or a transient failure message. An answer that ended
     /// in an error never reaches this check: the stream threw.
@@ -170,6 +170,7 @@ enum ResponseCachePolicy {
     private static let unreusableMarkers: [String] = ([
         // Ollama or the model unavailable.
         StreamingChatResponder.providerUnavailableMessage,
+        AnswerFallback.modelUnavailableSentence,
         // Nothing found: a scoped search with no evidence, the model's
         // "not found" reply, no sources at all.
         // Also while meaning-based search is still being prepared: neither
@@ -184,11 +185,11 @@ enum ResponseCachePolicy {
         StreamingChatResponder.personalQuestionNotFoundMessage,
         NotFoundSentinel.replyOpening,
         LocalKnowledgeResponder.noSourcesMessage,
-        // The raw evidence shown in place of a model answer.
+        // The closest sources given in place of a model answer, and the
+        // excerpts earlier versions printed.
         StreamingChatResponder.evidenceFallbackOpening,
-        LocalKnowledgeResponder.evidenceOpening,
         // An answer the model stopped at its length limit.
         StreamingChatResponder.cutAnswerNote,
-    ] + PrivacyPromptPolicy.refusals // Refusals, answered before the cache is consulted.
+    ] + AnswerFallback.legacyExcerptOpenings + PrivacyPromptPolicy.refusals // Refusals, answered before the cache is consulted.
     ).map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
 }

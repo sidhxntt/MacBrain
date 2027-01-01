@@ -92,6 +92,16 @@ extension RetrievalEvidence {
         }.first
     }
 
+    /// Whether the record's own date is in `interval`; an event that lasts
+    /// (a three-night stay) is dated on every day it covers.
+    func isDated(in interval: DateInterval) -> Bool {
+        guard let date = documentDate else { return false }
+        if date >= interval.start, date < interval.end { return true }
+        guard sourceType == SourceConnectorKind.calendar.rawValue, date < interval.start,
+              let end = metadata["end"].flatMap(ConnectorMetadataDate.instant) else { return false }
+        return end > interval.start
+    }
+
     /// Whether the record's date is only an edit time (`editDatedKinds`).
     var isEditDated: Bool {
         SourceConnectorKind(rawValue: sourceType).map(Self.editDatedKinds.contains) ?? false

@@ -81,6 +81,8 @@ final class IntentChatURLProtocol: URLProtocol, @unchecked Sendable {
             self.client?.urlProtocol(self, didLoad: payload)
             self.client?.urlProtocolDidFinishLoading(self)
         }
+        // A reply that never comes.
+        if reply.delay == .infinity { return }
         if reply.delay > 0 {
             DispatchQueue.global().asyncAfter(deadline: .now() + reply.delay, execute: finish)
         } else {
@@ -254,30 +256,45 @@ struct QuestionIntentGateTests {
 
     // MARK: Fallback
 
-    @Test("A classifier that times out gives no label, and the rule gate decides")
+    /// The model never replies and the test moves the clock, so an answer
+    /// that comes at all came at the timeout. The timeout is longer than the
+    /// test may run: neither the wall clock nor the request's own time limit
+    /// can end the wait in its place.
+    @Test("A classifier that times out gives no label, and the rule gate decides", .timeLimit(.minutes(2)))
     func timeoutFallsBackToTheRules() async throws {
-        // The reply would come long after the timeout; the bounds below
-        // leave room for a machine busy with the whole suite.
-        let (client, _) = IntentChatURLProtocol.client(replying: .init(content: "GENERAL", delay: 12))
-        let classifier = OllamaQuestionIntentClassifier(client: client, timeout: .milliseconds(150))
-        let started = ContinuousClock.now
-        let label = await classifier.classify(QuestionIntentInput(question: "What is Kubernetes?"), model: "qwen3:8b")
-        #expect(label == nil)
-        #expect(started.duration(to: .now) < .seconds(6))
+        let (client, _) = IntentChatURLProtocol.client(replying: .init(content: "GENERAL", delay: .infinity))
+        let clock = ManualSyncClock()
+        let timeout = Duration.seconds(600)
+        let classifier = OllamaQuestionIntentClassifier(client: client, timeout: timeout, clock: clock)
+        /// Lets the timeout of the `count`th request pass once it is waiting.
+        func passTimeout(ofRequest count: Int) async {
+            await clock.waitForSleepCount(count)
+            clock.advance(by: timeout)
+        }
+
+        async let label = classifier.classify(QuestionIntentInput(question: "What is Kubernetes?"), model: "qwen3:8b")
+        await passTimeout(ofRequest: 1)
+        #expect(await label == nil)
 
         let fixture = try await HybridRetrievalFixture(notes: Self.corpus, intentClassifier: classifier)
         defer { fixture.removeTemporaryFiles() }
         // The rules read the note (a "GENERAL" that came in time would not).
-        var history = [ChatMessage]()
         let grounding = AnswerGroundingRecorder()
-        try await fixture.ask("When is the Zephyr budget due?", history: &history, grounding: grounding)
+        async let personal = {
+            var history = [ChatMessage]()
+            return try await fixture.ask("When is the Zephyr budget due?", history: &history, grounding: grounding)
+        }()
+        await passTimeout(ofRequest: 2)
+        _ = try await personal
         #expect(grounding.isProvisional, "decided without a label: not stored for replay")
         let gate = try #require(fixture.traces.last?.gate)
         #expect(fixture.lastPromptText.contains("PRIV-ZEPHYR"))
         #expect(gate.intent == .unavailable && gate.intentDecision == .fallback)
-        #expect((gate.intentLatencyMs ?? .max) < 6_000)
+        #expect(gate.intentLatencyMs != nil)
         // And keep a general question general.
-        let answer = try await fixture.ask("What is Kubernetes?")
+        async let general = fixture.ask("What is Kubernetes?")
+        await passTimeout(ofRequest: 3)
+        let answer = try await general
         #expect(answer == "A general answer.")
         #expect(!fixture.lastPromptText.contains("PRIVATE-LEAK"))
     }

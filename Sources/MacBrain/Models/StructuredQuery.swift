@@ -106,13 +106,27 @@ enum StructuredPresentation: Equatable, Sendable {
 struct EventQuery: Equatable, Sendable {
     var range: StructuredDateFilter?
     var attendee: String?
+    /// Words the event's title must hold ("flights"), compared as search
+    /// compares them (`EvidencePresentation.matchKey`).
+    var topic: String?
     var order: StructuredOrder = .oldestFirst
     var limit: Int = StructuredQueryLimits.defaultItems
     var presentation: StructuredPresentation = .list
 }
 
+/// Which way the mail a question is about went.
+enum MailDirection: Equatable, Sendable {
+    /// Not said: mail the user received and mail they sent.
+    case any
+    /// "how many emails did I get": everything outside the Sent mailbox.
+    case received
+    /// "emails I sent": the Sent mailbox.
+    case sent
+}
+
 /// Named arguments of `LocalSourceRepository.mail(from:to:in:…)`.
 struct MailQuery: Equatable, Sendable {
+    var direction: MailDirection = .any
     var sender: String?
     var recipient: String?
     var range: StructuredDateFilter?
@@ -212,6 +226,10 @@ struct MailItem: Equatable, Sendable {
         guard let name = document.metadata["senderName"]?.nonEmpty, name != address else { return address }
         return address.map { "\(name) <\($0)>" } ?? name
     }
+    /// The sender's name, or the address when no name is stored.
+    var senderDisplayName: String? {
+        document.metadata["senderName"]?.nonEmpty ?? document.metadata["sender"]?.nonEmpty
+    }
     var recipients: String? { document.metadata["recipients"]?.nonEmpty }
     var sent: Date? { ConnectorMetadataDate.instant(document.metadata["sentDate"]) }
 }
@@ -285,6 +303,8 @@ struct StructuredQueryResult<Item: Equatable & Sendable>: Equatable, Sendable {
     /// How many matches hold each value of the filter's `breakdownKey`
     /// (Photos: "Photo" → 10, "Video" → 2). Empty without one.
     var breakdown: [String: Int] = [:]
+    /// The sources that were queried.
+    var sourceIDs: Set<UUID> = []
 }
 
 /// The outcome of a typed operation, with the same source states as
@@ -293,6 +313,7 @@ enum StructuredQueryExecution<Item: Equatable & Sendable>: Equatable, Sendable {
     case result(StructuredQueryResult<Item>, sourceKinds: Set<SourceConnectorKind>)
     case notConnected(requestedKinds: Set<SourceConnectorKind>)
     case permissionNeeded(sourceKinds: Set<SourceConnectorKind>)
+    case paused(sourceKinds: Set<SourceConnectorKind>)
     case indexUnavailable(sourceKinds: Set<SourceConnectorKind>)
     case failed(String)
 }

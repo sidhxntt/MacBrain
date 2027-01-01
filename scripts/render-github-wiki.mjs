@@ -17,6 +17,7 @@ const pages = [
   ["wiki/implementation-guide.md", "Engineering-Implementation-Guide.md"],
   ["wiki/connectors-and-indexing.md", "Connectors-and-Indexing.md"],
   ["wiki/retrieval-citations-memory.md", "Retrieval-Citations-and-Memory.md"],
+  ["wiki/answer-quality.md", "Answer-Quality.md"],
   ["wiki/engineering-challenges.md", "Engineering-Challenges.md"],
   ["wiki/roadmap.md", "Roadmap-and-Delivery-Status.md"],
   ["wiki/privacy-and-permissions.md", "Privacy-and-Permissions.md"],

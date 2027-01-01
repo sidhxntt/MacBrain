@@ -293,18 +293,18 @@ struct DatedCountAnswerTests {
         let operation = try #require(structured("How many photos did I take on 3 December 2026?"))
         let answer = await fixture.service.answer(for: operation, scope: nil)
         #expect(answer.fallbackScope == nil)
-        #expect(answer.text.hasPrefix("You have 3 items (2 photos, 1 video) taken on Thu 3 Dec:"), "\(answer.text)")
+        #expect(answer.text.hasPrefix("You have 3 items (2 photos, 1 video) taken on Thursday 3 December:"), "\(answer.text)")
         #expect(answer.documents.count == 3)
 
         let videos = await fixture.service.answer(
             for: .photos(PhotoQuery(range: operation.range, mediaType: "Video", presentation: .count)), scope: nil
         )
-        #expect(videos.text.hasPrefix("You have 1 video taken on Thu 3 Dec:"), "\(videos.text)")
+        #expect(videos.text.hasPrefix("You have 1 video taken on Thursday 3 December:"), "\(videos.text)")
 
         let onlyPhotos = await fixture.service.answer(
             for: try #require(structured("How many photos did I take on 2 December 2026?")), scope: nil
         )
-        #expect(onlyPhotos.text.hasPrefix("You have 1 photo taken on Wed 2 Dec:"), "\(onlyPhotos.text)")
+        #expect(onlyPhotos.text.hasPrefix("You have 1 photo taken on Wednesday 2 December:"), "\(onlyPhotos.text)")
     }
 
     @Test("The split by type adds up to the total when some items have no type", arguments: [false, true])
@@ -323,13 +323,13 @@ struct DatedCountAnswerTests {
             for: try #require(structured("How many photos did I take on 3 December 2026?")), scope: nil
         )
         #expect(
-            mixed.text.hasPrefix("You have 4 items (2 photos, 1 item of unknown type, 1 video) taken on Thu 3 Dec:"),
+            mixed.text.hasPrefix("You have 4 items (2 photos, 1 item of unknown type, 1 video) taken on Thursday 3 December:"),
             "\(mixed.text)"
         )
         let untypedOnly = await fixture.service.answer(
             for: try #require(structured("How many photos did I take on 2 December 2026?")), scope: nil
         )
-        #expect(untypedOnly.text.hasPrefix("You have 2 photos taken on Wed 2 Dec:"), "\(untypedOnly.text)")
+        #expect(untypedOnly.text.hasPrefix("You have 2 photos taken on Wednesday 2 December:"), "\(untypedOnly.text)")
     }
 
     @Test("Messages on a day count messages, not conversation days", arguments: [false, true])
@@ -344,12 +344,12 @@ struct DatedCountAnswerTests {
         let answer = await fixture.service.answer(
             for: try #require(structured("How many messages were exchanged on 3 December 2026?")), scope: nil
         )
-        #expect(answer.text.hasPrefix("I found 7 messages in 2 conversations on Thu 3 Dec:"), "\(answer.text)")
+        #expect(answer.text.hasPrefix("I found 7 messages in 2 conversations on Thursday 3 December:"), "\(answer.text)")
 
         let days = await fixture.service.answer(
             for: try #require(structured("How many message conversations did I have on 3 December 2026?")), scope: nil
         )
-        #expect(days.text.hasPrefix("I found 2 conversations (7 messages) on Thu 3 Dec"), "\(days.text)")
+        #expect(days.text.hasPrefix("I found 2 conversations (7 messages) on Thursday 3 December"), "\(days.text)")
     }
 
     @Test("Messages from a sender, by name or by a formatted number", arguments: [false, true])

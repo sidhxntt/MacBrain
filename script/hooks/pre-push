@@ -1,0 +1,7 @@
+#!/bin/sh
+# MacBrain pre-push hook, installed by `make install-hooks`.
+# Skip it once with `git push --no-verify`; remove it by deleting this file.
+root="$(git rev-parse --show-toplevel)" || exit 1
+# A branch from before the gate existed has nothing to run.
+[ -x "$root/script/gate.sh" ] || exit 0
+exec "$root/script/gate.sh" --fast

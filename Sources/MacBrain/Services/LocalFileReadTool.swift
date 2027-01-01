@@ -28,15 +28,16 @@ struct LocalFileReadTool: Sendable {
         guard let document = matches.first(where: { Self.matches($0, requestedPath: requestedPath) }),
               let record = await repository.record(id: document.connectorID),
               record.kind == .folder || record.kind == .gitRepository,
-              record.status != .needsAuthorization,
+              record.status.allowsUse,
+              !CredentialFiles.isCredentialPath(document.metadata["path"] ?? document.externalID),
               let content = try? readCurrentContent(of: document, in: record)
         else {
             return nil
         }
 
         let displayPath = document.metadata["relativePath"] ?? URL(fileURLWithPath: document.externalID).lastPathComponent
-        let visibleContent = String(content.prefix(Self.maximumResponseCharacters))
-        let truncationNotice = content.count > visibleContent.count
+        let (visibleContent, isCut) = Self.visiblePart(of: content, title: document.title)
+        let truncationNotice = isCut
             ? "\n\n_Only the first \(Self.maximumResponseCharacters.formatted()) characters are shown._"
             : ""
         let location = CitationSourceLocation.resolve(
@@ -65,6 +66,24 @@ struct LocalFileReadTool: Sendable {
             document: document
         )
     }
+
+    /// The beginning of a file, its secrets masked, and whether more follows.
+    /// Only a bounded part is searched for secrets, however large the file.
+    /// That part ends at a line break or a space where it can, so that no
+    /// secret is cut into something that no longer reads as one.
+    static func visiblePart(of content: String, title: String = "") -> (text: String, isCut: Bool) {
+        let head = content.prefix(maximumResponseCharacters + maskingMargin)
+        guard head.endIndex < content.endIndex else {
+            let masked = SecretRedactor.redact(content, recordTitle: title)
+            let visible = String(masked.prefix(maximumResponseCharacters))
+            return (visible, visible.utf8.count < masked.utf8.count)
+        }
+        let margin = head.suffix(maskingMargin)
+        let end = margin.lastIndex(where: \.isNewline) ?? margin.lastIndex(where: \.isWhitespace) ?? head.endIndex
+        return (String(SecretRedactor.redact(String(head[..<end]), recordTitle: title).prefix(maximumResponseCharacters)), true)
+    }
+
+    private static let maskingMargin = 4_000
 
     private func readCurrentContent(of document: ConnectorDocument, in record: ConnectorRecord) throws -> String {
         let access = try SecurityScopedLocalAccess(configuration: record.configuration)

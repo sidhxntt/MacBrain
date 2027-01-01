@@ -40,6 +40,22 @@ struct RealDataEvalConfiguration: Sendable {
     /// The intent check in front of the rule gate, as the app installs it;
     /// `nil` runs the rule gate alone.
     var intentClassifier: (any QuestionIntentClassifying)?
+    /// The instant the pipeline treats as now (`MACBRAIN_EVAL_NOW`), so that
+    /// "last Tuesday" means the same day on every run over one snapshot;
+    /// `nil` leaves the system clock.
+    var now: Date?
+    /// Which items are about each question, by question ID
+    /// (`eval/relevance.local.json`); `nil` scores no relevance beyond the
+    /// labels in the questions file.
+    var relevanceFile: URL?
+}
+
+/// The index a run asks its questions of: a migrated, prepared private copy.
+struct EvalPreparedIndex: Sendable {
+    let database: MacBrainDatabase
+    let repository: LocalSourceRepository
+    let databaseURL: URL
+    let preparation: EvalPreparationReport
 }
 
 struct RealDataEvalResult: Sendable {
@@ -60,6 +76,19 @@ struct RealDataEvalRunner {
 
     func run() async throws -> RealDataEvalResult {
         let questions = try loadQuestions()
+        let relevance = try EvalRelevanceLabels.load(configuration.relevanceFile)
+        return try await withPreparedIndex { index in
+            try await PipelineClock.$pinned.withValue(configuration.now) {
+                try await ask(questions, relevance: relevance, of: index)
+            }
+        }
+    }
+
+    /// Copies the data directory, prepares the copy, hands it to `body` and
+    /// removes it. The data directory is only read.
+    func withPreparedIndex<Output: Sendable>(
+        _ body: (EvalPreparedIndex) async throws -> Output
+    ) async throws -> Output {
         try checkDataDirectory()
 
         let cache = preparedCache()
@@ -104,6 +133,22 @@ struct RealDataEvalRunner {
             reusesCache: reusesCache,
             seededFrom: seed?.digest
         )
+        return try await body(EvalPreparedIndex(
+            database: database,
+            repository: repository,
+            databaseURL: databaseURL,
+            preparation: preparation
+        ))
+    }
+
+    private func ask(
+        _ questions: [EvalQuestion],
+        relevance: EvalRelevanceLabels,
+        of index: EvalPreparedIndex
+    ) async throws -> RealDataEvalResult {
+        let repository = index.repository
+        let databaseURL = index.databaseURL
+        let preparation = index.preparation
 
         // Counts and newest or oldest items are read from the copy the
         // questions run on, after preparation, so they hold for this index.
@@ -165,12 +210,17 @@ struct RealDataEvalRunner {
                     factLines = []
                     factLineReadFailures += 1
                 }
-                scores.append(EvalScoring.score(turn.question, outcome: outcome, expectedFactLines: factLines))
+                var score = EvalScoring.score(turn.question, outcome: outcome, expectedFactLines: factLines)
+                score.relevance = EvalRelevanceScore(
+                    label: relevance.label(for: turn.question),
+                    trace: outcome.trace
+                )
+                scores.append(score)
                 historyAfterTurn.append(history + [
                     ChatMessage(role: .user, text: turn.question.question),
                     // The same grounding rule `ChatStore` applies.
                     ChatMessage(role: .assistant, text: outcome.answer)
-                        .groundedAsAnswer(citedChunkIDs: outcome.citedChunkIDs),
+                        .groundedAsAnswer(citedChunkIDs: outcome.citedChunkIDs, usedSourceIDs: outcome.usedSourceIDs),
                 ])
             }
         }
@@ -439,6 +489,7 @@ struct RealDataEvalRunner {
             terminalOverride: timedOut ? "timeout" : nil,
             latency: latency,
             citedChunkIDs: grounding.chunkIDs,
+            usedSourceIDs: grounding.sourceIDs,
             promptBlocks: traces.promptBlocks
         )
     }

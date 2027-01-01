@@ -11,8 +11,8 @@ MacBrain makes that retrieval path explicit:
 1. The user opens the sidebar and may attach temporary context: selected text, the clipboard, the active app, or a repository.
 2. `LocalQueryPlanner` routes the question as a restricted request, a greeting or thanks, a live Mac question, a question about what MacBrain can access, a typed source query (dates, people, status, counts), or a knowledge question. Restricted, live Mac, access and typed answers need no model.
 3. A knowledge question searches only connected, locally committed sources. Keyword (BM25F) and meaning (vector) search run together and are fused.
-4. An intent check labels the question personal or general, and a relevance gate decides which evidence may be used. A personal question with nothing found gets a fixed "not found" reply, not a guess.
-5. Local Ollama streams an answer from a bounded evidence set. A citation support check tests each cited sentence; after one failed retry the app shows the excerpts instead. If the model is not running, the app shows the matching excerpts directly.
+4. An intent check labels the question personal or general, and a relevance gate decides which evidence may be used. A personal question with nothing found gets a fixed "not found" reply, not a guess. A general question gets a plain answer and reads a record only when it points at one, for example by a booking code or a person.
+5. The local model answers from a bounded evidence set. A citation support check tests each cited sentence. An answer that fails is asked for once more; after that only its supported lines are shown, or one sentence and the closest sources to open. If the model is not running, the app says so and names the closest sources.
 6. The conversation stores the question, the answer, and the cited source and chunk identifiers locally.
 
 The product is not a whole-disk scanner, a hosted-chat account, or an autonomous computer-use agent. A future external write action must show a reviewable confirmation; the current product boundary is local read/retrieve and user-directed source opening.
@@ -34,7 +34,7 @@ SwiftUI workspace + AppKit sidebar policy
                  │
  intent check + relevance gate (+ attached context) → streaming local Ollama
                  │
- citation support check → cited answer, excerpts, or not-found reply
+ citation support check → cited answer, closest sources, or not-found reply
 ```
 
 SwiftUI renders the experience; AppKit owns panel and display behavior. SQLite is the durable local record. Connector and retrieval services work off the main actor. Ollama on `127.0.0.1` is the only model provider; there is no cloud fallback. See [Architecture](architecture.md) for the request path and each agent layer with its status.
@@ -46,14 +46,15 @@ SwiftUI renders the experience; AppKit owns panel and display behavior. SQLite i
 - **Evidence**: the chunks the relevance gate accepted for one question.
 - **Citation**: a marker in the answer that must resolve to accepted evidence and open the source.
 - **Typed query**: a read-only operation over connector fields, such as "meetings next week" or "emails from a person".
+- **Close-out**: the last round of work before a release, on whole conversations, safety and presentation (December 2026 to January 2027).
 - **Memory**: a note the user saved on purpose. It can be edited, forgotten, or exported, and it is stored apart from indexed sources.
 
 ## What is real now, and what is still a boundary?
 
-The repository contains a substantial native shell, SQLite persistence, connector lifecycle, hybrid retrieval, an intent check and relevance gate, typed source queries, evidence and citation checks, local Ollama integration, chat streaming, memory controls, and tests. At 53f708c, `make test` ran 594 XCTest tests with 0 failures and 769 Swift Testing tests with one known load-sensitive issue.
+The repository contains a substantial native shell, SQLite persistence, connector lifecycle, hybrid retrieval, an intent check and relevance gate, typed source queries, evidence and citation checks, local Ollama integration, chat streaming, memory controls, and tests. At fcfe901 the suite has 664 XCTest functions and 1,091 Swift Testing tests, and the full run passed.
 
-Answer accuracy is measured on the user's own data with `make eval` (see [Development and verification](development.md)). On 55 silver questions at full scale, the final head (53f708c) answers 47/55 correctly in two runs (43/55 counting only the expected item), with 0 leaks and citations supported 34/34 and 33/34. Independent held-out sets test the relevance gate: v2 and v3 pass, and v1 misses only the generic-"I" target (5/20). The unseen v4 set fails: 19/130 general questions (14.6%) and 8/20 generic-"I" questions used local evidence, against targets of 5% and 2/20. See [the final report](../plans/2026-12-20-answer-accuracy-report.md#final-verification-and-round-5).
+Answer accuracy is measured on the user's own data, as single questions (`make eval`) and as whole conversations (`make eval-conversations`). At fcfe901 52/55 single questions and 127/143 conversation turns are right. In 25 conversations nobody had worked with, **85/135** turns passed (63%; 92, or 68%, after a check by hand). The questions and expected answers were written by Claude from the user's own data, and the user has not reviewed them. [Answer quality](answer-quality.md) has the figures, the sets they were never tuned on, and the mistakes that remain.
 
-Known gaps, each with its status in [Architecture](architecture.md): no reranker, no defence or tests for instructions hidden in indexed content, greetings still load the model, and no CI or release gate (evals are run by hand). Actual macOS permissions, local model availability, browser storage formats, and multi-display behavior still need machine-specific acceptance evidence.
+Known gaps, each with its status in [Architecture](architecture.md): no reranker, some general questions still cite unrelated records, a local model can still be misled by what a record says, and no CI (the release gate and the evals are run by hand). Actual macOS permissions, local model availability, browser storage formats, and multi-display behavior still need machine-specific acceptance evidence.
 
 Email/calendar/reminder writes, any tool or action layer (designed in `docs/todos/agentic-action-layer.md`, not built), continuous screen or clipboard collection, bundled MLX/`llama.cpp` inference, and autonomous coding actions are planned directions, not current guarantees. The [roadmap](roadmap.md) and individual [phase narratives](index.md#how-macbrain-was-built) make those distinctions explicit.

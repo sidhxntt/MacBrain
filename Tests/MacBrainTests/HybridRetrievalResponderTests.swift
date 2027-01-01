@@ -300,7 +300,7 @@ struct HybridRetrievalResponderTests {
         let trace = try #require(fixture.traces.last)
         #expect(trace.plan == .casual)
         #expect(trace.evidence.isEmpty)
-        #expect(!answer.contains("Here is the matching local evidence"))
+        #expect(!answer.contains(StreamingChatResponder.evidenceFallbackOpening))
         #expect(!answer.contains("### Sources"))
     }
 

@@ -28,22 +28,28 @@ final class LexicalFirstRetrievalTests: XCTestCase {
             text: "ORBIT-731 owner: Nila Quill",
             path: "/tmp/orbit-731.md"
         )
+        let embedding = HeldRequest()
+        defer { embedding.release() }
         let provider = LexicalFirstProvider(
             answer: "Nila Quill owns ORBIT-731. [S1]",
-            embeddingBehavior: .nonCooperative
+            embeddingBehavior: .held(embedding)
         )
+        let clock = ManualSyncClock()
         let responder = makeResponder(
             repository: repository,
             provider: provider,
-            retrievalTimeout: .milliseconds(20)
+            retrievalTimeout: .milliseconds(20),
+            clock: clock
         )
-        let startedAt = ContinuousClock.now
 
-        let response = try await collect(responder.stream(to: "Who owns ORBIT-731?")).joined()
+        let answer = Task { try await responder.respond(to: "Who owns ORBIT-731?") }
+        try await embedding.waitUntilHeld()
+        clock.advance(by: .milliseconds(20))
+        let response = try await answer.value
 
         XCTAssertTrue(response.contains("Nila Quill owns ORBIT-731. [S1]"))
         XCTAssertTrue(response.contains("### Sources"))
-        XCTAssertLessThan(startedAt.duration(to: .now), .milliseconds(250))
+        XCTAssertTrue(embedding.isHeld, "The answer must not wait for the embedding request.")
     }
 
     func testPublicKnowledgePromptWithOnlyGenericOverlapRemainsGeneral() async throws {
@@ -66,7 +72,7 @@ final class LexicalFirstRetrievalTests: XCTestCase {
         XCTAssertEqual(provider.embeddingCallCount, 0)
     }
 
-    func testUnavailableModelStillReturnsAcceptedLexicalEvidence() async throws {
+    func testUnavailableModelStillPointsToTheAcceptedSource() async throws {
         let repository = try await verifiedRepository(
             title: "ORBIT-731 launch handoff",
             text: "ORBIT-731 owner: Nila Quill",
@@ -81,8 +87,9 @@ final class LexicalFirstRetrievalTests: XCTestCase {
 
         let response = try await collect(responder.stream(to: "Who owns ORBIT-731?")).joined()
 
-        XCTAssertTrue(response.contains("ORBIT-731 owner: Nila Quill"))
-        XCTAssertTrue(response.contains("### Sources"))
+        XCTAssertTrue(response.hasPrefix(AnswerFallback.modelUnavailableSentence))
+        XCTAssertEqual(ChatCitationCard.parse(from: response).map(\.title), ["ORBIT-731 launch handoff"])
+        XCTAssertFalse(response.contains("Nila Quill"), "The reply lists records to open, not their text.")
         XCTAssertFalse(response.contains("Ollama or the selected model is unavailable"))
         XCTAssertEqual(provider.embeddingCallCount, 0)
         XCTAssertTrue(provider.capturedMessages.isEmpty)
@@ -91,14 +98,16 @@ final class LexicalFirstRetrievalTests: XCTestCase {
     private func makeResponder(
         repository: LocalSourceRepository,
         provider: LexicalFirstProvider,
-        retrievalTimeout: Duration = .seconds(1)
+        retrievalTimeout: Duration = .seconds(1),
+        clock: any SyncClock = ManualSyncClock()
     ) -> StreamingChatResponder {
         StreamingChatResponder(
             provider: provider,
             repository: repository,
             selectedModel: { "qwen3:8b" },
             fallback: LexicalFirstFallbackResponder(),
-            retrievalTimeout: retrievalTimeout
+            retrievalTimeout: retrievalTimeout,
+            clock: clock
         )
     }
 
@@ -153,7 +162,8 @@ final class LexicalFirstRetrievalTests: XCTestCase {
 private final class LexicalFirstProvider: InferenceProvider, @unchecked Sendable {
     enum EmbeddingBehavior {
         case immediate
-        case nonCooperative
+        /// Never answers until the test releases it.
+        case held(HeldRequest)
     }
 
     private let lock = NSLock()
@@ -197,12 +207,9 @@ private final class LexicalFirstProvider: InferenceProvider, @unchecked Sendable
         switch embeddingBehavior {
         case .immediate:
             return input.map { _ in .init(values: [1, 0]) }
-        case .nonCooperative:
-            return await withCheckedContinuation { continuation in
-                DispatchQueue.global().asyncAfter(deadline: .now() + 1) {
-                    continuation.resume(returning: input.map { _ in .init(values: [1, 0]) })
-                }
-            }
+        case .held(let request):
+            await request.hold()
+            return input.map { _ in .init(values: [1, 0]) }
         }
     }
 

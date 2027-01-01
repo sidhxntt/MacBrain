@@ -7,12 +7,12 @@ final class EvidenceAcceptancePolicyTests: XCTestCase {
 
         let accepted = policy.evaluate(
             prompt: "Who owns the Aurora beta decision?",
-            intent: .implicitLocal,
+            scope: nil,
             lexical: result(title: "Aurora beta handoff", excerpt: "Riya owns the Aurora beta rollout decision.")
         )
         let rejected = policy.evaluate(
             prompt: "Who owns the Aurora beta decision?",
-            intent: .implicitLocal,
+            scope: nil,
             lexical: result(title: "Kubernetes client", excerpt: "Generated OpenAPI configuration and UTF-8 encoding helpers.", score: 99)
         )
 
@@ -22,20 +22,28 @@ final class EvidenceAcceptancePolicyTests: XCTestCase {
         XCTAssertFalse(rejected.reason.isEmpty)
     }
 
-    func testDistinctiveInternalEntityCanPassWithoutGenericIntentWords() {
-        let evaluation = EvidenceAcceptancePolicy().evaluate(
-            prompt: "What is the status of MacBrain?",
-            intent: .implicitLocal,
-            lexical: result(title: "Engineering update", excerpt: "MacBrain indexing is ready for the beta.")
-        )
+    /// A name may be public too ("What is the status of Falcon?"), so in a
+    /// definition-shaped question one shared name is not enough on keywords
+    /// alone. A question that asks about it by its record's title is.
+    func testNameInAPublicFormNeedsMoreThanOneMention() {
+        let policy = EvidenceAcceptancePolicy()
 
-        XCTAssertTrue(evaluation.accepted)
+        XCTAssertFalse(policy.evaluate(
+            prompt: "What is the status of MacBrain?",
+            scope: nil,
+            lexical: result(title: "Engineering update", excerpt: "MacBrain indexing is ready for the beta.")
+        ).accepted)
+        XCTAssertTrue(policy.evaluate(
+            prompt: "When is the MacBrain beta due?",
+            scope: nil,
+            lexical: result(title: "MacBrain beta", excerpt: "MacBrain indexing is ready for the beta.")
+        ).accepted)
     }
 
     func testGenericSingleWordOverlapDoesNotActivateLocalEvidence() {
         let evaluation = EvidenceAcceptancePolicy().evaluate(
             prompt: "What decision did the team make?",
-            intent: .implicitLocal,
+            scope: nil,
             lexical: result(title: "Team directory", excerpt: "The team contact list was refreshed.")
         )
 
@@ -47,25 +55,22 @@ final class EvidenceAcceptancePolicyTests: XCTestCase {
 
         XCTAssertTrue(policy.evaluate(
             prompt: "Search my notes for Aurora",
-            intent: .explicitLocal,
+            scope: [.appleNotes],
             lexical: result(title: "Notes", excerpt: "A note")
         ).accepted)
         XCTAssertFalse(policy.evaluate(
             prompt: "Search my notes for Aurora",
-            intent: .explicitLocal,
+            scope: [.appleNotes],
             lexical: .empty
         ).accepted)
     }
 
-    func testNonLocalIntentsNeverAcceptEvidence() {
-        let evidence = result(title: "Hello", excerpt: "hello from a local file")
-        for intent in [ChatQueryIntent.casual, .general, .liveMac, .restricted] {
-            XCTAssertFalse(EvidenceAcceptancePolicy().evaluate(
-                prompt: "hello",
-                intent: intent,
-                lexical: evidence
-            ).accepted)
-        }
+    func testSharedGreetingWordNeverAcceptsEvidence() {
+        XCTAssertFalse(EvidenceAcceptancePolicy().evaluate(
+            prompt: "hello",
+            scope: nil,
+            lexical: result(title: "Hello", excerpt: "hello from a local file")
+        ).accepted)
     }
 
     func testLexicalSearchDoesNotCallEmbeddingProvider() async throws {

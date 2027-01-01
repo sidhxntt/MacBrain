@@ -4,13 +4,15 @@ import Foundation
 @MainActor
 final class ChatStore: ObservableObject {
     private static let streamedRenderInterval: Duration = .milliseconds(33)
+    /// How a reply that failed before any text opens (`AnswerState`).
+    nonisolated static let failureOpening = "I couldn't complete that local response"
 
     @Published private(set) var messages: [ChatMessage] = []
     @Published private(set) var openSessions: [ChatSession]
     @Published private(set) var archivedSessions: [ChatSession] = []
     @Published private(set) var pinnedSessionIDs: Set<UUID> = []
     @Published private(set) var activeSessionID: UUID
-    @Published private(set) var currentTitle = "Untitled"
+    @Published private(set) var currentTitle = ChatTitleGenerator.placeholder
     @Published private(set) var welcomeGreeting: String
     @Published var draft = ""
     @Published private(set) var isSending = false
@@ -26,7 +28,11 @@ final class ChatStore: ObservableObject {
     private let responseTimeout: Duration
     /// How long a response may take in all, however steadily it progresses.
     private let maximumResponseDuration: Duration
+    /// Measures both limits above and spaces streamed renders and saves.
+    private let clock: any SyncClock
     private let contextSafeguards: ContextSafeguards?
+    /// Contact names, source passages and ratings for the answers shown.
+    let answerSupport: AnswerSupportStore
     private var sendingTask: Task<Void, Never>?
     private var sendingTaskID: UUID?
     private var activeResponseID: UUID?
@@ -44,8 +50,10 @@ final class ChatStore: ObservableObject {
         greetingProvider: @escaping () -> String = { MacBrainGreeting.random() },
         sessionRepository: (any ChatSessionPersisting)? = nil,
         contextSafeguards: ContextSafeguards? = nil,
+        answerSupport: AnswerSupportStore? = nil,
         responseTimeout: Duration = .seconds(45),
-        maximumResponseDuration: Duration = .seconds(180)
+        maximumResponseDuration: Duration = .seconds(180),
+        clock: any SyncClock = ContinuousSyncClock()
     ) {
         let initialGreeting = greetingProvider()
         let initialSession = ChatSession(messages: [], greeting: initialGreeting)
@@ -54,7 +62,9 @@ final class ChatStore: ObservableObject {
         self.sessionRepository = sessionRepository
         self.responseTimeout = responseTimeout
         self.maximumResponseDuration = maximumResponseDuration
+        self.clock = clock
         self.contextSafeguards = contextSafeguards
+        self.answerSupport = answerSupport ?? AnswerSupportStore()
         self.openSessions = [initialSession]
         self.activeSessionID = initialSession.id
         self.welcomeGreeting = initialGreeting
@@ -67,9 +77,10 @@ final class ChatStore: ObservableObject {
         guard !prompt.isEmpty else { return }
 
         draft = ""
-        if currentTitle == "Untitled" {
-            currentTitle = ChatTitleGenerator.title(for: prompt)
-        }
+        await send(prompt)
+    }
+
+    private func send(_ prompt: String, isRetry: Bool = false) async {
         let conversation = messages.filter { !ephemeralContextResponseMessageIDs.contains($0.id) }
         let context = contextSafeguards?.promptContext(for: prompt) ?? ""
         let usesEphemeralContext = contextSafeguards?.visibleChips.contains { $0.kind.expiresAfterRequest } ?? false
@@ -80,7 +91,8 @@ final class ChatStore: ObservableObject {
         // A grounded answer arrives whole once it is written and checked;
         // until then this activity is what keeps the response alive.
         let activity = ResponseActivityReporter(
-            minimumInterval: min(.milliseconds(250), responseTimeout / 4)
+            minimumInterval: min(.milliseconds(250), responseTimeout / 4),
+            clock: clock
         ) { [weak self] activity in
             Task { @MainActor in self?.noteActivity(activity, for: responseID) }
         }
@@ -89,9 +101,11 @@ final class ChatStore: ObservableObject {
             attachedContext: context,
             conversation: conversation,
             grounding: grounding,
-            activity: activity
+            activity: activity,
+            isRetry: isRetry
         )
         messages.append(ChatMessage(role: .user, text: prompt))
+        currentTitle = ChatTitleGenerator.refreshed(currentTitle, messages: messages)
         synchronizeCurrentSession()
         activeResponseID = responseID
         activeAssistantMessageID = nil
@@ -106,14 +120,14 @@ final class ChatStore: ObservableObject {
 
         var streamedText = ""
         var streamedMessageID: UUID?
-        var lastRenderedAt: ContinuousClock.Instant?
+        var lastRenderedAt: Duration?
         do {
             for try await token in responder.stream(request) {
                 guard activeResponseID == responseID else { return }
                 try Task.checkCancellation()
                 streamedText.append(token)
-                let now = ContinuousClock.now
-                if lastRenderedAt.map({ $0.duration(to: now) >= Self.streamedRenderInterval }) ?? true {
+                let now = clock.now()
+                if lastRenderedAt.map({ now - $0 >= Self.streamedRenderInterval }) ?? true {
                     streamedMessageID = renderStreamedAssistant(
                         streamedText,
                         messageID: streamedMessageID
@@ -130,7 +144,7 @@ final class ChatStore: ObservableObject {
                     messageID: streamedMessageID
                 )
             }
-            attachGroundingMetadata(to: streamedMessageID, chunkIDs: grounding.chunkIDs)
+            attachGroundingMetadata(to: streamedMessageID, grounding: grounding)
         } catch is CancellationError {
             // Preserve already-streamed text; cancellation is an expected local action.
         } catch let error as OllamaClientError where error == .cancelled {
@@ -151,16 +165,20 @@ final class ChatStore: ObservableObject {
         if let error = error as? OllamaClientError, error.isContextOverflow {
             return "That question and the sources it needs were too long for the local model, even after shortening them. Try a narrower question, or start a new chat."
         }
-        return "I couldn't complete that local response. Check Ollama in Settings, then try again."
+        return "\(failureOpening). Check Ollama in Settings, then try again."
     }
 
     func startSendingDraft() {
+        startSending { await $0.sendDraft() }
+    }
+
+    private func startSending(_ send: @escaping @MainActor (ChatStore) async -> Void) {
         guard sendingTask == nil else { return }
         let taskID = UUID()
         sendingTaskID = taskID
         sendingTask = Task { [weak self] in
-            guard let self else { return }
-            await self.sendDraft()
+            guard let self, !Task.isCancelled else { return }
+            await send(self)
             guard self.sendingTaskID == taskID else { return }
             self.sendingTask = nil
             self.sendingTaskID = nil
@@ -186,6 +204,7 @@ final class ChatStore: ObservableObject {
 
     func clear() {
         cancelSending()
+        answerSupport.forget(messages.map(\.id))
         messages.removeAll()
         ephemeralContextResponseMessageIDs.removeAll()
         draft = ""
@@ -193,13 +212,16 @@ final class ChatStore: ObservableObject {
     }
 
     func retryLastResponse() {
-        guard !isSending, let userIndex = messages.lastIndex(where: { $0.role == .user }) else { return }
-        let removedMessageIDs = messages[(userIndex + 1)..<messages.count].map(\.id)
-        messages.removeSubrange((userIndex + 1)..<messages.count)
+        guard !isSending, sendingTask == nil,
+              let userIndex = messages.lastIndex(where: { $0.role == .user }) else { return }
+        // Sending adds the question again; the draft stays as typed.
+        let question = messages[userIndex].text
+        let removedMessageIDs = messages[userIndex...].map(\.id)
+        messages.removeSubrange(userIndex...)
+        answerSupport.forget(removedMessageIDs)
         ephemeralContextResponseMessageIDs.subtract(removedMessageIDs)
-        draft = messages[userIndex].text
         synchronizeCurrentSession()
-        startSendingDraft()
+        startSending { await $0.send(question, isRetry: true) }
     }
 
     func startNewChat() {
@@ -246,6 +268,8 @@ final class ChatStore: ObservableObject {
             cancelSending()
             synchronizeCurrentSession()
         }
+        let deleted = openSessions.first { $0.id == session.id } ?? session
+        answerSupport.forget(deleted.messages.map(\.id))
 
         guard let index = openSessions.firstIndex(where: { $0.id == session.id }) else {
             archivedSessions.removeAll { $0.id == session.id }
@@ -282,6 +306,7 @@ final class ChatStore: ObservableObject {
     }
 
     func clearHistory() {
+        answerSupport.forget(archivedSessions.flatMap { $0.messages.map(\.id) })
         archivedSessions.removeAll()
         persistSessions()
     }
@@ -320,7 +345,9 @@ final class ChatStore: ObservableObject {
         guard let index = openSessions.firstIndex(where: { $0.id == session.id }) else { return }
 
         let trimmedTitle = proposedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let title = trimmedTitle.isEmpty ? "Untitled" : String(trimmedTitle.prefix(64))
+        let title = trimmedTitle.isEmpty
+            ? ChatTitleGenerator.title(for: session.messages) ?? ChatTitleGenerator.placeholder
+            : String(trimmedTitle.prefix(64))
         let updatedSession = ChatSession(
             id: session.id,
             title: title,
@@ -345,8 +372,8 @@ final class ChatStore: ObservableObject {
 
             openSessions = restored.open.isEmpty
                 ? [ChatSession(messages: [], greeting: greetingProvider())]
-                : restored.open
-            archivedSessions = restored.archived
+                : restored.open.map(Self.titled)
+            archivedSessions = restored.archived.map(Self.titled)
             pinnedSessionIDs = restored.pinnedSessionIDs
             activate(openSessions[0])
         } catch {
@@ -354,13 +381,29 @@ final class ChatStore: ObservableObject {
         }
     }
 
+    /// `session` with a title from its messages where an earlier version
+    /// left the placeholder or a greeting. It is written back with the next
+    /// change to any chat.
+    private static func titled(_ session: ChatSession) -> ChatSession {
+        ChatSession(
+            id: session.id,
+            title: ChatTitleGenerator.refreshed(session.title, messages: session.messages),
+            messages: session.messages,
+            greeting: session.greeting,
+            modelIdentifier: session.modelIdentifier,
+            updatedAt: session.updatedAt
+        )
+    }
+
     private func activate(_ session: ChatSession) {
+        // While the chat left is still the open one: its pending answer must
+        // not arrive in `session`.
+        cancelSending()
         activeSessionID = session.id
         currentTitle = session.title
         welcomeGreeting = session.greeting
         messages = session.messages
         draft = ""
-        isSending = false
     }
 
     private func synchronizeCurrentSession(persisting: Bool = true) {
@@ -378,10 +421,11 @@ final class ChatStore: ObservableObject {
     private func armResponseWatchdog(for responseID: UUID) {
         responseWatchdogTask?.cancel()
         watchdogResponseID = responseID
-        let timeout = responseTimeout
+        let clock = clock
+        let timeoutAt = clock.now() + responseTimeout
         responseWatchdogTask = Task { [weak self] in
             do {
-                try await Task.sleep(for: timeout)
+                try await clock.sleep(until: timeoutAt)
             } catch {
                 return
             }
@@ -400,10 +444,11 @@ final class ChatStore: ObservableObject {
 
     private func armResponseDeadline(for responseID: UUID) {
         responseDeadlineTask?.cancel()
-        let deadline = maximumResponseDuration
+        let clock = clock
+        let deadline = clock.now() + maximumResponseDuration
         responseDeadlineTask = Task { [weak self] in
             do {
-                try await Task.sleep(for: deadline)
+                try await clock.sleep(until: deadline)
             } catch {
                 return
             }
@@ -415,7 +460,7 @@ final class ChatStore: ObservableObject {
     private func timeoutResponse(_ responseID: UUID) {
         guard activeResponseID == responseID else { return }
 
-        let timeoutMessage = "I couldn't complete that local response because the local model didn't respond in time. Check Ollama in Settings, then try again."
+        let timeoutMessage = "\(Self.failureOpening) because the local model didn't respond in time. Check Ollama in Settings, then try again."
         if let messageID = activeAssistantMessageID,
            let index = messages.firstIndex(where: { $0.id == messageID }) {
             let message = messages[index]
@@ -425,7 +470,8 @@ final class ChatStore: ObservableObject {
                 text: message.text + "\n\n" + timeoutMessage,
                 createdAt: message.createdAt,
                 groundingSourceIDs: message.groundingSourceIDs,
-                groundingChunkIDs: message.groundingChunkIDs
+                groundingChunkIDs: message.groundingChunkIDs,
+                usedSourceIDs: message.usedSourceIDs
             )
         } else {
             let message = ChatMessage(role: .assistant, text: timeoutMessage)
@@ -471,13 +517,17 @@ final class ChatStore: ObservableObject {
     }
 
     /// Records what a completed answer cited: the citation IDs listed in its
-    /// Sources section and, when it lists any, the index chunks behind them.
-    private func attachGroundingMetadata(to messageID: UUID?, chunkIDs: [UUID]) {
+    /// Sources section and, when it lists any, the index chunks behind them;
+    /// and the sources it was read from.
+    private func attachGroundingMetadata(to messageID: UUID?, grounding: AnswerGroundingRecorder) {
         guard let messageID,
               let index = messages.firstIndex(where: { $0.id == messageID })
         else { return }
 
-        messages[index] = messages[index].groundedAsAnswer(citedChunkIDs: chunkIDs)
+        messages[index] = messages[index].groundedAsAnswer(
+            citedChunkIDs: grounding.chunkIDs,
+            usedSourceIDs: grounding.sourceIDs
+        )
     }
 
     @discardableResult
@@ -491,7 +541,8 @@ final class ChatStore: ObservableObject {
                 text: text,
                 createdAt: message.createdAt,
                 groundingSourceIDs: message.groundingSourceIDs,
-                groundingChunkIDs: message.groundingChunkIDs
+                groundingChunkIDs: message.groundingChunkIDs,
+                usedSourceIDs: message.usedSourceIDs
             )
             synchronizeCurrentSession(persisting: false)
             return messageID
@@ -515,9 +566,11 @@ final class ChatStore: ObservableObject {
 
         if debounced {
             deferredPersistenceTask?.cancel()
+            let clock = clock
+            let persistAt = clock.now() + .milliseconds(350)
             deferredPersistenceTask = Task { [weak self] in
                 do {
-                    try await Task.sleep(for: .milliseconds(350))
+                    try await clock.sleep(until: persistAt)
                 } catch {
                     return
                 }

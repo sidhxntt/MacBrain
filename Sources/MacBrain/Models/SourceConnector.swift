@@ -213,6 +213,10 @@ enum ConnectorStatus: String, Codable, Sendable {
     case paused
     case needsAuthorization
     case failed
+
+    /// Whether questions may read, cite or quote the source. Its index is
+    /// kept either way, so a resumed source is usable at once.
+    var allowsUse: Bool { self != .paused && self != .needsAuthorization }
 }
 
 struct SourceConnectorConfiguration: Codable, Equatable, Sendable {

@@ -35,12 +35,20 @@ final class InferenceStore: ObservableObject {
     @Published private(set) var availableModels: [InferenceModel] = []
     @Published private(set) var download: OllamaPullProgress?
     @Published private(set) var lastError: String?
+    /// Selected models that were updated behind their name and that the user
+    /// has not dismissed yet. Kept across launches.
+    @Published private(set) var modelChanges: [ModelChange]
     @Published var selectedChatModel: String {
         didSet { preferences.set(selectedChatModel, forKey: Keys.chatModel) }
     }
     @Published var selectedEmbeddingModel: String {
         didSet { preferences.set(selectedEmbeddingModel, forKey: Keys.embeddingModel) }
     }
+
+    /// Called when the selected embedding model's digest changed: the stored
+    /// vectors are of the earlier version until the next indexing pass, so
+    /// one should start now.
+    var onEmbeddingModelUpdated: (() -> Void)?
 
     let provider: any InferenceProvider
     private let preferences: UserDefaults
@@ -51,6 +59,8 @@ final class InferenceStore: ObservableObject {
         self.preferences = preferences
         self.selectedChatModel = preferences.string(forKey: Keys.chatModel) ?? LocalModelProfile.balancedChat.rawValue
         self.selectedEmbeddingModel = preferences.string(forKey: Keys.embeddingModel) ?? LocalModelProfile.lightweightEmbedding.rawValue
+        self.modelChanges = preferences.data(forKey: Keys.modelChanges)
+            .flatMap { try? JSONDecoder().decode([ModelChange].self, from: $0) } ?? []
     }
 
     var requiredModels: [LocalModelProfile] { [.balancedChat, .lightweightEmbedding] }
@@ -90,6 +100,7 @@ final class InferenceStore: ObservableObject {
         if case let .ready(models) = newStatus {
             availableModels = models
             normalizeModelSelections()
+            noteDigests(ModelDigests(models))
             lastError = nil
         } else {
             availableModels = []
@@ -132,7 +143,58 @@ final class InferenceStore: ObservableObject {
         await provider.unload(model: selectedChatModel)
     }
 
+    // MARK: Model digests
+
+    /// The digests of the selected models, asked from the provider now, so a
+    /// model updated while MacBrain runs is noticed at the next question.
+    /// The last known ones when the provider does not say.
+    func currentAnswerModelDigests() async -> AnswerModelDigests {
+        if let digests = await provider.modelDigests() { noteDigests(digests) }
+        let known = knownDigests
+        return AnswerModelDigests(
+            chat: known[EmbeddingModelConfiguration.canonicalName(of: selectedChatModel)],
+            embedding: known[EmbeddingModelConfiguration.canonicalName(of: selectedEmbeddingModel)]
+        )
+    }
+
+    func dismissModelChanges() {
+        modelChanges = []
+        preferences.removeObject(forKey: Keys.modelChanges)
+    }
+
+    /// Records the selected models' digests. The first digest seen for a model
+    /// (a new install, or the first launch of a version that records them)
+    /// is only recorded; a different one later is a change.
+    private func noteDigests(_ digests: ModelDigests) {
+        var known = knownDigests
+        var changes = modelChanges
+        var embeddingModelWasUpdated = false
+        for (role, model) in [(ModelChange.Role.chat, selectedChatModel), (.embedding, selectedEmbeddingModel)] {
+            guard let digest = digests[model] else { continue }
+            let name = EmbeddingModelConfiguration.canonicalName(of: model)
+            if let previous = known[name], previous != digest {
+                let change = ModelChange(role: role, model: model)
+                if !changes.contains(change) { changes.append(change) }
+                if role == .embedding { embeddingModelWasUpdated = true }
+            }
+            known[name] = digest
+        }
+        if known != knownDigests { preferences.set(known, forKey: Keys.modelDigests) }
+        if changes != modelChanges {
+            modelChanges = changes
+            preferences.set(try? JSONEncoder().encode(changes), forKey: Keys.modelChanges)
+        }
+        if embeddingModelWasUpdated { onEmbeddingModelUpdated?() }
+    }
+
+    /// Model name to the digest last seen for it.
+    private var knownDigests: [String: String] {
+        preferences.dictionary(forKey: Keys.modelDigests) as? [String: String] ?? [:]
+    }
+
     private enum Keys {
+        static let modelDigests = "MacBrain.Ollama.modelDigests"
+        static let modelChanges = "MacBrain.Ollama.modelChanges"
         static let chatModel = "MacBrain.Ollama.selectedChatModel"
         static let embeddingModel = "MacBrain.Ollama.selectedEmbeddingModel"
     }

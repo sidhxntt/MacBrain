@@ -92,7 +92,9 @@ struct StructuredQueryRouter: Sendable {
         let status = kind == .reminders ? Self.reminderStatus(in: normalized) : nil
         let range = match.map { StructuredDateFilter(match: $0, timeZone: dateResolver.timeZone) }
         // "how many messages have I sent": what the user wrote is a filter.
+        // "sent and received": both ways, so no filter.
         let sentByMe = kind == .messages && normalized.containsAnyPhrase(Self.sentByMeCues)
+            && !normalized.containsAnyPhrase(Self.receivedCues)
         guard range != nil || !people.isEmpty || status != nil || folder != nil || sentByMe else { return nil }
 
         // "how many messages did we exchange": the verb, not "the exchange".
@@ -155,6 +157,7 @@ struct StructuredQueryRouter: Sendable {
             ))
         case .appleMail:
             return .mail(MailQuery(
+                direction: MailDirection(askedIn: normalized),
                 sender: people["sender"], recipient: people["recipient"], range: range,
                 monthIfNoSender: people["sender"] == nil ? nil : monthIfNoSender,
                 order: order ?? .newestFirst, limit: limit, presentation: presentation
@@ -192,6 +195,145 @@ struct StructuredQueryRouter: Sendable {
             return nil
         }
     }
+
+    /// "When is my next concert?", "Do I have any concerts in May?": the
+    /// user's calendar events whose title holds the thing asked about, the
+    /// soonest for "next". `nil` for any other question.
+    ///
+    /// Search ranks two concerts by their words, which are the same, and the
+    /// model then takes either; only the start times tell which is next.
+    /// The question is searched as usual with these events first, so a thing
+    /// kept in a mail or a note is still found. "What is my next car?"
+    /// asks for no time: the answer is as likely in a note, and an event
+    /// with that word in its title is no answer.
+    func eventLookup(prompt: String, normalized: NormalizedSourcePrompt) -> EventQuery? {
+        let tokens = QuestionForm.strippingLeadIns(normalized.tokens)
+        for opener in Self.nextOpeners where tokens.starts(with: opener) {
+            guard let topic = Self.eventTopic(tokens.dropFirst(opener.count)) else { return nil }
+            return EventQuery(
+                range: .upcoming(now: dateResolver.currentDate, timeZone: dateResolver.timeZone),
+                topic: topic, order: .oldestFirst, limit: 1
+            )
+        }
+        guard let match = dateResolver.bestMatch(in: prompt, preferring: .upcoming) else { return nil }
+        let start = match.boundRange?.lowerBound ?? match.phraseRange.lowerBound
+        // The date closes the question: "any concerts in May that …" asks more.
+        guard !prompt[match.phraseRange.upperBound...].contains(where: { $0.isLetter || $0.isNumber }) else { return nil }
+        let before = QuestionForm.strippingLeadIns(SourceVocabulary.normalize(String(prompt[..<start])).tokens)
+        for opener in Self.anyOpeners where before.starts(with: opener) {
+            guard let topic = Self.eventTopic(before.dropFirst(opener.count)) else { return nil }
+            return EventQuery(
+                range: StructuredDateFilter(match: match, timeZone: dateResolver.timeZone),
+                topic: topic, order: .oldestFirst
+            )
+        }
+        return nil
+    }
+
+    /// What "my next …" names in a question that asks something about it,
+    /// with what narrows it down: "team sync" in "Which room is my next team
+    /// sync in?", "ferry oslo" in "Which pier does my next ferry to Oslo
+    /// leave from?". The event it means has all of these words in its title.
+    ///
+    /// `nil` unless the question asks for the time or place of something
+    /// that happens (`asksWhenOrWhere`): an event "Car service" says nothing
+    /// about "my budget for my next car". Also `nil` when the question sets
+    /// the event beside another one ("between
+    /// my next ferry and the one after it") or says something about it that
+    /// is not read here: which event is meant is then left to search.
+    func nextEventTopic(in prompt: NormalizedSourcePrompt) -> String? {
+        let tokens = prompt.tokens
+        guard let index = tokens.indices.first(where: { $0 + 2 < tokens.count && tokens[$0] == "my" && tokens[$0 + 1] == "next" }),
+              Set(tokens.dropLast()).isDisjoint(with: Self.comparingWords), !tokens.contains("due"),
+              Self.asksWhenOrWhere(tokens[..<index])
+        else { return nil }
+        let after = tokens[(index + 2)...]
+        // "And which pier does …" opens a question; "my next ferry and …"
+        // adds another thing.
+        guard Set(after).isDisjoint(with: ["and", "or", "then"]) else { return nil }
+        func names(_ word: String) -> Bool {
+            word.contains(where: \.isLetter) && !LexicalQuery.isStopWord(word)
+                && (!Self.structuralWords.contains(word) || Self.eventNouns.contains(word))
+        }
+        guard let first = after.first, names(first) else { return nil }
+        // A verb ends the name: "ferry" in "my next ferry leave from".
+        let name = [first] + after.dropFirst().prefix { names($0) && !Self.eventVerbs.contains($0) }
+        // "My next meeting" names no thing; the calendar operations read it.
+        guard name.count <= 3, !name.allSatisfy(Self.eventNouns.contains) else { return nil }
+        var words = name
+        var narrows = false
+        for word in after.dropFirst(name.count) {
+            if Self.narrowingPrepositions.contains(word) {
+                narrows = true
+            } else if ["the", "my", "a", "an"].contains(word) {
+                continue
+            } else if !names(word) || Self.eventVerbs.contains(word) {
+                narrows = false
+            } else if narrows {
+                words.append(word)
+            } else {
+                return nil
+            }
+        }
+        return words.joined(separator: " ")
+    }
+
+    /// Whether the words before "my next …" ask when or where it is: "when
+    /// is", "what time does", "which gate is", "what is the room of", "how
+    /// long until". Something else between the two is what the question is
+    /// about: "Where is the budget for my next car?", "When should I buy …".
+    private static func asksWhenOrWhere(_ opening: ArraySlice<String>) -> Bool {
+        guard let cue = opening.lastIndex(where: { !linkingWords.contains($0) }) else { return false }
+        if ["when", "whens", "where", "wheres"].contains(opening[cue]) { return true }
+        let before = opening[..<cue].suffix(4)
+        if opening[cue] == "long" { return before.last == "how" }
+        return timeAndPlaceNouns.contains(opening[cue]) && !Set(before).isDisjoint(with: ["what", "which", "whats", "how"])
+    }
+
+    /// Stand between "when" or "which gate" and the event it asks about.
+    private static let linkingWords: Set<String> = [
+        "is", "s", "are", "does", "do", "will", "the", "of", "for", "at", "in", "from", "on", "to", "until", "till", "i", "have",
+        "need", "be", "go", "leave",
+    ]
+    private static let timeAndPlaceNouns: Set<String> = [
+        "time", "date", "day", "days", "hour", "hours", "minutes", "weeks", "month", "gate", "room", "pier", "platform",
+        "terminal", "seat", "venue", "address", "location", "place", "station", "airport", "port", "city", "town", "country",
+        "building", "floor", "hall", "track", "berth", "stop",
+    ]
+
+    /// Set one event beside another.
+    private static let comparingWords: Set<String> = [
+        "between", "after", "before", "than", "both", "two", "three", "second", "third",
+        "following", "previous", "last", "other", "others", "another", "compare", "versus", "vs", "difference", "apart",
+    ]
+    private static let narrowingPrepositions: Set<String> = ["to", "with", "from", "for", "at", "in", "on", "by"]
+    private static let eventNouns: Set<String> = ["meeting", "event", "appointment"]
+    /// What events do; never part of an event's name after its first word.
+    private static let eventVerbs: Set<String> = [
+        "leave", "leaves", "leaving", "depart", "departs", "departing", "land", "lands", "landing", "arrive", "arrives",
+        "arriving", "start", "starts", "starting", "begin", "begins", "end", "ends", "finish", "finishes", "take", "takes",
+        "go", "goes", "going", "happen", "happens", "cost", "costs", "last", "lasts", "board", "boards", "run", "runs",
+    ]
+
+    /// One or two words that name a thing, not a connector's items (which
+    /// have operations of their own) or a time.
+    private static func eventTopic(_ words: ArraySlice<String>) -> String? {
+        guard (1...2).contains(words.count),
+              words.allSatisfy({ word in
+                  word.count > 2 && !structuralWords.contains(word) && !LexicalQuery.isStopWord(word)
+                      && word.contains(where: \.isLetter)
+              }) else { return nil }
+        return words.joined(separator: " ")
+    }
+
+    private static let nextOpeners: [[String]] = [
+        ["when", "is", "my", "next"], ["when", "s", "my", "next"], ["whens", "my", "next"],
+        ["when", "do", "i", "have", "my", "next"],
+    ]
+    private static let anyOpeners: [[String]] = [
+        ["do", "i", "have", "any"], ["do", "i", "have", "a"], ["do", "i", "have", "an"],
+        ["have", "i", "got", "any"], ["have", "i", "got", "a"], ["have", "i", "got", "an"],
+    ]
 
     /// The connector a question's nouns point at, for routing a question
     /// that names no source. Nil when they point at none or at several.
@@ -492,6 +634,8 @@ struct StructuredQueryRouter: Sendable {
         "did i message", "sent by me",
     ]
 
+    private static let receivedCues = ["receive", "received", "get", "got", "gotten"]
+
     /// Who a preposition names, per connector, in the order tried.
     private static let personPrepositions: [SourceConnectorKind: [(String, String)]] = [
         .appleMail: [("from", "sender"), ("to", "recipient")],
@@ -534,7 +678,7 @@ struct StructuredQueryRouter: Sendable {
     /// Words that ask or connect but name no topic. A question whose other
     /// words are all in here, once dates, people and folders are set aside,
     /// is structured.
-    private static let structuralWords: Set<String> = {
+    static let structuralWords: Set<String> = {
         var words: Set<String> = [
             // question and auxiliary words
             "what", "which", "who", "whom", "whose", "when", "where", "how", "many", "much", "number",

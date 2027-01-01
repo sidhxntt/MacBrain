@@ -211,7 +211,8 @@ struct CitationSupportTrace: Equatable, Sendable {
             self.unsupportedKinds = unsupportedKinds
         }
 
-        var isSupported: Bool { unsupportedClaims == 0 && unknownCitationIDs == 0 }
+        /// A reply that cites nothing is not supported by anything.
+        var isSupported: Bool { citedSentences > 0 && unsupportedClaims == 0 && unknownCitationIDs == 0 }
     }
 
     /// The model's first answer.

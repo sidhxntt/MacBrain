@@ -109,7 +109,7 @@ enum DatePhrasePreference: Equatable, Sendable {
 /// - month names, with a year ("March 2025") or without one, when the year is
 ///   inferred from the preference; "this/next/last March";
 /// - dates: "24 December", "December 24th, 2026", "the 24th of December",
-///   "2026-12-24", and numeric dates such as "24/12/2026", read day-first or
+///   "2026-12-24", and numeric dates such as "24/12/2026" or "24-12-2026", read day-first or
 ///   month-first as the calendar's locale writes dates;
 /// - a year after "in" or "during": "in 2025";
 /// - "between X and Y" and "from X to/until/through Y", from the start of X
@@ -147,7 +147,7 @@ struct DatePhraseResolver: Sendable {
     private let now: @Sendable () -> Date
 
     init(
-        now: @escaping @Sendable () -> Date = { .now },
+        now: @escaping @Sendable () -> Date = { PipelineClock.now },
         calendar: Calendar = .autoupdatingCurrent,
         timeZone: TimeZone = .autoupdatingCurrent
     ) {
@@ -569,7 +569,7 @@ struct DatePhraseResolver: Sendable {
     }
 
     /// `2026-12-24`, or a numeric date in the locale's order: `24/12/2026`,
-    /// `24.12.26`, `12/24` (month-first locale). Without a year, nil year.
+    /// `24-12-2026`, `24.12.26`, `12/24` (month-first locale). Without a year, nil year.
     private func numericDate(_ word: String) -> (year: Int?, month: Int, day: Int)? {
         let separators = word.filter { $0 == "/" || $0 == "-" || $0 == "." }
         guard let separator = separators.first, separators.allSatisfy({ $0 == separator }) else { return nil }
@@ -582,9 +582,9 @@ struct DatePhraseResolver: Sendable {
         if parts.count == 3, parts[0].count == 4 {
             return (numbers[0], numbers[1], numbers[2])
         }
-        // ISO is the only form written with "-"; "12-24" is not a date, and
-        // "1.5" is a number.
-        guard separator != "-", separator == "/" || parts.count == 3 else { return nil }
+        // With "-" only a full year makes a date ("24-12-2026"): "12-24" is
+        // none, "10-12-14" is as likely a code, and "1.5" is a number.
+        guard separator == "/" || parts.count == 3, separator != "-" || parts[2].count == 4 else { return nil }
         let year: Int?
         if parts.count == 3 {
             switch parts[2].count {

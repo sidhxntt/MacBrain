@@ -25,6 +25,8 @@ struct MacBrainChatWorkspaceView: View {
                 safeguards: nil,
                 onManageSources: { isSourceManagerPresented = true }
             )
+            // Lines the field up with the text above it.
+            .frame(maxWidth: ChatLayout.readingWidth + 28)
         }
         .navigationTitle(isRenamingHeader ? "" : chatStore.currentTitle)
         .toolbar {

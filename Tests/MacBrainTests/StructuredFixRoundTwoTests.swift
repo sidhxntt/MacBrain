@@ -231,7 +231,7 @@ struct StructuredLastSyncTests {
             for: try #require(structured("how many emails did I get yesterday")), scope: [.appleMail]
         )
         #expect(answer.text.hasPrefix(
-            "I found no emails sent on Mon 21 Dec, as of the last sync 2 hours ago."
+            "You got no emails on Monday 21 December, as of the last sync 2 hours ago."
         ), "\(answer.text)")
     }
 
@@ -248,7 +248,7 @@ struct StructuredLastSyncTests {
             for: try #require(structured("how many messages yesterday")), scope: [.messages]
         )
         #expect(answer.text.hasPrefix(
-            "I found no message conversations on Mon 21 Dec, as of the last sync 1 minute ago."
+            "I found no message conversations on Monday 21 December, as of the last sync 1 minute ago."
         ), "\(answer.text)")
     }
 
@@ -293,3 +293,40 @@ struct StructuredMonthRetryCoverageTests {
     }
 }
 
+
+// MARK: - Which way the mail went
+
+struct MailDirectionCueTests {
+    private func direction(_ prompt: String) -> MailDirection? {
+        guard case .mail(let query) = structured(prompt) else { return nil }
+        return query.direction
+    }
+
+    @Test("Any receiving verb means received mail", arguments: [
+        "how many mails received yesterday", "how many emails arrived last Tuesday", "how many emails came in yesterday",
+        "how many emails did I get yesterday", "emails I got yesterday", "how many emails have I received this week",
+        "how many emails did we get last week", "emails that came yesterday", "which emails have I gotten this week",
+        "emails sent to me yesterday", "how many emails were received yesterday", "can I see the emails I received yesterday",
+        "how many emails do I get in a week since Monday",
+    ])
+    func received(prompt: String) {
+        #expect(direction(prompt) == .received)
+    }
+
+    @Test("Sending is the user's own", arguments: [
+        "how many emails did I send yesterday", "emails I sent last week", "emails I sent that arrived yesterday",
+        "emails I sent that were received yesterday",
+    ])
+    func sent(prompt: String) {
+        #expect(direction(prompt) == .sent)
+    }
+
+    @Test("Both ways, or neither, claims no direction", arguments: [
+        "how many emails did I get that I sent to Riya", "how many emails did I send and receive yesterday",
+        "how many emails were sent and received yesterday", "emails yesterday", "how many emails yesterday",
+        "get my emails from yesterday", "can I get my emails from yesterday", "have you got my emails from yesterday",
+    ])
+    func either(prompt: String) {
+        #expect(direction(prompt) == .any)
+    }
+}

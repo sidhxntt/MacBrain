@@ -1,0 +1,18 @@
+{
+  "suites": [
+    {
+      "name": "single questions",
+      "files": "*.json",
+      "row": "summary[group=overall]",
+      "minimumQuestions": 55,
+      "command": "make eval-prepared",
+      "checks": [
+        {"metric": "answerCorrect", "minimumHits": 47, "minimumRatio": 0.85},
+        {"metric": "hitAt6", "minimumRatio": 0.9},
+        {"metric": "evidenceHit", "minimumRatio": 0.9},
+        {"metric": "citationSupportedFinal", "minimumRatio": 0.95},
+        {"metric": "leakFailures", "maximum": 0}
+      ]
+    }
+  ]
+}

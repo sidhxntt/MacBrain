@@ -6,9 +6,9 @@ MacBrain uses Ollama only through `127.0.0.1`. It never needs a hosted AI accoun
 
 ## Answer accuracy
 
-Answers are built from local evidence through hybrid retrieval (BM25F keyword search and 256-dimension Matryoshka vectors fused by reciprocal rank fusion), a local intent check in front of the relevance gate, typed connector queries for date, person, and status questions, and a citation support check. [Architecture](./architecture.md) describes the pipeline and [Local-first RAG architecture](./local-first-rag-architecture.md#macbrain-as-one-implementation) walks through it. Accuracy is measured on the user's own data with `make eval` and `make eval-prepared`; the questions file `eval/questions.local.json`, results, and snapshots are gitignored and stay on the Mac. See [eval/README.md](../eval/README.md) and [Beta metrics](./beta-metrics.md#real-data-answer-accuracy).
+Answers are built from local evidence through hybrid retrieval (BM25F keyword search and 256-dimension Matryoshka vectors fused by reciprocal rank fusion), a local intent check in front of the relevance gate, typed connector queries for date, person, and status questions, a history of whole exchanges, and a citation support check. [Architecture](./architecture.md) describes the pipeline and [Local-first RAG architecture](./local-first-rag-architecture.md#macbrain-as-one-implementation) walks through it. Accuracy is measured on the user's own data with `make eval`, `make eval-prepared` and `make eval-conversations`; the questions and conversations files, results, and snapshots are gitignored and stay on the Mac. See [eval/README.md](../eval/README.md) and [Beta metrics](./beta-metrics.md#real-data-answer-accuracy).
 
-Measured on 55 real-data questions (silver ground truth written by Claude from the user's own data with the user's authorisation, revised by Claude on 2026-12-28; the user has not reviewed it), qwen3:8b with nomic-embed-text. **At full scale**, on the relaunched real index (`relaunch2-20261223`: 15 sources, 207,651 chunks, all embedded), the final head answers **47/55 (85%)** correctly in two runs (`SCALEfix5-53f708c` and `SCALEfix5-r2-53f708c`, the same 8 wrong in both; 47/55 by the model alone, 2 and 3 excerpt fallbacks). Counting only citations of the expected item it is 43/55 (78%) in both. Retrieval: hit@6 32/35, hit@16 32/35, MRR 0.76, evidence hit 34/37. Citations supported are 34/34 and 33/34, and there were 0 leak failures. This is the figure to expect in production. The eval also credits an answer that cites another item holding every expected fact (for example the same fact in a mail rather than in the expected Messages day); 4 of the 47 are credited that way. The round-4 head scored 46/55 (42/55 by the expected-item rule) in six runs on the earlier eval file (`SCALEfix4-38508c2`, `VER-H1`, `VER-H2`). Against it, round 5 gained 4 and lost 3: 2 gains come from product changes (a short leading note or Messages day shown whole; "which contact" scoped to Contacts) and 2 from the eval-file edits, and the 3 losses (two follow-ups that now fall back, one Notes lookup) are product-side. Earlier full-scale heads: 33/55 (`SCALEderive-ff9a8d6`, round 1), 36/55 (`SCALEfix2-63e5c92`, round 2), 42/55 (`SCALEfix3-d6a9a4b`, round 3). In interleaved A/B runs the round-4 code had a median latency of 3.6–4.1 s against 4.4–4.7 s for the round-2 code, at the same Ollama throughput; the earlier recorded rises were the run environment. The old code on the pre-relaunch production index scored 26/55 (47%, `BASELINEscale-7eab9bb`, keyword search only because that index held almost no vectors). On the small pre-relaunch snapshot (4,232 chunks), answer correct went from 28/55 (51%) at the baseline (`BASELINE-7eab9bb`) to 43/55 (78%) at `FINALsnap-f56698e` (hit@6 25/32 → 32/35, MRR 0.75 → 0.90, 0 leak failures in both); the final head gives 39/55 there, mostly because the eval's Messages targets now point at the full index's day documents. An earlier relaunch run (`FINALrelaunch-f56698e`, 21/55) was invalid because the Code folder source indexed the eval files themselves; the folder connector now skips files Git ignores. See [the final report](plans/2026-12-20-answer-accuracy-report.md#final-verification-and-round-5).
+At fcfe901 (1 January 2027), on the full real index, **52/55** single questions and **127/143** turns of 30 conversations are answered correctly with qwen3:8b and nomic-embed-text. The conversation figure moves by about 3 turns between runs. On conversations nobody had worked with it is **85/135** (63%; 92, or 68%, after a check by hand). The questions and expected answers were written by Claude from the user's own data, and the user has not reviewed them. See [Answer quality](./wiki/answer-quality.md) for all figures and known mistakes, and the [close-out report](./plans/2026-12-31-closeout-report.md) for how they came about.
 
 This is the self-contained source of truth for MacBrain, a native macOS, local-first AI memory and work assistant with a system-wide edge sidebar.
 
@@ -27,7 +27,12 @@ Documentation path in this workspace: `docs/`
 9. [Post-MVP roadmap](./superpowers/plans/2026-08-23-macbrain-post-mvp.md) — future work, not MVP requirements.
 10. [Agentic macOS action layer](./todos/agentic-action-layer.md) — post-MVP Phase 6 plan for user-authorized system and app actions.
 11. [Answer-accuracy plan](./plans/2026-12-20-answer-accuracy.md) and [handoff](./plans/answer-accuracy-handoff.md) — the retrieval, relevance-gate, connector, and eval work behind the current answer pipeline.
-12. [Real-data eval](../eval/README.md) — how to measure answer accuracy on your own data.
+12. [Close-out report](./plans/2026-12-31-closeout-report.md) — what the last round changed, the scores before and after, what was tried and removed, and what only the owner can do.
+13. [Answer quality](./wiki/answer-quality.md) — the current figures in one place.
+14. [Real-data eval](../eval/README.md) — how to measure answer accuracy on your own data.
+15. [Operating rules](./operating-rules.md) — top jobs, never-do list, autonomy level, and data map on one page.
+16. [Runbook](./runbook.md) — what to do when something breaks.
+17. [Release checklist](./release-checklist.md) — from a clean commit to a version for other people.
 
 ## Relative MVP difficulty
 
@@ -69,7 +74,7 @@ All data stays on the Mac by default. No hosted model or silent whole-disk index
 - **Chunk**: bounded searchable text derived from a document.
 - **Evidence**: retrieved chunks passed to the answerer and mapped to citations.
 - **Relevance gate**: the rules (`EvidenceAcceptancePolicy`) that decide whether retrieved chunks may be used for a question at all, steered by the local intent check's personal or general label.
-- **Intent check**: one short request to the local chat model that labels a question personal (answered only from local evidence) or general (answered without the user's records).
+- **Intent check**: one short request to the local chat model that labels a question personal (answered only from local evidence) or general (answered without the user's records, unless it points at one by a code, a person, a date of the user's or words about their own things).
 - **Typed connector query**: a date, person, or status operation over a connector's stored fields (events, mail, messages, reminders, notes) that answers structured questions directly.
 - **Memory**: assistant-created durable information, separate from indexed source content.
 - **Context capture**: one explicit, visible addition such as selected text, clipboard text, active app, or repository/branch metadata.
@@ -90,4 +95,10 @@ All data stays on the Mac by default. No hosted model or silent whole-disk index
 - [Agentic macOS action layer](./todos/agentic-action-layer.md)
 - [Answer-accuracy plan](./plans/2026-12-20-answer-accuracy.md)
 - [Answer-accuracy handoff](./plans/answer-accuracy-handoff.md)
+- [Answer-accuracy report](./plans/2026-12-20-answer-accuracy-report.md)
+- [Close-out report](./plans/2026-12-31-closeout-report.md)
+- [Wiki pages](./wiki/index.md)
 - [Real-data eval](../eval/README.md)
+- [Operating rules](./operating-rules.md)
+- [Runbook](./runbook.md)
+- [Release checklist](./release-checklist.md)

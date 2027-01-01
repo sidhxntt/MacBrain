@@ -287,6 +287,12 @@ struct EvalQuestionScore: Codable, Equatable, Sendable {
     /// `answerCorrectModel` with `factsMatchedLiteral` in place of
     /// `factsMatched`.
     var answerCorrectModelLiteral: Bool? = nil
+    /// How many cited and shown items are not about the question; `nil`
+    /// when the question has no relevance label.
+    var relevance: EvalRelevanceScore? = nil
+    /// The answer came within the question's `latencyBudgetMs`; `nil` when
+    /// it has none.
+    var withinLatencyBudget: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, category, connector, route, terminal, candidateCount, evidenceCount
@@ -295,6 +301,7 @@ struct EvalQuestionScore: Codable, Equatable, Sendable {
         case factsMatched, factsMatchedLiteral, leaked
         case fallback, answerCorrect, answerCorrectModel, answerCorrectLiteral, answerCorrectModelLiteral
         case semanticSearch, semantic, gate, citationSupport, derivedExpectation
+        case relevance, withinLatencyBudget
     }
 
     /// Writes every key; a metric that does not apply is an explicit `null`.
@@ -328,6 +335,8 @@ struct EvalQuestionScore: Codable, Equatable, Sendable {
         try container.encode(gate, forKey: .gate)
         try container.encode(citationSupport, forKey: .citationSupport)
         try container.encode(derivedExpectation, forKey: .derivedExpectation)
+        try container.encode(relevance, forKey: .relevance)
+        try container.encode(withinLatencyBudget, forKey: .withinLatencyBudget)
     }
 }
 
@@ -523,6 +532,8 @@ struct EvalAnswerOutcome: Sendable {
     /// Index chunks the responder reported as cited, as `ChatStore` stores
     /// them with the assistant message for the next turn.
     var citedChunkIDs: [UUID] = []
+    /// Sources the answer was read from without citing index chunks.
+    var usedSourceIDs: Set<UUID> = []
     /// The source blocks of the last chat request that carried any, by
     /// citation ID, as the model saw them. Empty when no request did.
     var promptBlocks: [String: EvalPromptBlock] = [:]
@@ -658,7 +669,8 @@ enum EvalScoring {
             citationHitBasis: citationHitBasis,
             factsMatchedLiteral: factsMatchedLiteral,
             answerCorrectLiteral: answerCorrectLiteral,
-            answerCorrectModelLiteral: answerCorrectLiteral && !fallback
+            answerCorrectModelLiteral: answerCorrectLiteral && !fallback,
+            withinLatencyBudget: question.latencyBudgetMs.map { Int(milliseconds) <= $0 }
         )
     }
 

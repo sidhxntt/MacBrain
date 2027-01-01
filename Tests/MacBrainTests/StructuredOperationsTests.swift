@@ -310,7 +310,7 @@ struct StructuredAnswerTests {
             scope: nil
         )
         #expect(answer.fallbackScope == nil)
-        #expect(answer.text.hasPrefix("You have 4 events on Fri 25 Dec:"))
+        #expect(answer.text.hasPrefix("You have 4 events on Friday 25 December:"))
         #expect(answer.text.contains("- Late night call · Thu 24 Dec, 23:30 – Fri 25 Dec, 00:30 [S1]"))
         #expect(answer.text.contains("- Christmas · Fri 25 Dec, all day [S2]"))
         #expect(answer.text.contains("- Standup · Fri 25 Dec, 09:30–10:00 · Orbit Room · with Riya Shah, Cora Vale [S3]"))
@@ -326,8 +326,8 @@ struct StructuredAnswerTests {
             for: try #require(structured("emails from Riya last week")),
             scope: [.appleMail]
         )
-        #expect(answer.text.hasPrefix("I found 2 emails from Riya sent between Mon 14 Dec and Sun 20 Dec:"))
-        #expect(answer.text.contains("Budget numbers · from Riya Shah <riya@example.com> · Fri 18 Dec, 09:00 [S1]"))
+        #expect(answer.text.hasPrefix("You got 2 emails from Riya between Monday 14 December and Sunday 20 December:"))
+        #expect(answer.text.contains("Budget numbers · from Riya Shah · Fri 18 Dec, 09:00 [S1]"))
     }
 
     @Test
@@ -340,7 +340,7 @@ struct StructuredAnswerTests {
         // Nothing is on 1 January, and the Calendar index covers that day:
         // the empty list is the answer, with the reading it used.
         #expect(answer.fallbackScope == nil)
-        #expect(answer.text.hasPrefix("You have no events on Fri 1 Jan 2027."))
+        #expect(answer.text.hasPrefix("You have no events on Friday 1 January 2027."))
         #expect(answer.text.contains("I read “next Friday” as Fri 1 Jan 2027"))
 
         let renderer = StructuredAnswerRenderer(now: tuesday, timeZone: london)
@@ -366,7 +366,7 @@ struct StructuredAnswerTests {
             scope: [.reminders]
         )
         #expect(none.fallbackScope == nil)
-        #expect(none.text == "You have no overdue reminders due on Wed 23 Dec.")
+        #expect(none.text == "You have no overdue reminders due on Wednesday 23 December.")
     }
 
     @Test
@@ -433,7 +433,7 @@ struct StructuredResponderTests {
         let traces = StructuredTraceBox()
         let responder = fixture.responder(trace: traces.sink)
         let answer = try await responder.respond(to: "What meetings do I have tomorrow?")
-        #expect(answer == "You have no events on Wed 23 Dec.")
+        #expect(answer == "You have no events on Wednesday 23 December.")
         #expect(traces.traces.last?.terminal == "connector-query")
     }
 }

@@ -20,9 +20,9 @@ enum LocalFileIndexer {
         "py", "rb", "go", "rs", "java", "kt", "kts", "cs", "php",
         "html", "css", "scss", "sql", "sh", "zsh", "fish", "makefile"
     ]
-    private static let supportedSecretExtensions: Set<String> = [
-        "pem", "key", "crt", "cer", "p12", "pfx"
-    ]
+    /// Public certificates; one that carries a private key is left out when
+    /// it is read (`CredentialFiles.holdsCredentials`).
+    private static let certificateExtensions: Set<String> = ["crt", "cer"]
     /// Dependency, build, tool-cache and generated-output directories of the
     /// standard rules. See `FolderIndexingRules`.
     static var excludedDirectoryNames: Set<String> { FolderIndexingRules.standard.excludedDirectoryNames }
@@ -88,6 +88,9 @@ enum LocalFileIndexer {
                 exclusions: &exclusions,
                 heartbeat: heartbeat
             )
+        } else if CredentialFiles.isCredentialPath(rootURL.standardizedFileURL.path) {
+            exclusions.add(.credential)
+            fileURLs = []
         } else {
             fileURLs = [rootURL]
         }
@@ -216,6 +219,7 @@ enum LocalFileIndexer {
                 if let exclusion = paths.exclusion(relativePath: relativePath, isDirectory: isDirectory) {
                     if isDirectory {
                         enumerator.skipDescendants()
+                        if exclusion == .credential { exclusions.add(.credential) }
                         if exclusion == .rule { exclusions.add(.excludedFolder) }
                         if exclusion == .gitIgnored { exclusions.add(.gitIgnored) }
                     } else if exclusion == .gitIgnored, values?.isRegularFile == true, isSupported(url) {
@@ -255,7 +259,7 @@ enum LocalFileIndexer {
         return files.sorted { $0.path < $1.path }
     }
 
-    enum PathExclusion { case rule, user, gitIgnored }
+    enum PathExclusion { case credential, rule, user, gitIgnored }
 
     /// What a scan leaves out by path, for one root: excluded directory names,
     /// build-output names next to a project marker, the source's own
@@ -267,6 +271,10 @@ enum LocalFileIndexer {
         let rules: FolderIndexingRules
         let gitIgnored: GitIgnoredPaths?
         private let resolvedRoot: String
+        /// The source is a credential folder, or sits inside one.
+        private let rootIsCredentialFolder: Bool
+        /// The root's own name: a source rooted at `.config` holds `gh`.
+        private let rootName: [String]
         private var markerByDirectory: [String: Bool] = [:]
 
         init(rootURL: URL, excludedRelativePaths: [String], rules: FolderIndexingRules, gitIgnored: GitIgnoredPaths? = nil) {
@@ -275,6 +283,9 @@ enum LocalFileIndexer {
             self.rules = rules
             self.gitIgnored = gitIgnored
             resolvedRoot = rootURL.standardizedFileURL.resolvingSymlinksInPath().path
+            let rootComponents = resolvedRoot.split(separator: "/").map(String.init)
+            rootIsCredentialFolder = CredentialFiles.liesInCredentialDirectory(rootComponents)
+            rootName = rootComponents.suffix(1)
         }
 
         /// Why a path is left out: a component names an excluded directory, a
@@ -287,6 +298,9 @@ enum LocalFileIndexer {
         /// starts a Git process.
         func exclusion(relativePath: String, isDirectory: Bool) -> PathExclusion? {
             let components = relativePath.split(separator: "/").map(String.init)
+            if rootIsCredentialFolder || CredentialFiles.liesInCredentialDirectory(rootName + components) {
+                return .credential
+            }
             if components.contains(where: rules.isExcludedDirectoryName) {
                 return .rule
             }
@@ -440,11 +454,12 @@ enum LocalFileIndexer {
     private static func isSupported(_ url: URL) -> Bool {
         let fileName = url.lastPathComponent.lowercased()
         let extensionName = url.pathExtension.lowercased()
-        return fileName == ".env"
-            || fileName.hasPrefix(".env.")
+        return fileName.hasPrefix(".env.")
+            // Never read: listed so that `rules.exclusion` counts them.
+            || CredentialFiles.isCredentialFile(named: fileName)
             || extensionName.isEmpty
             || supportedExtensions.contains(extensionName)
-            || supportedSecretExtensions.contains(extensionName)
+            || certificateExtensions.contains(extensionName)
     }
 
     /// The documents read from one file, and what the rules did to it: left

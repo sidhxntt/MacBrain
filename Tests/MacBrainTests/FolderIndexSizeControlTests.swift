@@ -290,7 +290,7 @@ struct FolderIndexingRulesTests {
         exclusions.add(.truncatedFile)
 
         #expect(exclusions.skippedFileCount == 3)
-        #expect(exclusions.logDescription == "excluded_folders 3, lock_files 2, generated_files 0, data_dumps 0, too_large 0, minified 1, duplicate_worktrees 0, git_ignored 0, truncated 1")
+        #expect(exclusions.logDescription == "excluded_folders 3, lock_files 2, generated_files 0, data_dumps 0, too_large 0, minified 1, duplicate_worktrees 0, git_ignored 0, credentials 0, truncated 1")
         #expect(exclusions.summary == "3 low-value files skipped · 3 dependency, build or tool folders skipped · 1 long file indexed in part")
         #expect(FolderScanExclusions().summary == nil)
     }

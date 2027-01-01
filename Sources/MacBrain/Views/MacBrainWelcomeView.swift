@@ -12,7 +12,7 @@ struct MacBrainWelcomeView: View {
                     .frame(width: 22, height: 22)
 
                 Text("MacBrain")
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.primary)
             }
                 .font(.title3.weight(.semibold))
                 .foregroundStyle(.secondary)

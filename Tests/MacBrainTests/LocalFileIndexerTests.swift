@@ -39,7 +39,7 @@ final class LocalFileIndexerTests: XCTestCase {
     func testUserExcludesRemoveMatchingDescendantsWhileKeepingHiddenFiles() throws {
         let root = try makeIndexerDirectory()
         try FileManager.default.createDirectory(at: root.appendingPathComponent("Private", isDirectory: true), withIntermediateDirectories: true)
-        try Data("Included".utf8).write(to: root.appendingPathComponent(".env"))
+        try Data("Included".utf8).write(to: root.appendingPathComponent(".notes.md"))
         try Data("Excluded".utf8).write(to: root.appendingPathComponent("Private/notes.md"))
 
         let result = try LocalFileIndexer.scan(
@@ -49,7 +49,7 @@ final class LocalFileIndexerTests: XCTestCase {
             excludedRelativePaths: ["Private"]
         )
 
-        XCTAssertEqual(result.changedDocuments.map { $0.metadata["relativePath"] }, [".env"])
+        XCTAssertEqual(result.changedDocuments.map { $0.metadata["relativePath"] }, [".notes.md"])
     }
 
     func testDependencyAndToolCacheDirectoriesAreExcludedAtAnyDepth() throws {

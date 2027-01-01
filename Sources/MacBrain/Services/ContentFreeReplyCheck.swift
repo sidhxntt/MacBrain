@@ -67,13 +67,21 @@ enum ContentFreeReplyCheck {
     // MARK: Exemptions
 
     /// A yes/no or either/or question: one that opens with an auxiliary verb
-    /// ("Did I book …"), or asks whether, if, or "X or Y".
+    /// ("Did I book …") or with whether or if ("Check whether …"), or asks
+    /// "X or Y". Inside a which or what question ("Which site tracks whether
+    /// the game is out?") whether and if only describe the thing asked for.
     static func isPolar(_ question: String) -> Bool {
         let tokens = words(in: question)
-        if tokens.contains(where: { ["or", "whether", "if"].contains($0) }) { return true }
+        if tokens.contains("or") { return true }
         guard let opening = tokens.first(where: { !openingFillers.contains($0) }) else { return false }
-        return auxiliaries.contains(opening)
+        if auxiliaries.contains(opening) { return true }
+        guard let condition = tokens.firstIndex(where: { ["whether", "if"].contains($0) }) else { return false }
+        return !tokens[..<condition].contains(where: openQuestionWords.contains)
     }
+
+    private static let openQuestionWords: Set<String> = [
+        "which", "what", "who", "whom", "whose", "when", "where", "why", "how",
+    ]
 
     /// The reply says yes, no, or not.
     private static func statesPolarity(_ prose: String) -> Bool {
@@ -102,8 +110,8 @@ enum ContentFreeReplyCheck {
 
     /// Words that carry no answer of their own: function words, what the
     /// user asks the assistant to do, and words that only point at a source
-    /// block ("mentioned in", "according to"). Speaker words are judged
-    /// apart, against the question.
+    /// block ("mentioned in", "the note that contains it", "according to").
+    /// Speaker words are judged apart, against the question.
     private static let replyFunctionWords: Set<String> = FollowUpResolver.functionWords
         .subtracting(speakerWords)
         .union(FollowUpResolver.requestVerbs)
@@ -113,7 +121,8 @@ enum ContentFreeReplyCheck {
             "both", "other", "such", "own", "same", "very", "while", "up", "out", "off", "down", "now",
             "currently", "recently", "previously", "ago", "something", "someone", "anything", "thing",
             "things", "named", "called", "titled", "labeled",
-            "labelled", "mentioned", "listed", "shown", "found", "noted", "stated", "say", "says", "said",
+            "labelled", "contain", "contains", "contained", "containing", "hold", "holds", "holding", "mention",
+            "mentions", "mentioning", "include", "includes", "included", "including", "mentioned", "listed", "shown", "found", "noted", "stated", "say", "says", "said",
             "told", "according", "block", "blocks", "source", "sources", "record", "records", "entry",
             "entries", "item", "items", "document", "documents", "answer", "information", "info",
             "detail", "details", "evidence", "content", "see", "refer", "reference", "referenced",

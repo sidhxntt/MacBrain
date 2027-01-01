@@ -60,7 +60,7 @@ File discovery, hashing, chunking, embedding, graph extraction, FTS maintenance,
 
 ### Remaining boundary
 
-The five-minute refresh scheduler is a deliberate MVP trade-off, not low-latency filesystem observation. It runs only while the app runs. The re-embed trigger keys on the model name, not the weights digest. A live acceptance run must still cover large/corrupt sources, bookmark revocation, and files changing while a real connector reads them.
+The five-minute refresh scheduler is a deliberate MVP trade-off, not low-latency filesystem observation. It runs only while the app runs. The index is embedded again when the model name or the installed model's digest changes. A live acceptance run must still cover large/corrupt sources, bookmark revocation, and files changing while a real connector reads them.
 
 ## 3. Finding exact facts and remembered ideas in the same corpus
 
@@ -74,7 +74,7 @@ Semantic matches can feel plausible while overlooking identifiers; lexical resul
 
 ### How MacBrain handles it
 
-`HybridEvidenceRetriever` runs the FTS5 (BM25F) and vector lists in parallel and fuses them by reciprocal rank fusion. It also gathers candidates per connector kind, so a small source is not crowded out. A timed-out vector search falls back to keywords. Hand-tuned orderings then cap results per document, thin near-duplicate passages and recurring bulk mail, and promote records inside a date range. `EvidenceAcceptancePolicy` is the relevance gate: it uses raw BM25 and cosine scores, the question's wording, and the intent check's PERSONAL/GENERAL label, never rank. Source eligibility is enforced before this, in `LocalSourceRepository`. `DeterministicGraphExtractor` still builds a local graph at index time, but graph expansion in retrieval is off by default.
+`HybridEvidenceRetriever` runs the FTS5 (BM25F) and vector lists in parallel and fuses them by reciprocal rank fusion. It also gathers candidates per connector kind, so a small source is not crowded out. A timed-out vector search falls back to keywords. Hand-tuned orderings then cap results per document, thin near-duplicate passages and recurring bulk mail, and promote records inside a date range. `EvidenceAcceptancePolicy` is the relevance gate: it uses raw BM25 and cosine scores, the question's wording, and the intent check's PERSONAL/GENERAL label, never rank. For the user's own questions it orders the accepted records and drops none, because the record that answers often uses other words than the question; rules that dropped weaker ones were tried three times and hid answers each time. Source eligibility is enforced before this, in `LocalSourceRepository`. `DeterministicGraphExtractor` still builds a local graph at index time, but graph expansion in retrieval is off by default.
 
 ### How it is verified
 
@@ -82,7 +82,7 @@ Semantic matches can feel plausible while overlooking identifiers; lexical resul
 
 ### Remaining boundary
 
-Ranking quality is corpus-dependent. There is no reranker, and full-scale MRR is 0.76. The gate fails the unseen held-out v4 set: 19/130 general questions (14.6%, target ≤5%) and 8/20 generic-"I" questions (target ≤2/20) let local evidence in. Personal recall is 0.84 and passes. Most leaks are general questions the intent check labels personal. This is the main open risk; see the [answer-accuracy report](../plans/2026-12-20-answer-accuracy-report.md).
+Ranking quality is corpus-dependent. There is no reranker, and full-scale MRR is 0.79. On the held-out v4 set 13 of 150 general questions (8.7%, target ≤5%) cite only unrelated records, mostly because the intent check calls them personal; personal recall there is 0.83. See [Answer quality](answer-quality.md).
 
 ## 4. Keeping a fluent answer tied to real evidence
 
@@ -96,15 +96,15 @@ The model only sees a prompt, while the UI needs a stable source card, safe loca
 
 ### How MacBrain handles it
 
-`StreamingChatResponder` builds a bounded evidence/context prompt and streams through `ChatStore`. `EvidencePromptFormatter` writes each excerpt as a delimited source block with sanitised headers. The grounded prompt asks the model to answer only from those blocks, name conflicting values, and reply `NOT_IN_SOURCES` when the blocks lack the answer; that token becomes a fixed not-found reply. `CitationValidator` maps citations to accepted `RetrievalEvidence`; `ChatCitationCard` renders source metadata. `CitationSupportCheck` then requires each cited sentence's numbers, dates, emails, identifiers, URLs, and names to appear in its blocks. A failing answer gets one corrective request; if that fails too, the raw evidence is shown. `LocalKnowledgeResponder` and search-only routes remain useful when generation cannot run. `LocalMemoryRepository` is a distinct persistence path, so memories cannot automatically become evidence.
+`StreamingChatResponder` builds a bounded evidence/context prompt and streams through `ChatStore`. `EvidencePromptFormatter` writes each excerpt as a delimited source block with sanitised headers. The grounded prompt asks the model to answer only from those blocks, name conflicting values, and reply `NOT_IN_SOURCES` when the blocks lack the answer; that token becomes a fixed not-found reply. `CitationValidator` maps citations to accepted `RetrievalEvidence`; `ChatCitationCard` renders source metadata. `CitationSupportCheck` then requires each cited sentence's numbers, dates, emails, identifiers, URLs, and names to appear in its blocks. A failing or uncited answer gets one corrective request; then its supported lines are shown, or one sentence and the closest sources, never their raw text. A record's own day (edited, sent, visited) is labelled as that and does not count as the date of an event. `LocalKnowledgeResponder` and the typed routes remain useful when generation cannot run. `LocalMemoryRepository` is a distinct persistence path, so memories cannot automatically become evidence.
 
 ### How it is verified
 
-`CitationSupportTests`, `EvidencePromptFormatterTests`, `NotFoundReplyTests`, `ConnectorCitationMetadataTests`, `ChatCitationCardTests`, `StreamingChatResponderTests`, `AssistantMessageContentTests`, `RealBackendQuestionAcceptanceTests`, and `ProductionPromptBarrageTests` cover citation mapping, support checks, not-found replies, source cards, and streaming. In the round-5 real-data runs, 34/34 and 33/34 cited answers passed the support check.
+`CitationSupportTests`, `EvidencePromptFormatterTests`, `NotFoundReplyTests`, `WrongFactTests`, `ConnectorCitationMetadataTests`, `ChatCitationCardTests`, `StreamingChatResponderTests`, `AssistantMessageContentTests`, `RealBackendQuestionAcceptanceTests`, and `ProductionPromptBarrageTests` cover citation mapping, support checks, not-found replies, source cards, and streaming. At fcfe901, 34/34 cited answers of the real-data eval passed the support check.
 
 ### Remaining boundary
 
-Citation validation proves a shown citation resolves to an accepted excerpt; it cannot prove every sentence is a logically valid inference. The support check is lexical, so a paraphrased wrong claim with no number or name passes. Mail, messages, and web pages are written by other people, yet the prompt does not mark source text as data rather than instructions, and no test indexes hostile instructions. Today the worst case is a wrong answer, because there are no actions. Users must retain the ability to inspect the original source.
+Citation validation proves a shown citation resolves to an accepted excerpt; it cannot prove every sentence is a logically valid inference. The support check is lexical, so a wrong claim with no number or name passes, and a promise ("the refund will arrive") can be taken for the result. Two sets of word lists that tried to catch this were built and removed, because they rejected right answers. Mail, messages, and web pages are written by other people; the prompt marks them as data and hostile records are tested, but a local model can still be misled. Today the worst case is a wrong answer, because there are no actions. Users must retain the ability to inspect the original source.
 
 ## 5. Running local models within a shared unified-memory budget
 
@@ -126,7 +126,7 @@ Provider setup, chat streaming, embeddings, connection retries, timeouts, model 
 
 ### Remaining boundary
 
-The exact model, RAM pressure, disk availability, and Ollama installation are machine-specific. Models are pinned by Ollama tag, not weights digest, and the intent check calls `OllamaClient` directly rather than through `InferenceProvider`. The documented real-Ollama acceptance pass is still required; bundled MLX or `llama.cpp` inference is planned rather than implemented.
+The exact model, RAM pressure, disk availability, and Ollama installation are machine-specific. Models are chosen by Ollama tag; a changed digest behind the tag is noticed. The intent check calls `OllamaClient` directly rather than through `InferenceProvider`. The documented real-Ollama acceptance pass is still required; bundled MLX or `llama.cpp` inference is planned rather than implemented.
 
 ## 6. Offering useful live context without creating surveillance
 
@@ -140,7 +140,7 @@ macOS authorization is fragmented: folders, Accessibility/Automation, Full Disk 
 
 ### How MacBrain handles it
 
-`ContextSafeguards`, `LocalLiveMacContextProvider`, `SourceVocabulary` (the planner's source scope), `SecurityScopedLocalAccess`, and connector-specific status make consent and data category explicit. Attachments are visible, bounded, and removable. Clipboard and selected text expire after one request; other chips stay until removed. Attachments are never searched or routed on. Nothing in them is redacted. Connectors start disconnected; permission failure becomes recoverable health. Browser profile discovery is explicit, source selection is separate from other live-context capabilities, and query scope excludes unauthorized sources.
+`ContextSafeguards`, `LocalLiveMacContextProvider`, `SourceVocabulary` (the planner's source scope), `SecurityScopedLocalAccess`, and connector-specific status make consent and data category explicit. Attachments are visible, bounded, and removable. Clipboard and selected text expire after one request; other chips stay until removed. Attachments are never searched or routed on. Nothing in them is searched for secrets. Connectors start disconnected; permission failure becomes recoverable health. Browser profile discovery is explicit, source selection is separate from other live-context capabilities, and query scope excludes unauthorized sources.
 
 ### How it is verified
 
@@ -148,7 +148,7 @@ macOS authorization is fragmented: folders, Accessibility/Automation, Full Disk 
 
 ### Remaining boundary
 
-TCC prompts and Full Disk Access cannot be fully simulated in unit tests. A permission revoked in System Settings is noticed only at the next sync. The app is not sandboxed, and folder sources index `.env` and PEM key files unless Git ignores them. Release acceptance must confirm denial, revocation, reauthorization, and removal paths on a clean macOS account. See [Privacy and permissions](privacy-and-permissions.md).
+TCC prompts and Full Disk Access cannot be fully simulated in unit tests. A revoked permission is noticed when the next question is asked (Notes and Books: at the next sync). The app is not sandboxed. Release acceptance must confirm denial, revocation, reauthorization, and removal paths on a clean macOS account. See [Privacy and permissions](privacy-and-permissions.md).
 
 ## 7. Answering dates, counts, and people exactly
 
@@ -180,19 +180,63 @@ Unit tests can pass while real answers are wrong. Tuning against one question se
 
 ### Why it was difficult
 
-The real index holds private data, so it cannot go into the repository or CI. Ground truth has to be written by someone, and the local model is too slow to rerun hundreds of questions after every change.
+Single questions also hide what only a conversation shows: after another topic, the same question used to get a worse answer. The real index holds private data, so it cannot go into the repository or CI. Ground truth has to be written by someone, and the local model is too slow to rerun hundreds of questions after every change.
 
 ### How MacBrain handles it
 
-`make eval` runs the production pipeline over a private copy of the index. It scores retrieval (hit@6, hit@16, MRR, evidence hit) apart from answers, with exact checks and a leak check for general questions. Separate held-out gate sets, written by an author who never saw the code, measure general-question leaks and personal recall. Prompt and pipeline changes bump the response cache's `pipelineVersion` (now 11). Results are recorded in the [answer-accuracy report](../plans/2026-12-20-answer-accuracy-report.md).
+`make eval` runs the production pipeline over a private copy of the index. It scores retrieval (hit@6, hit@16, MRR, evidence hit) apart from answers, with exact checks and a leak check for general questions. `make eval-conversations` types 30 scripted conversations into the app's own chat store, and checks every turn for earlier topics, raw evidence, unrelated citations and secrets. Held-out sets, written by an author who never saw the code, measure unrelated records and personal recall. A change counts as better only beyond the run-to-run variation of about 3 turns. Prompt and pipeline changes bump the response cache's `pipelineVersion` (now 19). Results are on [Answer quality](answer-quality.md).
 
 ### How it is verified
 
-At 53f708c the full-scale eval answers 47/55 correctly in two runs (43/55 when only citations of the expected item count), with 0 leaks. Two of round 5's four gains came from eval-file edits, not product changes. Held-out v1 and v2 are unchanged; v1 still has 5/20 generic-"I" leaks against a ≤2/20 target. The unseen v4 set fails (section 3). `RealDataEvalHarnessTests` and `EvalScoringTests` cover the harness itself.
+At fcfe901: 52/55 single questions, 0 leaks, 127/143 conversation turns on the known set. On 25 conversations kept apart until the end it is 85/135 (63%; 92 after a check by hand): the known set had become the one the product was tuned on. The scorer itself was wrong in both directions and was corrected once; the same answers score 2 to 3 turns higher with the corrected one, and that share is always reported apart. `RealDataEvalHarnessTests`, `EvalScoringTests` and `ConversationEvalScoringTests` cover the harness itself.
 
 ### Remaining boundary
 
-There is no release gate: no CI, no hooks, and no script that blocks on a score. Ground truth is silver, written by Claude and not reviewed by the user. There are no indirect-injection, identity, or false-refusal eval cases. See [architecture](architecture.md) Layer 9 and [Development and verification](development.md).
+The release gate (`make gate`) is local and compares the last single-question result; there is no CI and no threshold for conversations. Ground truth is silver, written by Claude and not reviewed by the user, and the same author tuned the pipeline. Sets that were measured several times are no longer unseen. See [architecture](architecture.md) Layer 9 and [Development and verification](development.md).
+
+## 9. Keeping a whole conversation straight
+
+### The problem
+
+A general question got the right answer and, after it, a line about the to-do list asked about earlier. The same question asked twice got a worse answer the second time. A follow-up lost the record it pointed at.
+
+### Why it was difficult
+
+To keep source text out of general answers, the history left out earlier answers that came from the user's records, but kept their questions. The model saw open questions and answered them all. The opposite fault is as bad: a follow-up without its history has nothing to refer to.
+
+### How MacBrain handles it
+
+`ConversationHistory` sends whole exchanges only: a question with its answer, or neither. A question answered from records carries only the exchanges it continues (`FollowUpResolver`). One answered without records carries the exchange just before it, because no word list knows every follow-up. An answer read from a source that may no longer be used leaves with its question. In the app, an answer still being written when the user leaves the chat is dropped, and Retry replaces the question instead of asking it twice.
+
+### How it is verified
+
+`ConversationCorrectnessTests`, `SourceUseWhilePausedTests`, `ChatStoreTests` and `make eval-conversations`. The conversation the user recorded passes 9 of 9 turns in each of three runs at fcfe901; it passed 2 or 3 before.
+
+### Remaining boundary
+
+In unseen conversations follow-ups are the weakest large group: 19 of 39 passed, and a short one often takes another record. Which questions continue which is decided by wording rules, in English and a little Hinglish, and by the local model's label. Older exchanges are dropped, not summarised.
+
+## 10. Hiding secrets without hiding ordinary text
+
+### The problem
+
+An unrelated follow-up once printed a note with passwords, because an answer that failed its check was replaced by raw evidence.
+
+### Why it was difficult
+
+"PIN" is also a postal code, "pass" also a mountain, and a list under "Keys" may be about music. A rule that reads the question can be talked around; a rule that reads the record hides ordinary facts.
+
+### How MacBrain handles it
+
+Raw evidence is never shown in place of an answer. `SecretRedactor` and `CredentialListMask` read only the record, never the question: known secret forms are replaced by `[hidden secret]` before the text reaches a prompt, an answer, a preview or a cached reply. Two larger versions were written and deleted, one that judged the question's wording and one that recognised addresses, because both hid too much or too little.
+
+### How it is verified
+
+`SecretRedactorTests` holds several hundred ordinary texts that must stay and about 90 secrets with their exact masked form, and bounds the time a hostile text can take. No secret was shown in the last conversation runs.
+
+### Remaining boundary
+
+It is a safety net. A secret in an unknown form, or behind a label in another language, stays visible. See [`docs/privacy.md`](../privacy.md#exclusions-and-sensitive-data).
 
 ## Lessons that apply across the project
 
@@ -202,3 +246,5 @@ There is no release gate: no CI, no hooks, and no script that blocks on a score.
 4. Keep native window policy, retrieval policy, persistence, and inference behind separate testable boundaries.
 5. Label automated evidence, manual runtime evidence, and future architecture separately.
 6. Judge a gate on questions its tuner never saw; a set used for tuning stops being a test.
+7. Remove a rule that fails an everyday case instead of adding an exception to it. Word lists grow and do not get better.
+8. Fix what the user sees first. A right answer under twenty rows of evidence reads as a wrong one.

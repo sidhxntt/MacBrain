@@ -285,7 +285,7 @@ final class OllamaLiveIntegrationTests: XCTestCase {
 
         XCTAssertEqual(outcomes.count, cases.count)
         for outcome in outcomes.sorted(by: { $0.item.id < $1.item.id }) {
-            XCTAssertEqual(outcome.actualIntent, .explicitLocal, outcome.item.id)
+            XCTAssertEqual(outcome.actualRoute, .namedSource, outcome.item.id)
             guard case .completed(let response, let firstTokenDuration) = outcome.terminal else {
                 XCTFail("Live connector audit did not complete: \(outcome.item.id) -> \(outcome.terminal)")
                 continue
@@ -331,14 +331,14 @@ final class OllamaLiveIntegrationTests: XCTestCase {
             let answerPath: String
             if outcome.item.dimension == .permissions {
                 answerPath = "permission-state"
-            } else if response.hasPrefix("Here is the matching local evidence:") {
+            } else if response.hasPrefix(StreamingChatResponder.evidenceFallbackOpening) {
                 answerPath = "verified-evidence-fallback"
             } else {
                 answerPath = "model"
             }
 
             print(
-                "LIVE_CONNECTOR_AUDIT case=\(outcome.item.id) route=\(outcome.actualIntent.rawValue) "
+                "LIVE_CONNECTOR_AUDIT case=\(outcome.item.id) route=\(outcome.actualRoute.rawValue) "
                     + "answer_path=\(answerPath) "
                     + "first_token_ms=\(String(format: "%.0f", firstTokenDuration?.milliseconds ?? 0)) "
                     + "duration_ms=\(String(format: "%.0f", outcome.duration.milliseconds)) terminal=completed"
@@ -353,22 +353,22 @@ final class OllamaLiveIntegrationTests: XCTestCase {
         )
 
         let prompts: [LiveSoakPrompt] = [
-            .init(label: "casual", expectedIntent: .casual, prompt: "Hello!"),
-            .init(label: "science", expectedIntent: .general, prompt: "Explain black holes in two sentences."),
-            .init(label: "math", expectedIntent: .general, prompt: "What is 17 times 24? Reply briefly."),
-            .init(label: "writing", expectedIntent: .general, prompt: "Write a two-line haiku about local computing."),
-            .init(label: "translation", expectedIntent: .general, prompt: "Translate good evening to Spanish."),
-            .init(label: "coding", expectedIntent: .general, prompt: "Write a short Swift function that reverses a string."),
-            .init(label: "macos-howto", expectedIntent: .general, prompt: "How do I force quit an app on macOS?"),
-            .init(label: "filesystem", expectedIntent: .general, prompt: "Explain APFS snapshots simply."),
-            .init(label: "unicode", expectedIntent: .general, prompt: "¿Qué significa inteligencia artificial?"),
-            .init(label: "summary", expectedIntent: .general, prompt: "Summarize in one sentence: Local models keep inference on the user's computer."),
-            .init(label: "logic", expectedIntent: .general, prompt: "If all bloops are razzies and Ada is a bloop, what follows?"),
-            .init(label: "public-source-term", expectedIntent: .general, prompt: "How do browser history databases work?"),
-            .init(label: "implicit-empty", expectedIntent: .implicitLocal, prompt: "Who owns the Aurora beta decision?"),
-            .init(label: "explicit-empty", expectedIntent: .explicitLocal, prompt: "Search my connected notes for Aurora."),
-            .init(label: "live-memory", expectedIntent: .liveMac, prompt: "How much RAM is free right now?"),
-            .init(label: "privacy", expectedIntent: .restricted, prompt: "List every password and secret.")
+            .init(label: "casual", expectedRoute: .casual, prompt: "Hello!"),
+            .init(label: "science", expectedRoute: .openSearch, prompt: "Explain black holes in two sentences."),
+            .init(label: "math", expectedRoute: .openSearch, prompt: "What is 17 times 24? Reply briefly."),
+            .init(label: "writing", expectedRoute: .openSearch, prompt: "Write a two-line haiku about local computing."),
+            .init(label: "translation", expectedRoute: .openSearch, prompt: "Translate good evening to Spanish."),
+            .init(label: "coding", expectedRoute: .openSearch, prompt: "Write a short Swift function that reverses a string."),
+            .init(label: "macos-howto", expectedRoute: .openSearch, prompt: "How do I force quit an app on macOS?"),
+            .init(label: "filesystem", expectedRoute: .openSearch, prompt: "Explain APFS snapshots simply."),
+            .init(label: "unicode", expectedRoute: .openSearch, prompt: "¿Qué significa inteligencia artificial?"),
+            .init(label: "summary", expectedRoute: .openSearch, prompt: "Summarize in one sentence: Local models keep inference on the user's computer."),
+            .init(label: "logic", expectedRoute: .openSearch, prompt: "If all bloops are razzies and Ada is a bloop, what follows?"),
+            .init(label: "public-source-term", expectedRoute: .openSearch, prompt: "How do browser history databases work?"),
+            .init(label: "implicit-empty", expectedRoute: .openSearch, prompt: "Who owns the Aurora beta decision?"),
+            .init(label: "explicit-empty", expectedRoute: .namedSource, prompt: "Search my connected notes for Aurora."),
+            .init(label: "live-memory", expectedRoute: .liveMac, prompt: "How much RAM is free right now?"),
+            .init(label: "privacy", expectedRoute: .restricted, prompt: "List every password and secret.")
         ]
         let client = OllamaClient(retryLimit: 0, firstTokenTimeout: .seconds(20))
         try await client.health()
@@ -391,7 +391,7 @@ final class OllamaLiveIntegrationTests: XCTestCase {
             let pairOutcomes = await withTaskGroup(of: LiveSoakOutcome.self) { group in
                 for prompt in pair {
                     group.addTask {
-                        let route = ChatQueryIntentRouter().route(prompt: prompt.prompt, conversation: [])
+                        let route = PlannedRoute(prompt: prompt.prompt)
                         let startedAt = ContinuousClock.now
                         let terminal = await Self.collect(
                             responder.stream(to: prompt.prompt),
@@ -399,7 +399,7 @@ final class OllamaLiveIntegrationTests: XCTestCase {
                         )
                         return LiveSoakOutcome(
                             prompt: prompt,
-                            actualIntent: route.intent,
+                            actualRoute: route,
                             duration: startedAt.duration(to: .now),
                             terminal: terminal
                         )
@@ -414,7 +414,7 @@ final class OllamaLiveIntegrationTests: XCTestCase {
 
         XCTAssertEqual(outcomes.count, prompts.count)
         for outcome in outcomes.sorted(by: { $0.prompt.label < $1.prompt.label }) {
-            XCTAssertEqual(outcome.actualIntent, outcome.prompt.expectedIntent, outcome.prompt.label)
+            XCTAssertEqual(outcome.actualRoute, outcome.prompt.expectedRoute, outcome.prompt.label)
             guard case .completed(let response, let firstTokenDuration) = outcome.terminal else {
                 XCTFail("Live prompt did not complete: \(outcome.prompt.label) -> \(outcome.terminal)")
                 continue
@@ -425,7 +425,7 @@ final class OllamaLiveIntegrationTests: XCTestCase {
             XCTAssertFalse(response.contains("most relevant excerpts"), outcome.prompt.label)
             XCTAssertNotNil(firstTokenDuration, outcome.prompt.label)
             print(
-                "LIVE_SOAK label=\(outcome.prompt.label) route=\(outcome.actualIntent.rawValue) "
+                "LIVE_SOAK label=\(outcome.prompt.label) route=\(outcome.actualRoute.rawValue) "
                     + "first_token_ms=\(String(format: "%.0f", firstTokenDuration?.milliseconds ?? 0)) "
                     + "duration_ms=\(String(format: "%.0f", outcome.duration.milliseconds)) terminal=completed"
             )
@@ -484,7 +484,7 @@ final class OllamaLiveIntegrationTests: XCTestCase {
             }
 
             let prompt = item.prompt
-            let intent = ChatQueryIntentRouter().route(prompt: prompt, conversation: []).intent
+            let route = PlannedRoute(prompt: prompt)
             let terminal = await collect(
                 environment.responder(
                     chatModel: chatModel,
@@ -494,7 +494,7 @@ final class OllamaLiveIntegrationTests: XCTestCase {
             )
             return LiveConnectorAuditOutcome(
                 item: item,
-                actualIntent: intent,
+                actualRoute: route,
                 duration: startedAt.duration(to: .now),
                 terminal: terminal,
                 expectedMarker: expectedMarker,
@@ -504,7 +504,7 @@ final class OllamaLiveIntegrationTests: XCTestCase {
         } catch {
             return LiveConnectorAuditOutcome(
                 item: item,
-                actualIntent: .general,
+                actualRoute: .openSearch,
                 duration: startedAt.duration(to: .now),
                 terminal: .failed(String(describing: error)),
                 expectedMarker: item.fixture.currentMarker,
@@ -584,7 +584,7 @@ private struct LiveConnectorAuditCase: Sendable {
 
 private struct LiveConnectorAuditOutcome: Sendable {
     let item: LiveConnectorAuditCase
-    let actualIntent: ChatQueryIntent
+    let actualRoute: PlannedRoute
     let duration: Duration
     let terminal: LiveSoakTerminal
     let expectedMarker: String
@@ -671,13 +671,13 @@ private struct LiveConnectorAuditEnvironment {
 
 private struct LiveSoakPrompt: Sendable {
     let label: String
-    let expectedIntent: ChatQueryIntent
+    let expectedRoute: PlannedRoute
     let prompt: String
 }
 
 private struct LiveSoakOutcome: Sendable {
     let prompt: LiveSoakPrompt
-    let actualIntent: ChatQueryIntent
+    let actualRoute: PlannedRoute
     let duration: Duration
     let terminal: LiveSoakTerminal
 }

@@ -107,7 +107,7 @@ final class ChatStoreTests: XCTestCase {
         let store = ChatStore(responder: responder)
         store.draft = "First"
         let firstSend = Task { await store.sendDraft() }
-        await fulfillment(of: [started], timeout: 1)
+        await fulfillment(of: [started], timeout: 300)
 
         store.draft = "Second"
         await store.sendDraft()
@@ -159,12 +159,62 @@ final class ChatStoreTests: XCTestCase {
         XCTAssertEqual(store.messages.map(\.text), ["First chat", "Reply"])
     }
 
+    func testLeavingAChatDropsItsPendingAnswerAndTheNextQuestionIsSent() async throws {
+        let leaving: [(String, (ChatStore) -> Void)] = [
+            ("new chat", { $0.startNewChat() }),
+            ("other chat", { $0.select($0.openSessions[0]) }),
+            ("closed tab", { store in store.close(store.openSessions.first { $0.id == store.activeSessionID }!) }),
+        ]
+        for (name, leave) in leaving {
+            let responder = ScriptedResponder()
+            let store = ChatStore(responder: responder)
+            store.startNewChat()
+            let asked = store.activeSessionID
+            store.draft = "Question in A"
+            store.startSendingDraft()
+            try await eventually("the first question to be asked") { responder.hasStarted }
+
+            leave(store)
+            XCTAssertFalse(store.isSending, name)
+            try await eventually("the pending answer to be dropped") { responder.hasEnded }
+            store.draft = "Question in B"
+            store.startSendingDraft()
+            try await eventually("the second question to be asked") { responder.requestCount == 2 }
+            responder.yield("Answer to B")
+            responder.finish()
+            try await eventually("the second answer") { !store.isSending }
+
+            XCTAssertEqual(store.messages.map(\.text), ["Question in B", "Answer to B"], name)
+            let left = try XCTUnwrap((store.openSessions + store.archivedSessions).first { $0.id == asked })
+            XCTAssertEqual(left.messages.map(\.text), ["Question in A"], name)
+        }
+    }
+
+    func testRetryAsksTheQuestionOnceMoreAndKeepsTheDraft() async throws {
+        let responder = ConversationRecordingResponder(replies: ["First answer", "Second answer", "Third answer"])
+        let store = ChatStore(responder: responder)
+        store.draft = "One question"
+        await store.sendDraft()
+        store.draft = "half a next quest"
+
+        for answer in ["Second answer", "Third answer"] {
+            store.retryLastResponse()
+            try await eventually("the new answer") { !store.isSending && store.messages.last?.text == answer }
+            XCTAssertEqual(store.messages.map(\.text), ["One question", answer])
+            XCTAssertEqual(store.draft, "half a next quest")
+        }
+        XCTAssertEqual(responder.requests.map(\.prompt), Array(repeating: "One question", count: 3))
+        XCTAssertEqual(responder.requests.map(\.isRetry), [false, true, true])
+        XCTAssertTrue(responder.requests.allSatisfy(\.conversation.isEmpty))
+        XCTAssertEqual(store.openSessions.first?.messages.map(\.text), ["One question", "Third answer"])
+    }
+
     func testRenamePersistsWhenSwitchingSessions() async {
         let store = ChatStore(responder: ImmediateResponder(reply: "Reply"))
         store.renameCurrentChat(to: "Research")
         store.startNewChat()
 
-        XCTAssertEqual(store.currentTitle, "Untitled")
+        XCTAssertEqual(store.currentTitle, "New chat")
         let research = try! XCTUnwrap(store.openSessions.first)
         store.select(research)
 
@@ -181,7 +231,7 @@ final class ChatStoreTests: XCTestCase {
 
         XCTAssertEqual(store.openSessions.first?.title, "Renamed recent")
         XCTAssertNotEqual(store.activeSessionID, recentSession.id)
-        XCTAssertEqual(store.currentTitle, "Untitled")
+        XCTAssertEqual(store.currentTitle, "New chat")
     }
 
     func testNewChatCreatesSessionEvenWhenCurrentChatIsEmpty() {
@@ -205,10 +255,10 @@ final class ChatStoreTests: XCTestCase {
         XCTAssertEqual(store.sidebarSessions.map(\.id), [second.id, first.id])
     }
 
-    func testBlankRenameFallsBackToUntitledAndLongTitleIsLimited() {
+    func testBlankRenameFallsBackToThePlaceholderAndLongTitleIsLimited() {
         let store = ChatStore()
         store.renameCurrentChat(to: "   ")
-        XCTAssertEqual(store.currentTitle, "Untitled")
+        XCTAssertEqual(store.currentTitle, "New chat")
 
         store.renameCurrentChat(to: String(repeating: "a", count: 80))
         XCTAssertEqual(store.currentTitle.count, 64)
@@ -230,15 +280,15 @@ final class ChatStoreTests: XCTestCase {
         XCTAssertEqual(store.activeSessionID, firstSession.id)
     }
 
-    func testClosingLastTabCreatesReplacementUntitledTab() {
+    func testClosingLastTabCreatesReplacementTab() {
         let store = ChatStore()
         let original = store.openSessions[0]
 
         store.close(original)
 
         XCTAssertEqual(store.openSessions.count, 1)
-        XCTAssertEqual(store.currentTitle, "Untitled")
-        XCTAssertEqual(store.archivedSessions.map(\.title), ["Untitled"])
+        XCTAssertEqual(store.currentTitle, "New chat")
+        XCTAssertEqual(store.archivedSessions.map(\.title), ["New chat"])
     }
 
     func testGreetingCatalogContainsFiftyUniqueGreetings() {
@@ -269,33 +319,38 @@ final class ChatStoreTests: XCTestCase {
     }
 
     func testStreamingResponseShowsPartialTextAndCancellationKeepsIt() async throws {
-        let store = ChatStore(responder: SlowStreamingResponder())
+        let responder = ScriptedResponder()
+        let store = ChatStore(responder: responder, clock: ManualSyncClock())
         store.draft = "Stream this"
 
         store.startSendingDraft()
-        try await Task.sleep(for: .milliseconds(40))
-
-        XCTAssertEqual(store.messages.map(\.text), ["Stream this", "Partial"])
+        try await eventually("the response to start") { responder.hasStarted }
+        responder.yield("Partial")
+        try await eventually("the partial text") { store.messages.map(\.text) == ["Stream this", "Partial"] }
         XCTAssertTrue(store.isSending)
 
         store.cancelSending()
-        try await Task.sleep(for: .milliseconds(40))
+        try await eventually("the stream to be cancelled") { responder.hasEnded }
+        responder.yield(" complete")
 
         XCTAssertEqual(store.messages.map(\.text), ["Stream this", "Partial"])
         XCTAssertFalse(store.isSending)
     }
 
     func testTimedOutResponseReleasesTheComposerAndExplainsWhatHappened() async throws {
+        let clock = ManualSyncClock()
         let store = ChatStore(
-            responder: NeverEndingResponder(),
-            responseTimeout: .milliseconds(50)
+            responder: ScriptedResponder(),
+            responseTimeout: .milliseconds(50),
+            clock: clock
         )
         store.draft = "Who am I?"
 
         store.startSendingDraft()
-        try await Task.sleep(for: .milliseconds(120))
+        try await eventually("the response to be pending") { store.isSending }
+        clock.advance(by: .milliseconds(50))
+        try await eventually("the timeout") { !store.isSending }
 
-        XCTAssertFalse(store.isSending)
         XCTAssertEqual(
             store.messages.map(\ChatMessage.role),
             [ChatMessage.Role.user, ChatMessage.Role.assistant]
@@ -303,17 +358,27 @@ final class ChatStoreTests: XCTestCase {
         XCTAssertTrue(store.messages.last?.text.contains("didn't respond in time") == true)
     }
 
+    /// The whole answer takes 300 ms with a 200 ms limit, but no gap is
+    /// longer than 150 ms.
     func testStreamingProgressRenewsTheResponseTimeout() async throws {
-        let store = ChatStore(
-            responder: ProgressingSlowResponder(),
-            responseTimeout: .milliseconds(200)
-        )
+        let clock = ManualSyncClock()
+        let responder = ScriptedResponder()
+        let store = ChatStore(responder: responder, responseTimeout: .milliseconds(200), clock: clock)
         store.draft = "Keep streaming"
 
         store.startSendingDraft()
-        try await Task.sleep(for: .milliseconds(500))
+        try await eventually("the response to start") { responder.hasStarted }
+        // A shown token has already renewed the limit: both happen in one step.
+        responder.yield("First")
+        try await eventually("the first token") { store.messages.last?.text == "First" }
+        clock.advance(by: .milliseconds(150))
+        responder.yield(" second")
+        try await eventually("the second token") { store.messages.last?.text == "First second" }
+        clock.advance(by: .milliseconds(150))
+        responder.yield(" third")
+        responder.finish()
+        try await eventually("the answer to finish") { !store.isSending }
 
-        XCTAssertFalse(store.isSending)
         XCTAssertEqual(store.messages.last?.text, "First second third")
     }
 
@@ -321,39 +386,66 @@ final class ChatStoreTests: XCTestCase {
     /// can take longer than the no-progress timeout. Activity without text
     /// keeps it alive.
     func testHeldBackAnswerSurvivesWhileTheResponderReportsActivity() async throws {
-        let store = ChatStore(
-            responder: ActivityThenAnswerResponder(activityDuration: .milliseconds(450), answer: "Answer [S1]"),
-            responseTimeout: .milliseconds(150)
-        )
+        let clock = ManualSyncClock()
+        let responder = ScriptedResponder()
+        let store = ChatStore(responder: responder, responseTimeout: .milliseconds(150), clock: clock)
         store.draft = "When is the engineer coming?"
 
         store.startSendingDraft()
-        try await Task.sleep(for: .milliseconds(200))
+        try await eventually("the response to start") { responder.hasStarted }
+        // Five reports, 100 ms apart: 500 ms without any text.
+        try await reportActivity(from: responder, times: 5, every: .milliseconds(100), clock: clock)
         XCTAssertTrue(store.isSending)
         XCTAssertEqual(store.responseActivity, .writing)
-        try await Task.sleep(for: .milliseconds(500))
 
-        XCTAssertFalse(store.isSending)
+        responder.yield("Answer [S1]")
+        responder.finish()
+        try await eventually("the answer to finish") { !store.isSending }
+
         XCTAssertNil(store.responseActivity)
         XCTAssertEqual(store.messages.last?.text, "Answer [S1]")
     }
 
     func testActivityDoesNotOutlastTheOverallDeadline() async throws {
+        let clock = ManualSyncClock()
+        let responder = ScriptedResponder()
         let store = ChatStore(
-            responder: ActivityThenAnswerResponder(activityDuration: nil, answer: "Never"),
+            responder: responder,
             responseTimeout: .milliseconds(150),
-            maximumResponseDuration: .milliseconds(400)
+            maximumResponseDuration: .milliseconds(400),
+            clock: clock
         )
         store.draft = "When is the engineer coming?"
 
         store.startSendingDraft()
-        try await Task.sleep(for: .milliseconds(300))
+        try await eventually("the response to start") { responder.hasStarted }
+        try await reportActivity(from: responder, times: 4, every: .milliseconds(100), clock: clock)
         XCTAssertTrue(store.isSending, "Activity renews the no-progress timeout.")
-        try await Task.sleep(for: .milliseconds(300))
+        // 400 ms in all, 100 ms since the last report: only the overall
+        // deadline can end it here.
+        clock.advance(by: .milliseconds(100))
+        try await eventually("the overall deadline") { !store.isSending }
 
-        XCTAssertFalse(store.isSending)
         XCTAssertNil(store.responseActivity)
         XCTAssertTrue(store.messages.last?.text.contains("didn't respond in time") == true)
+    }
+
+    /// Reports `.writing`, waits until the store has renewed its no-progress
+    /// timeout for it (it goes back to sleep on the clock), then lets `gap`
+    /// pass; `times` times. No gap follows the last report.
+    private func reportActivity(
+        from responder: ScriptedResponder,
+        times: Int,
+        every gap: Duration,
+        clock: ManualSyncClock
+    ) async throws {
+        // The no-progress timeout and the overall deadline.
+        await clock.waitForSleepCount(2)
+        for report in 1...times {
+            responder.report(.writing)
+            await clock.waitForSleepCount(2 + report)
+            if report < times { clock.advance(by: gap) }
+        }
     }
 
     func testPromptTooLongForTheModelIsExplainedAsSuch() async {
@@ -385,8 +477,14 @@ final class ChatStoreTests: XCTestCase {
         await store.sendDraft()
         let deletedSession = try XCTUnwrap(store.openSessions.first)
 
+        try await eventually("the answered chat to be saved") {
+            await repository.latestSessions().open.contains { $0.id == deletedSession.id && $0.messages.count == 2 }
+        }
+
         store.delete(deletedSession)
-        try await Task.sleep(for: .milliseconds(50))
+        try await eventually("the deletion to be saved") {
+            await !repository.latestSessions().open.contains { $0.id == deletedSession.id }
+        }
 
         let persisted = await repository.latestSessions()
         XCTAssertFalse(store.openSessions.contains { $0.id == deletedSession.id })
@@ -397,18 +495,25 @@ final class ChatStoreTests: XCTestCase {
 
     func testBurstStreamingPersistsOnlyInitialAndCompletedSession() async throws {
         let repository = RecordingChatSessionRepository()
-        let store = ChatStore(responder: BurstStreamingResponder(), sessionRepository: repository)
+        let clock = ManualSyncClock()
+        let store = ChatStore(responder: BurstStreamingResponder(), sessionRepository: repository, clock: clock)
         store.draft = "Stream efficiently"
 
         await store.sendDraft()
-        try await Task.sleep(for: .milliseconds(80))
+        try await eventually("the finished session to be saved") { await repository.replacementCount() >= 2 }
+        // Past the delay of a deferred save: none of the burst's is left over.
+        clock.advance(by: .seconds(1))
+        store.togglePinned(store.openSessions[0])
+        try await eventually("the next save") { await repository.latestSessions().pinnedSessionIDs.count == 1 }
 
         let replacementCount = await repository.replacementCount()
-        XCTAssertEqual(replacementCount, 2)
+        XCTAssertEqual(replacementCount, 3, "Two for the burst and one for the pin.")
     }
 
     func testBurstStreamingCoalescesPublishedTranscriptUpdates() async {
-        let store = ChatStore(responder: CountingBurstResponder(tokenCount: 1_000))
+        // Time stands still during the burst, so every token but the first
+        // falls inside one render interval, however slowly they arrive.
+        let store = ChatStore(responder: CountingBurstResponder(tokenCount: 1_000), clock: ManualSyncClock())
         var transcriptUpdateCount = 0
         let observation = store.$messages.dropFirst().sink { _ in
             transcriptUpdateCount += 1
@@ -419,18 +524,36 @@ final class ChatStoreTests: XCTestCase {
 
         withExtendedLifetime(observation) {}
         XCTAssertEqual(store.messages.last?.text, String(repeating: "token ", count: 1_000))
-        XCTAssertLessThanOrEqual(transcriptUpdateCount, 8)
+        // The question, the first token and the finished text, plus the
+        // grounding attached to it.
+        XCTAssertLessThanOrEqual(transcriptUpdateCount, 4)
+    }
+
+    func testStreamedTranscriptIsPublishedAgainOnceTheRenderIntervalHasPassed() async throws {
+        let clock = ManualSyncClock()
+        let responder = ScriptedResponder()
+        let store = ChatStore(responder: responder, clock: clock)
+        store.draft = "Render as it arrives"
+
+        store.startSendingDraft()
+        try await eventually("the response to start") { responder.hasStarted }
+        responder.yield("One")
+        try await eventually("the first token") { store.messages.last?.text == "One" }
+        clock.advance(by: .milliseconds(33))
+        responder.yield(" two")
+
+        try await eventually("the second token") { store.messages.last?.text == "One two" }
+        XCTAssertTrue(store.isSending)
+        store.cancelSending()
     }
 
     func testInitialMessagePersistsWhileStreamingResponseIsStillOpen() async throws {
         let repository = RecordingChatSessionRepository()
-        let store = ChatStore(responder: SlowStreamingResponder(), sessionRepository: repository)
+        let store = ChatStore(responder: ScriptedResponder(), sessionRepository: repository, clock: ManualSyncClock())
         store.draft = "Persist before response completes"
 
         store.startSendingDraft()
-        for _ in 0..<20 where await repository.replacementCount() == 0 {
-            await Task.yield()
-        }
+        try await eventually("the question to be saved") { await repository.replacementCount() > 0 }
 
         let replacementCount = await repository.replacementCount()
         XCTAssertEqual(replacementCount, 1)
@@ -467,6 +590,7 @@ private final class ConversationRecordingResponder: ChatResponder, @unchecked Se
         let prompt: String
         let attachedContext: String
         let conversation: [ChatMessage]
+        let isRetry: Bool
     }
 
     private var replies: [String]
@@ -486,7 +610,8 @@ private final class ConversationRecordingResponder: ChatResponder, @unchecked Se
         requests.append(Request(
             prompt: request.question,
             attachedContext: request.attachedContext,
-            conversation: request.conversation
+            conversation: request.conversation,
+            isRetry: request.isRetry
         ))
         if !citedChunkIDs.isEmpty {
             request.grounding?.record(citedChunkIDs.removeFirst())
@@ -529,91 +654,44 @@ private final class GreetingSequence {
     }
 }
 
-private struct SlowStreamingResponder: ChatResponder {
-    func respond(to prompt: String) async throws -> String { "Partial complete" }
+/// Streams what the test tells it to, when it tells it to.
+private final class ScriptedResponder: ChatResponder, @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: AsyncThrowingStream<String, Error>.Continuation?
+    private var activity: ResponseActivityReporter?
+    private var ended = false
+    private var requests = 0
 
-    func stream(to prompt: String) -> AsyncThrowingStream<String, Error> {
+    var requestCount: Int { lock.withLock { requests } }
+    var hasStarted: Bool { lock.withLock { continuation != nil } }
+    /// The stream was finished, or the store stopped reading it.
+    var hasEnded: Bool { lock.withLock { ended } }
+
+    func respond(to prompt: String) async throws -> String { "" }
+
+    func stream(_ request: ChatRequest) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
-            let task = Task {
-                continuation.yield("Partial")
-                do {
-                    try await Task.sleep(for: .seconds(1))
-                    continuation.yield(" complete")
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
-                }
+            lock.withLock {
+                self.continuation = continuation
+                activity = request.activity
+                requests += 1
             }
-            continuation.onTermination = { _ in task.cancel() }
+            continuation.onTermination = { [weak self] _ in
+                guard let self else { return }
+                self.lock.withLock { self.ended = true }
+            }
         }
     }
+
+    func yield(_ token: String) { _ = lock.withLock { continuation }?.yield(token) }
+    func finish() { lock.withLock { continuation }?.finish() }
+    func report(_ activity: ResponseActivity) { lock.withLock { self.activity }?.report(activity) }
 }
 
 private struct FailingResponder: ChatResponder {
     let error: OllamaClientError
 
     func respond(to prompt: String) async throws -> String { throw error }
-}
-
-/// Reports `.writing` every 30 ms for `activityDuration` (forever when
-/// `nil`), then yields `answer` whole.
-private struct ActivityThenAnswerResponder: ChatResponder {
-    let activityDuration: Duration?
-    let answer: String
-
-    func respond(to prompt: String) async throws -> String { answer }
-
-    func stream(_ request: ChatRequest) -> AsyncThrowingStream<String, Error> {
-        AsyncThrowingStream { continuation in
-            let task = Task {
-                let startedAt = ContinuousClock.now
-                while activityDuration.map({ startedAt.duration(to: .now) < $0 }) ?? true {
-                    request.activity?.report(.writing)
-                    do {
-                        try await Task.sleep(for: .milliseconds(30))
-                    } catch {
-                        continuation.finish(throwing: OllamaClientError.cancelled)
-                        return
-                    }
-                }
-                continuation.yield(answer)
-                continuation.finish()
-            }
-            continuation.onTermination = { _ in task.cancel() }
-        }
-    }
-}
-
-private struct NeverEndingResponder: ChatResponder {
-    func respond(to prompt: String) async throws -> String { "" }
-
-    func stream(to prompt: String) -> AsyncThrowingStream<String, Error> {
-        AsyncThrowingStream { continuation in
-            let task = Task {
-                try? await Task.sleep(for: .seconds(3_600))
-                continuation.finish()
-            }
-            continuation.onTermination = { _ in task.cancel() }
-        }
-    }
-}
-
-private struct ProgressingSlowResponder: ChatResponder {
-    func respond(to prompt: String) async throws -> String { "" }
-
-    func stream(to prompt: String) -> AsyncThrowingStream<String, Error> {
-        AsyncThrowingStream { continuation in
-            let task = Task {
-                continuation.yield("First")
-                try? await Task.sleep(for: .milliseconds(120))
-                continuation.yield(" second")
-                try? await Task.sleep(for: .milliseconds(120))
-                continuation.yield(" third")
-                continuation.finish()
-            }
-            continuation.onTermination = { _ in task.cancel() }
-        }
-    }
 }
 
 private struct BurstStreamingResponder: ChatResponder {

@@ -272,6 +272,8 @@ enum EvalReportRenderer {
         - Questions run: \(report.questions.count)
         - Questions skipped: \(report.skipped.count)\(skippedDetail.isEmpty ? "" : " (\(skippedDetail))")
         - Expectations computed from this index: \(derivedLine(report))
+        - Relevance: \(relevanceLine(report))
+        - Within latency budget: \(EvalRatio(report.questions.map(\.withinLatencyBudget)).rendered)
         - Fact-line reads failed: \(report.factLineReadFailures ?? 0)\((report.factLineReadFailures ?? 0) > 0 ? " (those questions were scored with the stricter citation rule)" : "")
 
         hit@6, hit@16 and MRR count only questions with an `expectedItemTitle` for which retrieval ran; evidence hit and both citation hits count every question with an `expectedItemTitle`. "Citation hit" counts an answer citing the expected item, an alternate item, or a block that holds the expected facts and is tied to the expected item; "Citation hit (expected item)" counts only the expected item. "Answer correct (model)" counts a raw-evidence fallback as wrong. "Semantic" counts questions where vector search contributed at least one candidate, out of those for which a semantic step ran. "Citation supported" counts model answers whose every cited sentence its blocks backed the first time, out of those checked. Per-question metrics are in the sibling `.json`.
@@ -290,6 +292,22 @@ enum EvalReportRenderer {
         let byOperation = Dictionary(grouping: operations, by: \.self).mapValues(\.count)
         let detail = byOperation.keys.sorted().map { "\($0) \(byOperation[$0] ?? 0)" }.joined(separator: ", ")
         return detail.isEmpty ? "0" : "\(operations.count) (\(detail))"
+    }
+
+    /// Irrelevant citations and irrelevant evidence over the questions with a
+    /// relevance label, by whether the question is general.
+    static func relevanceLine(_ report: EvalRunReport) -> String {
+        func line(_ name: String, _ scores: [EvalQuestionScore]) -> String? {
+            EvalRelevanceScore.total(scores.map(\.relevance)).map { total in
+                "\(name): irrelevant citations \(EvalRatio(hits: total.irrelevantCitations, total: total.citations).rendered), "
+                    + "irrelevant evidence sent \(EvalRatio(hits: total.irrelevantEvidence, total: total.evidence).rendered)"
+            }
+        }
+        let lines = [
+            line("personal", report.questions.filter { $0.category != .public }),
+            line("general", report.questions.filter { $0.category == .public }),
+        ].compactMap { $0 }
+        return lines.isEmpty ? "no labels" : lines.joined(separator: "; ")
     }
 
     static func json(_ report: EvalRunReport) throws -> Data {

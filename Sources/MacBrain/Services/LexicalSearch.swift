@@ -96,6 +96,9 @@ enum LexicalQuery {
             .joined(separator: requiringAllTerms ? " AND " : " OR ")
     }
 
+    /// Whether search leaves `word` (lowercased) out of a question.
+    static func isStopWord(_ word: String) -> Bool { stopWords.contains(word) }
+
     private static let stopWords: Set<String> = [
         "a", "an", "and", "are", "about", "can", "could", "do", "does", "for", "from", "give", "how",
         "i", "in", "is", "it", "me", "my", "of", "on", "please", "show", "tell", "that", "the", "there",
@@ -104,6 +107,8 @@ enum LexicalQuery {
         "all", "also", "am", "any", "as", "at", "be", "been", "but", "by", "had", "has", "have",
         "he", "her", "his", "if", "into", "its", "just", "not", "or", "our", "she", "so", "some",
         "than", "their", "them", "then", "these", "they", "those", "we",
+        // "How much is the deposit?": no receipt says "much".
+        "much", "many",
     ]
 }
 

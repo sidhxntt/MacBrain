@@ -24,6 +24,7 @@ struct ConnectorAdversarialE2ETests {
     @Test(
         "Connector responses preserve facts, provenance, freshness, authorization, and isolation",
         .serialized,
+        .hangGuard,
         arguments: ConnectorAdversarialMatrix.cases
     )
     func runMatrixCase(item: ConnectorAdversarialCase) async throws {
@@ -32,10 +33,12 @@ struct ConnectorAdversarialE2ETests {
         let environment = try ConnectorAuditEnvironment()
         defer { environment.removeTemporaryFiles() }
 
-        #expect(
-            ChatQueryIntentRouter().route(prompt: item.prompt, conversation: []).intent == item.expectedIntent,
-            "\(item.id) routed incorrectly"
-        )
+        let plan = LocalQueryPlanner().plan(prompt: item.prompt, records: [], conversation: [])
+        if item.isRestricted {
+            #expect(PlannedRoute(plan) == .restricted, "\(item.id) routed incorrectly")
+        } else {
+            #expect(plan == .evidenceSearch(scope: [item.kind]), "\(item.id) routed incorrectly")
+        }
 
         switch item.dimension {
         case .facts, .sourceType, .citations, .crossSourceIsolation:
@@ -231,34 +234,21 @@ private struct ConnectorAuditEnvironment {
             selectedEmbeddingModel: { "controlled-embedding" },
             fallback: ConnectorAuditFallbackResponder(),
             systemProfileProvider: ConnectorAuditSystemProfileProvider(),
-            providerStatusTimeout: .milliseconds(250),
-            retrievalTimeout: .milliseconds(500)
+            // The clock stands still: a step that is only slow on a busy Mac
+            // is never given up, and one that hangs ends at the time limit
+            // of the test.
+            clock: ManualSyncClock()
         )
-        return try await withThrowingTaskGroup(of: String.self) { group in
-            group.addTask {
-                var response = ""
-                for try await token in responder.stream(to: prompt) {
-                    response.append(token)
-                }
-                return response
-            }
-            group.addTask {
-                try await Task.sleep(for: .seconds(2))
-                throw ConnectorAuditError.timedOut
-            }
-            let first = try await group.next() ?? ""
-            group.cancelAll()
-            return first
+        var response = ""
+        for try await token in responder.stream(to: prompt) {
+            response.append(token)
         }
+        return response
     }
 
     func removeTemporaryFiles() {
         try? FileManager.default.removeItem(at: directory)
     }
-}
-
-private enum ConnectorAuditError: Error {
-    case timedOut
 }
 
 private struct ConnectorAuditProvider: InferenceProvider {

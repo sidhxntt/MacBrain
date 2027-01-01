@@ -15,6 +15,8 @@ struct OllamaSetupView: View {
                     modelSelection
                 }
 
+                ModelChangeNoticeView(store: store)
+
                 if let download = store.download {
                     downloadProgress(download)
                 }

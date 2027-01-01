@@ -82,7 +82,7 @@ final class FollowUpRetrievalTests: XCTestCase {
     }
 
     func testFollowUpKeepsAtMostTwoCitedChunksTheFreshSearchMissed() async throws {
-        let fixture = try await makeFixture(answers: ["He is coming on Thursday. [S2]"])
+        let fixture = try await makeFixture(answers: ["He is coming on Thursday. [S1]"])
         let plumber = try await fixture.chunkID(titled: "Plumber quote")
         let bookClub = try await fixture.chunkID(titled: "Book club")
         let dentist = try await fixture.chunkID(titled: "Dentist")
@@ -104,8 +104,8 @@ final class FollowUpRetrievalTests: XCTestCase {
         XCTAssertEqual(trace.plan, .evidenceSearch(scope: [.appleNotes]))
         XCTAssertEqual(
             trace.evidence.map(\.item.documentTitle),
-            ["Sunday lunch", "Plumber quote", "Book club"],
-            "Fresh evidence keeps its rank; two cited chunks follow, the third is dropped."
+            ["Plumber quote", "Book club", "Sunday lunch"],
+            "What the follow-up points back to leads: two cited chunks, the third is dropped, then fresh evidence."
         )
         XCTAssertEqual(trace.evidence.map(\.citationID), ["S1", "S2", "S3"])
         XCTAssertTrue(trace.evidence.allSatisfy { $0.item.documentID != nil && $0.item.sourceID != nil })

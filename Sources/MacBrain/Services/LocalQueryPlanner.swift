@@ -20,8 +20,16 @@ struct LocalQueryPlanner: Sendable {
         }
 
         let normalized = SourceVocabulary.normalize(prompt)
-        if Self.casualPrompts.contains(normalized.text) || Self.isAcknowledgement(prompt, normalized) {
+        if Self.casualPrompts.contains(normalized.text) || SmallTalkReply.reply(to: prompt) != nil
+            || Self.asksAboutTheAssistant(normalized) {
             return .casual
+        }
+        // "And on 3 May?", "And reminders?" after a typed question: the
+        // same operation with the new date or noun.
+        if let question = TypedFollowUp(dates: structuredRouter.dateResolver)
+            .question(for: prompt, conversation: conversation),
+           case .connector(let operation, let scope) = plan(prompt: question, records: records, conversation: []) {
+            return .connector(operation, scope: scope)
         }
         if let systemPlan = systemPlan(for: normalized) {
             return .system(systemPlan)
@@ -58,10 +66,13 @@ struct LocalQueryPlanner: Sendable {
             : nil
         // A count bounded by a date the typed operations could not take
         // ("how many photos of the beach on 3 March") is never answered
-        // with the undated index count: evidence search answers it.
+        // with the undated index count: evidence search answers it. Neither
+        // is one about a topic ("how many notes about sailing").
+        let countsWholeSource = WholeSourceCount(vocabulary: SourceVocabulary(records: records), kinds: scope ?? [])
+            .isAsked(by: prompt)
         let datedCount = structuredRouter.dateResolver.bestMatch(in: prompt, preferring: .past) != nil
         if let operation = connectorOperation(
-            for: normalized, scope: scope, nounScope: nounScope, allowsIndexCount: !datedCount
+            for: normalized, scope: scope, nounScope: nounScope, allowsIndexCount: !datedCount && countsWholeSource
         ) {
             return .connector(operation, scope: scope ?? (operation == .count ? nil : nounScope))
         }
@@ -92,6 +103,27 @@ struct LocalQueryPlanner: Sendable {
         // lexical-first evidence path. Acceptance later decides whether local
         // evidence is strong enough to influence the answer.
         return .evidenceSearch(scope: scope)
+    }
+
+    /// The user's events a question asks about, by name: "Which pier does my
+    /// next ferry sail from?", "Do I have any concerts in May?". They lead
+    /// the evidence; they never end the search, because a note, a mail or a
+    /// chat may name an earlier or another one.
+    func eventsAsked(in prompt: String) -> EventQuery? {
+        let normalized = SourceVocabulary.normalize(prompt)
+        if let query = structuredRouter.eventLookup(prompt: prompt, normalized: normalized) { return query }
+        return structuredRouter.nextEventTopic(in: normalized).map {
+            EventQuery(
+                range: .upcoming(now: structuredRouter.dateResolver.currentDate, timeZone: structuredRouter.dateResolver.timeZone),
+                topic: $0, order: .oldestFirst, limit: 1
+            )
+        }
+    }
+
+    /// A follow-up that only gives another date ("And on the 9th?") as the
+    /// question it continues, with that date; `nil` for any other prompt.
+    func redatedQuestion(_ prompt: String, conversation: [ChatMessage]) -> String? {
+        TypedFollowUp(dates: structuredRouter.dateResolver).redatedQuestion(for: prompt, conversation: conversation)
     }
 
     /// The conversation context a follow-up is retrieved with, or `nil` when
@@ -156,7 +188,8 @@ struct LocalQueryPlanner: Sendable {
             "storage space", "cpu load",
             "mac uptime", "battery status", "network interfaces", "macos version",
             "what mac model", "which mac model", "apps are running", "applications are running",
-            "been running", "running since", "last boot"
+            "been running", "running since", "last boot", "application is active", "app is active",
+            "swap is used", "swap is in use", "swap am i using"
         ])
         guard personalSignal || quantitativeSignal else { return nil }
 
@@ -269,11 +302,25 @@ struct LocalQueryPlanner: Sendable {
 
     /// "That's great, thanks", "Perfect, thank you so much": thanks and
     /// praise with nothing to look up. A question mark keeps it a question.
-    private static func isAcknowledgement(_ prompt: String, _ normalized: NormalizedSourcePrompt) -> Bool {
+    static func isAcknowledgement(_ prompt: String, _ normalized: NormalizedSourcePrompt) -> Bool {
         guard !prompt.contains("?"), !normalized.tokens.isEmpty,
               normalized.tokens.count <= 8,
               normalized.tokens.contains(where: acknowledgementWords.contains) else { return false }
         return normalized.tokens.allSatisfy { acknowledgementWords.contains($0) || acknowledgementFillers.contains($0) }
+    }
+
+    /// "What can you do?", "Do you send my data to the cloud?": about the
+    /// assistant itself, whose answer is in no record.
+    private static func asksAboutTheAssistant(_ normalized: NormalizedSourcePrompt) -> Bool {
+        let text = normalized.text
+        if ["what can you do", "what do you do", "how do you work", "what are you able to do", "how can you help",
+            "how can you help me", "what can you help with", "what can you help me with"].contains(text) { return true }
+        let aboutData = ["my data", "my information", "my files", "my notes", "my messages", "anything", "data"]
+        let handling = ["send", "upload", "share", "store", "keep", "collect", "leave", "sell"]
+        return (text.hasPrefix("do you ") || text.hasPrefix("are you ") || text.hasPrefix("does my data ") || text.hasPrefix("is my data "))
+            && normalized.containsAnyPhrase(aboutData)
+            && (normalized.containsAnyPhrase(handling + ["sending", "uploading", "sharing", "storing", "collecting"]))
+            && normalized.containsAnyPhrase(["cloud", "internet", "server", "servers", "online", "anyone", "anywhere", "this mac", "openai", "google", "third parties"])
     }
 
     private static let acknowledgementWords: Set<String> = [

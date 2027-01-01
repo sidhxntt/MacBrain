@@ -32,6 +32,13 @@ struct EvalQuestion: Codable, Equatable, Sendable {
     /// file, so a count or a newest item written for one snapshot still
     /// scores correctly on a later one. See `EvalDerivedExpectation`.
     let derive: EvalDerivedExpectation?
+    /// Optional. Titles (case-insensitive substrings, any connector) of
+    /// every item that is about the question; `[]` when none is, as for a
+    /// general question. Any other item cited or shown to the model counts
+    /// as irrelevant (`EvalRelevanceScore`). Absent: not scored.
+    let relevantTitles: [String]?
+    /// Optional. The longest the answer may take, in milliseconds.
+    let latencyBudgetMs: Int?
 
     init(
         id: String,
@@ -43,7 +50,9 @@ struct EvalQuestion: Codable, Equatable, Sendable {
         category: Category,
         followUpOf: String? = nil,
         notes: String? = nil,
-        derive: EvalDerivedExpectation? = nil
+        derive: EvalDerivedExpectation? = nil,
+        relevantTitles: [String]? = nil,
+        latencyBudgetMs: Int? = nil
     ) {
         self.id = id
         self.question = question
@@ -55,6 +64,8 @@ struct EvalQuestion: Codable, Equatable, Sendable {
         self.followUpOf = followUpOf
         self.notes = notes
         self.derive = derive
+        self.relevantTitles = relevantTitles
+        self.latencyBudgetMs = latencyBudgetMs
     }
 
     /// The same entry with the expectations `derive` computed: `facts`
@@ -72,7 +83,9 @@ struct EvalQuestion: Codable, Equatable, Sendable {
             category: category,
             followUpOf: followUpOf,
             notes: notes,
-            derive: derive
+            derive: derive,
+            relevantTitles: relevantTitles,
+            latencyBudgetMs: latencyBudgetMs
         )
     }
 

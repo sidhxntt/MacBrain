@@ -71,6 +71,23 @@ struct SystemProfile: Sendable, Equatable {
         """
     }
 
+    /// What instructions written for older Macs get wrong on this one. The
+    /// local model knows the Intel steps far better and gives them for any
+    /// Mac, even when told the processor; it follows a plain list of how
+    /// each of these is done on this Mac. Empty for an Intel Mac.
+    var hardwareNotes: String {
+        guard processor.hasPrefix("Apple ") || architecture == "arm64" else { return "" }
+        return """
+        This Mac has Apple silicon, not an Intel processor. Steps for Intel Macs do not work on it. On this Mac:
+        - Resetting the SMC: not possible and not needed, Apple silicon has none; a restart does the same.
+        - Resetting NVRAM or PRAM: not possible with keys and not needed on Apple silicon; a restart does the same.
+        - Safe mode: shut down, hold the power button until the startup options appear, select the disk, then hold Shift and click Continue in Safe Mode. Holding Shift while starting does nothing.
+        - Recovery: shut down, hold the power button until the startup options appear, then choose Options. Command-R does nothing.
+        - Boot Camp: not available; Windows runs only in a virtual machine.
+        - Target Disk Mode: not available; Share Disk in recovery replaces it.
+        """
+    }
+
     /// Today's date, weekday and time in the profile's time zone, with the
     /// neighbouring days spelled out so the model does no date arithmetic for
     /// "yesterday" and "tomorrow".

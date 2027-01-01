@@ -103,7 +103,9 @@ struct EvidenceAcceptancePolicy: Sendable {
                 basis: .scope
             )
         }
-        if hasMatchingDistinctiveIdentifier(prompt: prompt, evidence: lexical.evidence) {
+        if hasMatchingDistinctiveIdentifier(
+            prompt: prompt, evidence: lexical.evidence, isAboutUser: QuestionForm(prompt).isPersonal
+        ) {
             return EvidenceAcceptance(
                 accepted: true,
                 reason: "exact distinctive identifier matched",
@@ -219,7 +221,7 @@ struct EvidenceAcceptancePolicy: Sendable {
         guard !lexical.evidence.isEmpty else {
             return EvidenceAcceptance(accepted: false, reason: "no lexical evidence")
         }
-        if hasMatchingDistinctiveIdentifier(prompt: prompt, evidence: lexical.evidence) {
+        if hasMatchingDistinctiveIdentifier(prompt: prompt, evidence: lexical.evidence, isAboutUser: true) {
             return EvidenceAcceptance(accepted: true, reason: "exact distinctive identifier matched", basis: .identifier)
         }
         let form = questionForm(prompt, evidence: lexical.evidence)
@@ -501,41 +503,11 @@ struct EvidenceAcceptancePolicy: Sendable {
             "recipe", "list", "reminder", "event", "meeting", "file", "document",
         ])
 
-    func evaluate(
-        prompt: String,
-        intent: ChatQueryIntent,
-        lexical: EvidenceSearchResult
-    ) -> EvidenceAcceptance {
-        guard !lexical.evidence.isEmpty else {
-            return EvidenceAcceptance(accepted: false, reason: "no lexical evidence")
-        }
-
-        switch intent {
-        case .explicitLocal:
-            return EvidenceAcceptance(accepted: true, reason: "explicit local request with available evidence")
-        case .implicitLocal:
-            return evaluateImplicit(prompt: prompt, evidence: lexical.evidence)
-        case .general:
-            guard containsDistinctiveIdentifier(in: prompt) else {
-                return EvidenceAcceptance(
-                    accepted: false,
-                    reason: "general request has no distinctive local identifier"
-                )
-            }
-            return evaluateImplicit(prompt: prompt, evidence: lexical.evidence)
-        case .casual, .liveMac, .restricted:
-            return EvidenceAcceptance(accepted: false, reason: "intent does not permit local evidence")
-        }
-    }
-
     /// In a general-knowledge question accepted by identifier, only the
     /// chunks that hold the identifier ("What is COVID-19?").
     func chunksHoldingIdentifier(prompt: String, in result: EvidenceSearchResult) -> EvidenceSearchResult {
-        let identifiers = distinctiveIdentifiers(in: prompt).map { $0.lowercased() }
-        let kept = result.evidence.filter { item in
-            let text = [item.sourceTitle, item.sourcePath, item.excerpt].joined(separator: " ").lowercased()
-            return identifiers.contains { text.contains($0) }
-        }
+        guard let identifiers = DistinctiveIdentifiers(in: prompt) else { return result.replacing(evidence: []) }
+        let kept = result.evidence.filter { identifiers.tiesQuestion(to: [$0.sourceTitle, $0.sourcePath, $0.excerpt]) }
         return result.replacing(evidence: kept.enumerated().map { index, item in item.withCitationID("S\(index + 1)") })
     }
 
@@ -546,9 +518,24 @@ struct EvidenceAcceptancePolicy: Sendable {
     /// discuss last Tuesday?". `nil` for any other question, "What happened
     /// to interest rates last month?" included.
     func userTimeRange(of prompt: String, evidence: [RetrievalEvidence] = []) -> DatePhraseRange? {
+        userTimeReadings(of: prompt, evidence: evidence).first
+    }
+
+    /// `userTimeRange(of:evidence:)` with the other day an undated one may
+    /// mean (`dateReadings(of:)`).
+    func userTimeReadings(of prompt: String, evidence: [RetrievalEvidence] = []) -> [DatePhraseRange] {
         let form = questionForm(prompt, evidence: evidence)
-        guard form.refersToUserTime else { return nil }
-        return Self.dateRange(of: form)
+        return form.refersToUserTime ? dateReadings(of: form) : []
+    }
+
+    /// The day or week a question about the user names, whatever its verb
+    /// ("Which form did the bank ask me for on 3 May?"), in the order of
+    /// `dateReadings(of:)`. It only orders evidence the gate has already
+    /// accepted; what it accepts is `userTimeRange(of:evidence:)`'s to say.
+    func ownDayReadings(of prompt: String) -> [DatePhraseRange] {
+        let form = QuestionForm(prompt)
+        guard !Set(form.tokens).isDisjoint(with: ["i", "me", "my", "we", "us", "our"]) else { return [] }
+        return dateReadings(of: form).filter { [.day, .week].contains($0.granularity) }
     }
 
     /// The question's form, with a date that bounds something about a
@@ -559,19 +546,120 @@ struct EvidenceAcceptancePolicy: Sendable {
     /// a note edited then does not count.
     func questionForm(_ prompt: String, evidence: [RetrievalEvidence]) -> QuestionForm {
         let form = QuestionForm(prompt)
-        guard form.userTimeNeedsRecord, let range = Self.dateRange(of: form) else { return form }
+        guard form.userTimeNeedsRecord else { return form }
+        let readings = dateReadings(of: form)
         let topic = topicWords(of: form)
         guard !topic.isEmpty else { return form }
         let confirmed = evidence.contains { item in
-            isDatedRecordOfTheUser(item, form: form) && item.documentDate.map(range.contains) == true
+            isDatedRecordOfTheUser(item, form: form)
+                && readings.contains { item.documentDate.map($0.contains) == true }
                 && !distinctiveWords(in: Self.text(of: item)).isDisjoint(with: topic)
         }
         return confirmed ? form.confirmingUserTime() : form
     }
 
-    private static func dateRange(of form: QuestionForm) -> DatePhraseRange? {
-        DatePhraseResolver().bestMatch(in: form.tokens.joined(separator: " "), preferring: .past)?.range
+    /// `prompt` without its date phrases, whose words ("3", "May")
+    /// every record of that day holds.
+    func withoutDates(_ prompt: String) -> String {
+        var text = prompt
+        for match in DatePhraseResolver().allMatches(in: prompt, preferring: .past).reversed() {
+            text.replaceSubrange(match.phraseRange, with: " ")
+        }
+        return text
     }
+
+    /// The days the question's date may mean, the likelier one first; none
+    /// without a date.
+    ///
+    /// A date without a year is the latest one, unless the main verb looks
+    /// ahead (`verbLookingAhead`). Wording cannot settle it then: "What
+    /// am I paying for the car on 3 May?" may be about a mail of that day or
+    /// about a booking for it. So both days are given and the caller reads
+    /// the one the user's records are of. The past one leads when the
+    /// question names something that carries the day it was written.
+    ///
+    /// When the question holds nothing but its date and that verb ("What am
+    /// I doing on Friday?") nothing tells a record that answers it from any
+    /// other of the past day, so only the coming day is given.
+    private func dateReadings(of form: QuestionForm) -> [DatePhraseRange] {
+        let text = form.tokens.joined(separator: " ")
+        let dates = DatePhraseResolver()
+        guard let past = dates.bestMatch(in: text, preferring: .past)?.range else { return [] }
+        guard let verb = Self.verbLookingAhead(form.tokens),
+              let coming = dates.bestMatch(in: text, preferring: .upcoming)?.range, coming.interval != past.interval
+        else { return [past] }
+        guard Self.datedRecordNouns.isDisjoint(with: form.tokens) else { return [past, coming] }
+        let topic = topicWords(of: form).subtracting(Self.futureFillers.union([verb, "will", "shall"]).map(Self.stem))
+        return topic.isEmpty ? [coming] : [coming, past]
+    }
+
+    /// The question's main verb when it looks ahead: "doing" in "What am I
+    /// doing on 3 May?", "meet" in "Who will I meet on Friday?". A day without
+    /// a year is then as a rule the coming one (`dateReadings(of:)`).
+    ///
+    /// Only the verb decides. "Upcoming", "planned" and "scheduled" describe
+    /// a thing, and the day is as often the one of the mail about it ("Who
+    /// wrote to me on 3 May about the planned works?"). A verb in the past
+    /// anywhere, or a statement ("I am looking for …"), keeps the latest day.
+    private static func verbLookingAhead(_ tokens: [String]) -> String? {
+        guard !tokens.contains(where: isPastVerb) else { return nil }
+        for (index, word) in tokens.enumerated() {
+            if ["will", "shall"].contains(word) {
+                // "my will", "the will": a document.
+                if index == 0 || !["a", "the", "my", "his", "her", "their", "our"].contains(tokens[index - 1]) {
+                    return tokens[(index + 1)...].first { !futureFillers.contains($0) } ?? word
+                }
+                continue
+            }
+            // "am I flying", "are we still meeting", "who is visiting": the
+            // subject of a question follows its verb, or is its question word.
+            guard let subjects = progressSubjects[word] else { continue }
+            var verb = tokens[(index + 1)...]
+            if let next = verb.first, subjects.contains(next) {
+                verb = verb.dropFirst()
+            } else if index == 0 || !["who", "what"].contains(tokens[index - 1]) {
+                continue
+            }
+            verb = verb.drop { ["still", "also", "even", "actually"].contains($0) }
+            guard let state = verb.first else { continue }
+            if ["free", "busy", "away"].contains(state) { return state }
+            if state.count > 4, state.hasSuffix("ing"), !searchingVerbs.contains(state) { return state }
+        }
+        return nil
+    }
+
+    /// Records that carry the day they were written, sent or taken; not a
+    /// ticket or a booking, whose day is the one it is for.
+    private static let datedRecordNouns: Set<String> = [
+        "mail", "mails", "email", "emails", "message", "messages", "text", "texts", "note", "notes", "invoice", "invoices",
+        "receipt", "receipts", "bill", "letter", "photo", "photos", "picture", "pictures", "screenshot", "chat", "conversation",
+        "newsletter", "statement", "reply", "memo", "entry", "document", "file", "report", "attachment",
+    ]
+
+    /// Between "will" and its verb: "will I still be sending".
+    private static let futureFillers: Set<String> = ["i", "we", "they", "you", "he", "she", "it", "be", "still", "also", "even", "actually"]
+    private static let progressSubjects: [String: Set<String>] = [
+        "am": ["i"], "are": ["we", "they", "you"], "is": ["he", "she", "it"],
+    ]
+    /// Said of the search itself: "Am I missing a mail from 3 May?"
+    private static let searchingVerbs: Set<String> = [
+        "looking", "searching", "missing", "forgetting", "thinking", "remembering", "asking", "trying", "wondering",
+    ]
+
+    /// A verb in the past, regular ones by their ending; not a word that
+    /// describes what lies ahead ("the planned trip", "am I booked").
+    private static func isPastVerb(_ word: String) -> Bool {
+        if pastWords.contains(word) { return true }
+        return word.count > 4 && word.hasSuffix("ed") && !word.hasSuffix("eed") && !aheadDescribingWords.contains(word)
+    }
+
+    private static let pastWords: Set<String> = [
+        "did", "was", "were", "had", "been", "last", "ago", "yesterday", "sent", "wrote", "written", "said", "told", "got",
+        "paid", "bought", "made", "went", "came", "met", "gave", "took", "left", "spoke", "found", "saw", "heard",
+    ]
+    private static let aheadDescribingWords: Set<String> = [
+        "scheduled", "planned", "booked", "supposed", "expected", "invited", "reserved", "required", "related",
+    ]
 
     /// A record the user's own life dates: a conversation, event, reminder
     /// or a person's mail; a note (dated only by its edits) only when the
@@ -667,7 +755,10 @@ struct EvidenceAcceptancePolicy: Sendable {
     /// words that ask for a record and the names of sources. Such a question
     /// reads every record of its dates, first.
     func isWholeDateQuestion(_ prompt: String) -> Bool {
-        let form = QuestionForm(prompt)
+        isWholeDateQuestion(QuestionForm(prompt))
+    }
+
+    private func isWholeDateQuestion(_ form: QuestionForm) -> Bool {
         let sourceStems = Set(FollowUpResolver.sourceWords.map(Self.stem))
         return topicWords(of: form).subtracting(sourceStems).isEmpty
     }
@@ -742,7 +833,7 @@ struct EvidenceAcceptancePolicy: Sendable {
 
     private func isInRange(_ item: RetrievalEvidence, _ range: DatePhraseRange, form: QuestionForm) -> Bool {
         guard !item.isEditDated || Self.namesEditDatedRecords(form) else { return false }
-        return item.documentDate.map(range.contains) ?? false
+        return item.isDated(in: range.interval)
     }
 
     /// What a hybrid search adds to keyword evidence the gate accepted for a
@@ -1008,7 +1099,7 @@ struct EvidenceAcceptancePolicy: Sendable {
             if LocalAnchor.namesRecordByTitle(item, form: form), asksOnlyWhatItHolds(item, form: form) { return true }
         }
         guard holdsEveryTypedName(item, form: form) else { return false }
-        if form.refersToUserTime, let range = Self.dateRange(of: form), isInRange(item, range, form: form) { return true }
+        if form.refersToUserTime, dateReadings(of: form).contains(where: { isInRange(item, $0, form: form) }) { return true }
         guard countsLifeReferences else { return false }
         let held = Set(SourceVocabulary.normalize(Self.text(of: item)).tokens)
         return !form.lifeReferences.isDisjoint(with: held)
@@ -1233,32 +1324,31 @@ struct EvidenceAcceptancePolicy: Sendable {
 
     // MARK: Identifiers
 
-    /// True when `prompt` names something by an identifier such as `AUR-042`,
-    /// which only local sources can know.
+    /// True when `prompt` names something by an identifier such as `AUR-042`
+    /// or a booking code (`DistinctiveIdentifiers`), which only local
+    /// sources can know.
     func containsDistinctiveIdentifier(in prompt: String) -> Bool {
         !distinctiveIdentifiers(in: prompt).isEmpty
     }
 
+    /// - Parameter isAboutUser: The question is known to be about the user's
+    ///   records. A bare code or number then counts wherever it is held;
+    ///   otherwise only as a reference, because standards, products and
+    ///   plain numbers look the same (`DistinctiveIdentifiers.tiesQuestion`).
     private func hasMatchingDistinctiveIdentifier(
         prompt: String,
-        evidence: [RetrievalEvidence]
+        evidence: [RetrievalEvidence],
+        isAboutUser: Bool = false
     ) -> Bool {
-        let identifiers = distinctiveIdentifiers(in: prompt)
-        guard !identifiers.isEmpty else { return false }
-        let evidenceText = evidence.map {
-            [$0.sourceTitle, $0.sourcePath, $0.excerpt].joined(separator: " ")
-        }.joined(separator: " ").lowercased()
-        return identifiers.contains { evidenceText.contains($0.lowercased()) }
+        guard let identifiers = DistinctiveIdentifiers(in: prompt) else { return false }
+        return evidence.contains { item in
+            let parts = [item.sourceTitle, item.sourcePath, item.excerpt]
+            return isAboutUser ? identifiers.isHeld(by: parts) : identifiers.tiesQuestion(to: parts)
+        }
     }
 
     private func distinctiveIdentifiers(in text: String) -> [String] {
-        let pattern = #"\b(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)+\b"#
-        guard let expression = try? NSRegularExpression(pattern: pattern) else { return [] }
-        let range = NSRange(text.startIndex..., in: text)
-        return expression.matches(in: text, range: range).compactMap { match in
-            guard let matchRange = Range(match.range, in: text) else { return nil }
-            return String(text[matchRange])
-        }
+        DistinctiveIdentifiers(in: text)?.values ?? []
     }
 
     // MARK: Question form
@@ -2405,6 +2495,17 @@ struct QuestionForm: Sendable {
         // "Write a summary of …", "Give me a recap of …": a summary.
         return tokens.prefix(4).contains(where: ["summary", "recap", "rundown", "overview"].contains)
             && ["write", "give", "make"].contains(first)
+    }
+
+    /// "Summarize what my landlord said", "Give me a recap of the emails
+    /// Karan sent": the summary of something the user's records say, so a
+    /// lookup in them. "Summarize the French Revolution" is not one.
+    var summarizesOwnRecords: Bool {
+        let summarizes = tokens.first.map(["summarize", "summarise"].contains) == true
+            || tokens.prefix(4).contains(where: ["summary", "recap", "rundown"].contains)
+        guard summarizes else { return false }
+        return isPersonal || refersToUserTime || Self.definitelyNamesLifeNoun(tokens)
+            || (!actorNames.isEmpty && tokens.contains(where: Self.lookupVerbs.contains))
     }
 
     /// The noun phrases after "the/this/that" of two content words or more,

@@ -7,7 +7,7 @@ import Foundation
 /// "who" and "which" from what the connector knows about the record as well
 /// as from the excerpt:
 ///
-///     BEGIN SOURCE [S1] | Title: Kitchen quote | Source type: folder | Modified: 2026-12-18 (Friday) 09:14
+///     BEGIN SOURCE [S1] | Title: Kitchen quote | Source type: appleNotes | Last edited: 2026-12-18 (Friday) 09:14
 ///     Reference (not an answer): /Users/…/Kitchen quote.md
 ///     CONTENT
 ///     …
@@ -22,11 +22,15 @@ import Foundation
 struct EvidencePromptFormatter: Sendable {
     /// Time zone that dates are shown in.
     let timeZone: TimeZone
+    /// `false` leaves the day a record was itself written, sent or opened
+    /// (`ownDayLabels`) out of its header, for `CitationSupportCheck`.
+    var showsOwnDay = true
 
     static let maximumHeaderCharacters = 360
     static let maximumTitleCharacters = 100
     static let maximumSourceTypeCharacters = 32
     static let maximumDetailCharacters = 80
+    static let maximumSenderNameCharacters = 60
     static let maximumReferenceCharacters = 120
 
     func blocks(for evidence: [RetrievalEvidence]) -> String {
@@ -52,7 +56,7 @@ struct EvidencePromptFormatter: Sendable {
         return """
         \(header(for: evidence))
         \(reference)\(Self.contentLabel)
-        \(Self.neutralizingCitations(in: evidence.excerpt, citationIDs: citationIDs))
+        \(Self.quoted(evidence.excerpt, citationIDs: citationIDs))
         END SOURCE [\(evidence.citationID)]
         """
     }
@@ -87,7 +91,7 @@ struct EvidencePromptFormatter: Sendable {
     /// What the record's metadata says about when, who and where, in the
     /// order it is shown. A date that cannot be read is left out, never shown
     /// as stored, and a record with no readable date of its own shows the
-    /// document's date as `Item date`.
+    /// document's date as `Saved`.
     func details(for evidence: RetrievalEvidence) -> [Detail] {
         let isAllDay = evidence.metadata["allDay"] == "true"
         var dates = Self.dateFields.compactMap { field -> Detail? in
@@ -97,18 +101,19 @@ struct EvidencePromptFormatter: Sendable {
                     displayDate(value)
                         ?? (Self.localTextKeys.contains(field.key) ? Self.localDateText(value) : nil)
                 }
-            return text.map { Detail(label: field.label, value: $0) }
+            return text.map { Detail(label: Self.label(of: field, sourceType: evidence.sourceType), value: $0) }
         }
         if dates.isEmpty, let date = evidence.sourceDate {
-            dates = [Detail(label: "Item date", value: PromptDate(date, timeZone: timeZone).dateAndTime)]
+            dates = [Detail(label: "Saved", value: PromptDate(date, timeZone: timeZone).dateAndTime)]
         }
         let details = dates + Self.recordFields.compactMap { field in
-            value(of: field.key, in: evidence).map { Detail(label: field.label, value: Self.field($0)) }
+            (field.key == "sender" ? sender(of: evidence) : value(of: field.key, in: evidence))
+                .map { Detail(label: field.label, value: Self.field($0)) }
         }
         // Keys that mean the same (`sender` and `senderOrHandle`, `chatName`
         // and `chat`) show once, the first that has a value.
         var labels = Set<String>()
-        return details.filter { labels.insert($0.label).inserted }
+        return details.filter { labels.insert($0.label).inserted && (showsOwnDay || !Self.ownDayLabels.contains($0.label)) }
     }
 
     struct Detail: Equatable, Sendable {
@@ -119,6 +124,16 @@ struct EvidencePromptFormatter: Sendable {
     private func value(of key: String, in evidence: RetrievalEvidence) -> String? {
         let value = Self.head(of: evidence.metadata[key] ?? "", limit: Self.maximumDetailCharacters)
         return value.isEmpty ? nil : value
+    }
+
+    /// Who sent a mail: the name it was sent under, with the address. The
+    /// Mail connector stores them apart (`senderName`), and an address alone
+    /// often does not say who it is.
+    private func sender(of evidence: RetrievalEvidence) -> String? {
+        guard let sender = value(of: "sender", in: evidence) else { return nil }
+        let name = Self.head(of: evidence.metadata["senderName"] ?? "", limit: Self.maximumSenderNameCharacters)
+        guard !name.isEmpty, !sender.localizedCaseInsensitiveContains(name) else { return sender }
+        return "\(name) (\(sender))"
     }
 
     /// A stored date as local date, weekday and time in `timeZone`, or `nil`
@@ -190,6 +205,20 @@ struct EvidencePromptFormatter: Sendable {
     /// local day under `<key>Day`.
     private static let allDayKeys: Set<String> = ["start", "end"]
 
+    /// A record's own day is labelled as what it is, so that the model does
+    /// not take it for the day of what the record is about. `date` is the
+    /// day a mail came, a chat was written or a commit was made.
+    private static func label(of field: (key: String, label: String), sourceType: String) -> String {
+        guard field.key == "date" else { return field.label }
+        return switch SourceConnectorKind(rawValue: sourceType) {
+        case .appleMail: "Received"
+        case .messages: "Sent"
+        default: field.label
+        }
+    }
+
+    private static let ownDayLabels: Set<String> = ["Sent", "Received", "Until", "Visited", "Last edited", "Saved"]
+
     /// Metadata keys that hold a date, as the connectors name them.
     private static let dateFields: [(key: String, label: String)] = [
         ("start", "Starts"),
@@ -199,8 +228,8 @@ struct EvidencePromptFormatter: Sendable {
         ("sentDate", "Sent"),
         ("date", "Date"),
         ("endDate", "Until"),
-        ("timestamp", "Date"),
-        ("modified", "Modified"),
+        ("timestamp", "Visited"),
+        ("modified", "Last edited"),
     ]
 
     /// Metadata keys that say who or where, as the connectors name them.
@@ -221,42 +250,93 @@ struct EvidencePromptFormatter: Sendable {
         ("folder", "Folder"),
     ]
 
+    /// How many Unicode scalars a header value may hold for each character of
+    /// its limit. One character can carry thousands of accents, so a limit in
+    /// characters alone bounds nothing.
+    static let maximumScalarsPerCharacter = 4
+
     /// One line, at most `limit` characters, keeping the beginning.
     private static func head(of text: String, limit: Int) -> String {
-        String(singleLine(text).prefix(limit))
+        let scalars = singleLine(text).prefix(limit).unicodeScalars
+        return String(String.UnicodeScalarView(scalars.prefix(limit * maximumScalarsPerCharacter)))
     }
 
     /// One line, at most `limit` characters, keeping the end: the file name of
     /// a long path says more than its root.
     private static func tail(of text: String, limit: Int) -> String {
         let line = singleLine(text)
-        return line.count <= limit ? line : "…" + line.suffix(limit - 1)
+        let end = line.count <= limit ? line : "…" + line.suffix(limit - 1)
+        return String(String.UnicodeScalarView(end.unicodeScalars.suffix(limit * maximumScalarsPerCharacter)))
     }
 
     /// A header value that cannot open or close a citation ID or start a
     /// new header field.
     private static func field(_ text: String) -> String {
-        String(text.map { character -> Character in
-            switch character {
+        replacingScalars(of: neutralizingDelimiters(in: maskingSecrets(in: text))) { scalar in
+            switch scalar {
             case "[": "("
             case "]": ")"
             case "|": "/"
-            default: character
+            default: scalar
             }
-        })
+        }
     }
 
     /// `excerpt` with every bracketed citation ID of `citationIDs` put in
     /// parentheses instead. Other bracketed text is left alone.
     static func neutralizingCitations(in excerpt: String, citationIDs: Set<String>) -> String {
-        guard excerpt.contains("[") else { return excerpt }
+        guard excerpt.unicodeScalars.contains("[") else { return excerpt }
         return excerpt.replacing(citationPattern) { match in
             let id = String(match.output.1)
             return citationIDs.contains(id) ? "(\(id))" : String(match.output.0)
         }
     }
 
-    nonisolated(unsafe) private static let citationPattern = /\[([A-Za-z]\d+)\]/
+    /// `excerpt` as a block's content: secrets masked, and nothing in it that
+    /// reads as a block line, a chat-template token or a citation.
+    static func quoted(_ excerpt: String, citationIDs: Set<String>) -> String {
+        neutralizingCitations(
+            in: neutralizingDelimiters(in: maskingSecrets(in: excerpt)),
+            citationIDs: citationIDs
+        )
+    }
+
+    /// An earlier message as the model sees it again. An answer may repeat
+    /// what a record says, so the rules for an excerpt hold for it: secrets
+    /// masked, no block line, no chat-template token. It loses its citation
+    /// markers too: its IDs named that turn's source blocks, and the model
+    /// would copy one into this answer (handoff 9.1).
+    static func historyText(of message: ChatMessage) -> String {
+        guard message.role == .assistant else { return neutralizingDelimiters(in: message.text) }
+        // Twice: hidden characters can hide a marker, and a removed marker
+        // can join the halves of a token.
+        let uncited = CitationValidator.removingCitationMarkers(from: neutralizingDelimiters(in: message.text))
+        return neutralizingDelimiters(in: SecretRedactor.redact(uncited))
+    }
+
+    /// `text` in which nothing opens or closes a source block, and no
+    /// chat-template token survives, however it is spaced, cased or split
+    /// by invisible characters or accents.
+    static func neutralizingDelimiters(in text: String) -> String {
+        PromptDelimiterScanner.neutralized(HiddenCharacters.removed(from: text))
+    }
+
+    /// Secrets are looked for in the text as the model will read it: a
+    /// zero-width space inside `password` would hide the label from the rule
+    /// and be gone again from the prompt.
+    private static func maskingSecrets(in text: String) -> String {
+        SecretRedactor.redact(HiddenCharacters.removed(from: text))
+    }
+
+    private static func replacingScalars(
+        of text: some StringProtocol,
+        _ replacement: (Unicode.Scalar) -> Unicode.Scalar
+    ) -> String {
+        String(String.UnicodeScalarView(text.unicodeScalars.map(replacement)))
+    }
+
+    nonisolated(unsafe) private static let citationPattern =
+        /\[([A-Za-z]\d+)\]/.matchingSemantics(.unicodeScalar)
 
     private static func singleLine(_ text: String) -> String {
         text.split(whereSeparator: \.isWhitespace).joined(separator: " ")

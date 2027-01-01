@@ -120,19 +120,31 @@ struct LocalQueryPlannerTests {
         #expect(plan == .evidenceSearch(scope: [item.kind]))
     }
 
-    @Test
-    func userVisibleConnectionNameCanSelectScope() {
-        let record = ConnectorRecord(
-            kind: .folder,
-            displayName: "Project Atlas",
-            configuration: .init()
-        )
+    /// A folder's name is often a project's name, which mails and messages
+    /// are about too: it selects the folder only beside a word for one.
+    @Test("A folder or repository name limits the search only when the question asks for files", arguments: [
+        ("What does Project Atlas say about ORBIT?", SourceConnectorKind.folder, false),
+        ("Which error code does Project Atlas show for ORBIT?", .folder, false),
+        ("Which error code does Project Atlas show for ORBIT?", .gitRepository, false),
+        ("What does the Project Atlas folder say about ORBIT?", .folder, true),
+        ("Which file in Project Atlas mentions ORBIT?", .folder, true),
+        ("What does the Project Atlas repo say about ORBIT?", .gitRepository, true),
+    ])
+    func folderNameSelectsScopeOnlyWithAFileWord(prompt: String, kind: SourceConnectorKind, narrows: Bool) {
+        let record = ConnectorRecord(kind: kind, displayName: "Project Atlas", configuration: .init())
+        let plan = LocalQueryPlanner().plan(prompt: prompt, records: [record], conversation: [])
+        #expect(plan == .evidenceSearch(scope: narrows ? [kind] : nil))
+    }
+
+    @Test("The name of any other source still selects it")
+    func otherConnectionNamesSelectScope() {
+        let record = ConnectorRecord(kind: .messages, displayName: "Family Chats", configuration: .init())
         let plan = LocalQueryPlanner().plan(
-            prompt: "What does Project Atlas say about ORBIT?",
+            prompt: "What do Family Chats say about ORBIT?",
             records: [record],
             conversation: []
         )
-        #expect(plan == .evidenceSearch(scope: [.folder]))
+        #expect(plan == .evidenceSearch(scope: [.messages]))
     }
 
     @Test

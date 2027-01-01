@@ -31,6 +31,9 @@ struct MacBrainWorkspaceView: View {
         } detail: {
             NavigationStack {
                 detail
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        ModelChangeNoticeView(store: coordinator.inferenceStore)
+                    }
                     .toolbar {
                         toolbarContent
                     }

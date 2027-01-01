@@ -23,6 +23,18 @@ enum EmbeddingIndex {
     /// under the same identifier without first wasting a batch.
     static let outputDimensionMetadataKey = "embedding_output_dimension"
 
+    /// `app_metadata` key prefix, followed by the model's canonical name:
+    /// the digest of the installed model whose vectors the index holds. It
+    /// is kept beside the vectors, not in the preferences, so a restored
+    /// database is checked against the model it was really built with.
+    static let modelDigestMetadataPrefix = "embedding_model_digest:"
+
+    /// Whether `identifier` names vectors made by `embeddingModel`, in any
+    /// scheme or size.
+    static func identifier(_ identifier: String, isFor embeddingModel: String) -> Bool {
+        identifier.hasPrefix(EmbeddingModelConfiguration.resolve(embeddingModel).model + "|")
+    }
+
     /// The identifier for the output size the configuration expects.
     static func currentIdentifier(embeddingModel: String) -> String {
         identifier(embeddingModel: embeddingModel, outputDimension: nil)

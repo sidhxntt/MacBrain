@@ -14,7 +14,7 @@ import SQLite3
 /// just before the questions are asked:
 ///
 /// - `count`: the live documents of every searchable source of the kind.
-///   The expected fact is the number, written without grouping (`18199`).
+///   The expected fact is the number, written without grouping (`12345`).
 /// - `newest`, `oldest`: the `limit` (default 1) live documents with the
 ///   latest or earliest date, where a document's date is its modified date,
 ///   else its created date, as the index stores it; undated documents are

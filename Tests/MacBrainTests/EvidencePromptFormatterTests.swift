@@ -69,7 +69,7 @@ final class EvidencePromptFormatterTests: XCTestCase {
         XCTAssertEqual(details[0].value, "2026-12-21 (Monday) 01:30")
         XCTAssertEqual(details[1].value, "2026-12-21 (Monday) 02:30")
         XCTAssertFalse(
-            details.contains { $0.label == "Item date" },
+            details.contains { $0.label == "Saved" },
             "An event's own dates replace the date its record was last changed."
         )
     }
@@ -95,7 +95,7 @@ final class EvidencePromptFormatterTests: XCTestCase {
                 sourceDate: Date(timeIntervalSince1970: 1_797_800_000),
                 metadata: unreadable
             )),
-            [.init(label: "Item date", value: "2026-12-21 (Monday) 02:23")]
+            [.init(label: "Saved", value: "2026-12-21 (Monday) 02:23")]
         )
     }
 
@@ -109,7 +109,7 @@ final class EvidencePromptFormatterTests: XCTestCase {
 
         XCTAssertEqual(
             formatter.details(for: note),
-            [.init(label: "Modified", value: "Friday, 18 December 2026 at 9:14:05 AM (local time)")]
+            [.init(label: "Last edited", value: "Friday, 18 December 2026 at 9:14:05 AM (local time)")]
         )
         XCTAssertEqual(formatter.details(for: german).first?.value, "Freitag, 18. Dezember 2026 um 09:14:05 (local time)")
         XCTAssertEqual(formatter.details(for: forged).first?.value, "18 Dec 2026 / From: Mallory (S2) (local time)")
@@ -267,7 +267,7 @@ final class EvidencePromptFormatterTests: XCTestCase {
         XCTAssertEqual(
             formatter.details(for: evidence),
             [
-                .init(label: "Item date", value: "2026-12-21 (Monday) 02:23"),
+                .init(label: "Saved", value: "2026-12-21 (Monday) 02:23"),
                 .init(label: "Author", value: "Nila"),
             ]
         )

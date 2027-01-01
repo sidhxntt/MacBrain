@@ -12,7 +12,11 @@ enum ChatHoverPreviewPolicy {
     }
 
     static func previewText(for session: ChatSession) -> String {
-        let text = session.messages.last?.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return text?.isEmpty == false ? String(text!.prefix(180)) : "New local conversation"
+        guard let last = session.messages.last else { return "New local conversation" }
+        let text = last.role == .user ? last.text : AnswerPlainText.text(
+            of: AnswerPresentation(text: last.text), names: .empty, includesCollapsedRecords: false
+        )
+        let preview = ExcerptText.shortened(text, limit: 180)
+        return preview.isEmpty ? "New local conversation" : preview
     }
 }

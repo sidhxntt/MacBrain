@@ -271,6 +271,8 @@ actor EmbeddingVectorIndex {
 
     private let logger = Logger(subsystem: "com.macbrain.app", category: "vector-index")
     private let configuration: Configuration
+    /// Measures `Configuration.loadPatience`.
+    private let clock: any SyncClock
     private var segments: [SegmentKey: Segment] = [:]
     /// Sizes of sources that are not cached, so a source too large to keep is
     /// not counted again on every search.
@@ -288,8 +290,9 @@ actor EmbeddingVectorIndex {
     private var counters = Statistics()
     private var memoryPressureObserver: MemoryPressureObserver?
 
-    init(configuration: Configuration = Configuration()) {
+    init(configuration: Configuration = Configuration(), clock: any SyncClock = ContinuousSyncClock()) {
         self.configuration = configuration
+        self.clock = clock
     }
 
     static func bytesPerVector(dimension: Int) -> Int {
@@ -340,7 +343,7 @@ actor EmbeddingVectorIndex {
             throw SearchError.dimensionMismatch
         }
         guard !Task.isCancelled else { return SearchResult() }
-        let deadline = ContinuousClock.now.advanced(by: configuration.loadPatience)
+        let deadline = clock.now() + configuration.loadPatience
 
         let revisions: [UUID: EmbeddingRevision]
         if let knownRevisions {
@@ -448,7 +451,7 @@ actor EmbeddingVectorIndex {
         scoreCurrentSources()
         while searched.count < admitted.count,
               !Task.isCancelled,
-              ContinuousClock.now < deadline,
+              clock.now() < deadline,
               admitted.contains(where: { !searched.contains($0.sourceID) && reads[$0.key] != nil }) {
             await waitForProgress(until: deadline)
             scoreCurrentSources()
@@ -640,14 +643,14 @@ actor EmbeddingVectorIndex {
 
     /// Suspends until a read finishes, `deadline` passes, or the calling
     /// task is cancelled, whichever comes first.
-    private func waitForProgress(until deadline: ContinuousClock.Instant) async {
+    private func waitForProgress(until deadline: Duration) async {
         let id = UUID()
         var timer: Task<Void, Never>?
         await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 waiters[id] = continuation
-                timer = Task { [weak self] in
-                    try? await Task.sleep(until: deadline, clock: .continuous)
+                timer = Task { [weak self, clock] in
+                    try? await clock.sleep(until: deadline)
                     await self?.wake(id)
                 }
             }

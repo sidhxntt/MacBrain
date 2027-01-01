@@ -54,6 +54,12 @@ final class NotFoundSentinelTests: XCTestCase {
             "The visit is on 23 December [S1]. The price is not found in the connected sources; the engineer's number is not found in the connected sources."
         )
         XCTAssertEqual(NotFoundSentinel.redacting("Nothing to change [S1]."), "Nothing to change [S1].")
+        for said in ["The refund is promised [S1]. No source confirms it yet.", "It is not confirmed [S1].", "No date is given. The note was saved on 3 May [S1]."] {
+            XCTAssertEqual(NotFoundSentinel.redacting(said + " **NOT_IN_SOURCES**."), said)
+        }
+        XCTAssertEqual(
+            NotFoundSentinel.redacting("It is on 3 May [S1].\n\nNOT_IN_SOURCES"), "It is on 3 May [S1].\n\nnot found in the connected sources"
+        )
     }
 
     func testReplyNamesTheScopeAndListsTheClosestMatchesAsCards() {
@@ -130,7 +136,7 @@ final class NotFoundReplyTests: XCTestCase {
         XCTAssertEqual(trace.answer, answer)
         XCTAssertTrue(answer.hasPrefix("I couldn't find the answer to that in your connected sources.\n\n### Closest matches\n- [S1]"))
         XCTAssertFalse(answer.contains(NotFoundSentinel.token))
-        XCTAssertFalse(answer.contains("Here is the matching local evidence"))
+        XCTAssertFalse(answer.contains(StreamingChatResponder.evidenceFallbackOpening))
         XCTAssertFalse(answer.contains("480 dollars"), "The reply lists records to open, not their text.")
 
         // The trace still holds everything the model was shown; the reply
@@ -171,12 +177,13 @@ final class NotFoundReplyTests: XCTestCase {
     }
 
     func testUncitedAnswerThatIsNotTheSignalStillFallsBackToTheEvidence() async throws {
-        let fixture = try await makeFixture(answers: ["The sources say nothing about a roof."])
+        let fixture = try await makeFixture(answers: ["The sources say nothing about a roof.", "They say nothing about a roof."])
 
         let answer = try await fixture.ask("What did Harbor Plumbing charge for the roof repair?")
 
         XCTAssertEqual(fixture.traces.last?.terminal, "citation-fallback")
-        XCTAssertTrue(answer.hasPrefix("Here is the matching local evidence:"))
+        XCTAssertTrue(answer.hasPrefix(StreamingChatResponder.evidenceFallbackOpening))
+        XCTAssertFalse(answer.contains("480 dollars"), "The reply lists records to open, not their text.")
     }
 
     func testCitedAnswerThatUsesTheTokenForOneDetailIsShownWithoutIt() async throws {
@@ -223,12 +230,12 @@ final class NotFoundReplyTests: XCTestCase {
             ChatMessage(role: .assistant, text: first).groundedAsAnswer(citedChunkIDs: fixture.grounding.chunkIDs),
         ]
         XCTAssertEqual(history[1].groundingSourceIDs, ChatCitationCard.parse(from: first).map(\.citationID))
-        _ = try await fixture.ask("What did he quote for the kitchen sink?", history: history)
+        _ = try await fixture.ask("What about the kitchen sink?", history: history)
 
         let sent = fixture.provider.lastMessages
         XCTAssertTrue(
-            sent.contains(.assistant(CitationValidator.removingCitationMarkers(from: first))),
-            "History carries the fixed reply, without its citation markers."
+            sent.contains(.assistant("I couldn't find the answer to that in your connected sources.")),
+            "History carries the fixed reply's sentence, without its list of closest matches."
         )
         XCTAssertFalse(
             sent.dropFirst().contains { $0.content.contains(NotFoundSentinel.token) },

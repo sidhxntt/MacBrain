@@ -8,7 +8,7 @@ Spec: `docs/plans/answer-accuracy-handoff.md` (the handoff). Section numbers bel
 - Source paths are `Sources/MacBrain/...`, tests `Tests/MacBrainTests/...`.
 - Do not rename any remaining `MacBrain` identifier: bundle ID `com.macbrain.app`, logger subsystem, `MacBrain.Ollama.*` UserDefaults keys, signing identity, `Application Support/MacBrain/macbrain.sqlite`, `Application Support/MacBrain/local-sources.json`.
 - Migrations are append-only. Never edit an existing migration. A new migration takes the next free number after the highest one in `MacBrainDatabase.swift` at the time you start.
-- Section 7 guarantees hold: source isolation (`eligibleSourceIDs`, explicit scope narrows every path), public questions never pull local content, Ollama only on `127.0.0.1`, no source text / prompts / answers in logs, sources searchable only after verified commit. Do not weaken any assertion in `SourceAccessRetrievalTests`, `ConnectorAdversarialE2ETests`, `LexicalFirstRetrievalTests`, `EvidenceAcceptancePolicyTests`, `ProductionPromptBarrageTests`, `SourceIndexCommitTests`, `ConnectorLifecycleTests`. If your change would require it, stop and report BLOCKED with the reason.
+- Section 7 guarantees hold: source isolation (`eligibleSourceIDs`, explicit scope narrows every path), public questions never pull local content (replaced on 2026-12-31, see "Amendment 2026-12-31: personal first"), Ollama only on `127.0.0.1`, no source text / prompts / answers in logs, sources searchable only after verified commit. Do not weaken any assertion in `SourceAccessRetrievalTests`, `ConnectorAdversarialE2ETests`, `LexicalFirstRetrievalTests`, `EvidenceAcceptancePolicyTests`, `ProductionPromptBarrageTests`, `SourceIndexCommitTests`, `ConnectorLifecycleTests`. If your change would require it, stop and report BLOCKED with the reason.
 - Never read or print the user's personal content. The real DB lives at `~/Library/Application Support/MacBrain/macbrain.sqlite`; do not open it from tests run by `make test`.
 - Tests: `make test` must pass except the pre-existing timing-sensitive failure `ChatStoreTests.testBurstStreamingCoalescesPublishedTranscriptUpdates` (fails on the baseline commit; not yours to fix). Iterate with `swift test --disable-sandbox --filter <Suite>` (see the Makefile for the cache env vars `make test` sets).
 - When you change an existing test's assertion, list it in your report with the reason. Only the tests a task names as encoding old behaviour may change their assertions freely.
@@ -132,3 +132,44 @@ Added 2026-12-20 after live diagnosis on the user's machine. Evidence files (rea
 - Mail sync is incremental: don't re-walk all history on every sync (use the max ROWID/date watermark plus a periodic full reconcile, consistent with the verified-generation commit rules).
 - Messages: rows with NULL `text` but non-NULL `attributedBody` are currently dropped (`AppleLibraryConnectors.swift:47`). Decode `attributedBody` (typedstream NSAttributedString: try `NSUnarchiver`/`NSKeyedUnarchiver` as appropriate, with a defensive fallback parser) and index the text.
 - Tests with synthetic `.emlx` files (multipart, QP, base64, non-UTF-8 charset) and a synthetic chat.db row with attributedBody only. Never use the user's real mail/messages in tests.
+
+## Amendment 2026-12-31: personal first
+
+Decided by the user on 2026-12-28, written into the plan on 2026-12-31. It replaces one guarantee of section 7. The others stand.
+
+- **Old rule:** a public question never pulls local content.
+- **New rule:** an answer never cites or uses a record that is not about the question.
+
+What follows from it:
+
+- The question "is this record about the question?" decides, not "is this question personal?" alone. The intent check stays as one signal, because it earns its place (measurement below).
+- Under a general label a record is read only when the question is tied to it: by its title, a person, a code or a date of the user's. A record that only mentions what the question names is not read, however much of the question it holds. Under a personal label every accepted record is kept, however far it is. (Further rules were tried and removed, see "Changed again on 2027-01-01".)
+- For a question about the user's own things relevance orders the records and drops none (changed on 2027-01-01, see below).
+- A code of six or more capitals and digits, or a number of six or more digits that is not round, is an identifier (`DistinctiveIdentifiers`). Public codes and plain numbers have the same shape (`SHA256`, `ISO27001`, `604800`), so for a question not about the user a bare one admits a record only as a reference: the question calls it a booking, an order or a ticket, or the record names its own code ("PNR: …", "Order ID …") and its characters are mixed (`QX7R2T`). "Your order: RTX4070TI graphics card" names a thing, not a code. The best record of an identifier that is asked about is read first. When search ranked it too low to be chosen it takes the last place; it excludes no other record. An identifier that only qualifies something ("my COVID-19 test") changes nothing.
+- A general question whose evidence does not answer it gets a short plain answer without citations. A personal lookup gets a not-found reply, never a guess. So does any question worded about the user, whatever its label, and a request to summarize what the user's records say.
+
+Tests that encode the old rule may change only to encode the new one. The suites listed under Global Constraints are otherwise unchanged.
+
+Decisions by measurement, on held-out sets v1, v2 and v4 (450 general and 360 personal questions):
+
+- **The intent check stays.** The same score model fitted without its label lets in about 1.5 to 3.5 times as many general questions with only irrelevant records at the same threshold.
+- **No relevance check by the chat model.** Asked which of the found records are about the question, qwen3:8b took 0.6 s at the median. Used as a filter it lost 8 to 26 of the right records per set, where the score rule lost at most one.
+
+### Changed on 2027-01-01: order, do not drop
+
+The first version of this amendment also left out records much weaker than a clearly leading one, and let the records of a booking code exclude the others. Three rounds of rules for it each lost the record that answers in an everyday case, and the model then stated a wrong fact with a citation:
+
+- "When is my car service?" beside a note titled "Car service questions" lost the event "MOT at Hill Garage", and the answer gave the day the note was saved.
+- "What time is my cab for the flight on booking QX7R2T?" lost the cab, because the itinerary mail also advertises cabs.
+
+The record that shares the question's words is the closest one in both, so neither words nor cosine tell it from the one that answers. For a question about the user's own things every record the search chose is therefore sent, within the same limits on number and size; only the record of a code the question names may take the last place.
+
+### Changed again on 2027-01-01: rules removed
+
+These rules of this amendment gave wrong answers in everyday cases, and are gone without a replacement:
+
+- **A request for advice labelled personal lost records that hold next to nothing of it.** "When should the rent be paid?" lost the note "Monthly transfer on the 5th", because every "should", "can" or "could" counted as a request for advice. The answer was "not found", or one the model made up ("Where can I park at work?").
+- **A general question read a record that holds the name it asks about.** "How many episodes does Severance have?" was answered "2 [S1]" from a note on two episodes left to watch. Neither the share of the words a record holds nor its closeness tells a record about the thing from one that only mentions it.
+- **A personal question with "should" or "can" was answered once more without the records.** "How much ibuprofen should Leo take?" got a dose the model made up. It now gets the not-found reply, like any other personal question.
+
+Three narrower ways to read a record under a general label were tried on invented questions the same day and left out: a mail that holds most of the question, half of it in its title ("How long does a Tesla Model Y battery warranty last?" became "one hour", from a mail about a workshop appointment); a chat or note that holds all of it; and further records like one already read, which changed nothing. A question about the user's own record therefore depends on the intent check calling it personal, as it does for "What's the backup plan for Marigold?".

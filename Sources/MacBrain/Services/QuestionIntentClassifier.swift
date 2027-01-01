@@ -30,6 +30,15 @@ protocol QuestionIntentClassifying: Sendable {
     /// `nil` when the classifier could not say: an error, a timeout or an
     /// unreadable reply. The caller then falls back to the rule gate.
     func classify(_ input: QuestionIntentInput, model: String) async -> QuestionIntent?
+
+    /// Whether a record is about the thing of the user's that a question
+    /// asks for, under any name (`AbsentThingCheck`). `nil` when it could
+    /// not say; the answer then stands.
+    func isAbout(_ input: RecordMatchInput, model: String) async -> Bool?
+}
+
+extension QuestionIntentClassifying {
+    func isAbout(_ input: RecordMatchInput, model: String) async -> Bool? { nil }
 }
 
 /// Asks the selected local chat model, through `OllamaClient`, for one word.
@@ -47,7 +56,7 @@ struct OllamaQuestionIntentClassifier: QuestionIntentClassifying {
     /// the rule gate instead of holding the answer.
     static let defaultTimeout: Duration = .milliseconds(1_500)
 
-    /// One word is enough: "PERSONAL" or "GENERAL".
+    /// One word is enough: "PERSONAL" or "GENERAL", "yes" or "no".
     static let options = OllamaChatOptions(
         temperature: 0,
         numContext: OllamaChatOptions.macBrainDefaults.numContext,
@@ -66,10 +75,17 @@ struct OllamaQuestionIntentClassifier: QuestionIntentClassifying {
 
     let client: OllamaClient
     let timeout: Duration
+    /// Measures `timeout`.
+    let clock: any SyncClock
 
-    init(client: OllamaClient = OllamaClient(), timeout: Duration = Self.defaultTimeout) {
+    init(
+        client: OllamaClient = OllamaClient(),
+        timeout: Duration = Self.defaultTimeout,
+        clock: any SyncClock = ContinuousSyncClock()
+    ) {
         self.client = client
         self.timeout = timeout
+        self.clock = clock
     }
 
     /// The messages sent for `input`: the fixed instructions, then the
@@ -94,11 +110,71 @@ struct OllamaQuestionIntentClassifier: QuestionIntentClassifying {
         return personal ? .personal : .general
     }
 
+    /// The one message sent for `input`. The record is data the reply can
+    /// only be a yes or a no about.
+    ///
+    /// Two wordings, because each is right where the other fails (invented
+    /// pairs: 45 of 49 right records kept, 46 of 47 others refused, against
+    /// 48 and 34 for the lenient one alone). A record that shares one word
+    /// with the thing ("Class cancelled today" for a pottery class) is the
+    /// likely impostor and must point to the thing itself; one that shares
+    /// none ("Salon 4pm" for a haircut) can only be known by its meaning.
+    static func messages(for input: RecordMatchInput) -> [InferenceChatMessage] {
+        let record = "Kind: \(input.kind)\nTitle: \(input.title)\nText: \(input.text)"
+        let content = input.sharesAWord
+            ? """
+            Record from a person's own data:
+            \(record)
+
+            The person is looking for their \(input.thing). Does something in the record point to \(input.thing), by that \
+            name or another one, rather than to a different kind of event or thing? Reply with yes or no only.
+            """
+            : """
+            A user asked: "When is my \(input.thing)?"
+            A record from their own data:
+            \(record)
+
+            Is this record about the user's own \(input.thing)? It may use another name for it. A record that only shares \
+            a word with it, or does not show what it is about, is not. Reply with yes or no only.
+            """
+        return [InferenceChatMessage(role: .user, content: content)]
+    }
+
+    /// The yes or no a reply starts with.
+    static func isYes(_ reply: String) -> Bool? {
+        switch SourceVocabulary.normalize(reply).tokens.first {
+        case "yes": true
+        case "no": false
+        default: nil
+        }
+    }
+
+    func isAbout(_ input: RecordMatchInput, model: String) async -> Bool? {
+        let startedAt = ContinuousClock.now
+        let answer = await reply(to: Self.messages(for: input), model: model).flatMap(Self.isYes)
+        // The verdict and the time only: never the record or the question.
+        Self.logger.info(
+            "stage=record-match outcome=\(answer.map { $0 ? "yes" : "no" } ?? "unavailable", privacy: .public) duration=\(String(describing: startedAt.duration(to: .now)), privacy: .public)"
+        )
+        return answer
+    }
+
     func classify(_ input: QuestionIntentInput, model: String) async -> QuestionIntent? {
         let startedAt = ContinuousClock.now
-        let messages = Self.messages(for: input)
+        let intent = await reply(to: Self.messages(for: input), model: model).flatMap(Self.intent(inReply:))
+        // The label and the time only: never the question.
+        Self.logger.info(
+            "stage=intent outcome=\(intent?.rawValue ?? "unavailable", privacy: .public) duration=\(String(describing: startedAt.duration(to: .now)), privacy: .public)"
+        )
+        return intent
+    }
+
+    /// The model's reply, or `nil` when it failed or came too late.
+    private func reply(to messages: [InferenceChatMessage], model: String) async -> String? {
         let client = client
         let timeout = timeout
+        let clock = clock
+        let deadline = clock.now() + timeout
         let seconds = Double(timeout.components.seconds) + Double(timeout.components.attoseconds) / 1e18
         // The reply or the timeout, whichever comes first; a late reply is
         // not waited for (a task group would wait for its cancelled child).
@@ -112,18 +188,13 @@ struct OllamaQuestionIntentClassifier: QuestionIntentClassifying {
             ))
         }
         let watchdog = Task {
-            try? await Task.sleep(for: timeout)
+            try? await clock.sleep(until: deadline)
             await race.resolve(nil)
         }
         let reply = await race.wait()
         request.cancel()
         watchdog.cancel()
-        let intent = reply.flatMap(Self.intent(inReply:))
-        // The label and the time only: never the question.
-        Self.logger.info(
-            "stage=intent outcome=\(intent?.rawValue ?? "unavailable", privacy: .public) duration=\(String(describing: startedAt.duration(to: .now)), privacy: .public)"
-        )
-        return intent
+        return reply
     }
 }
 

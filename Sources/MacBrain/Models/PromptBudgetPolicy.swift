@@ -55,8 +55,9 @@ struct PromptBudgetPolicy: Sendable {
     let messageOverheadTokens = 5
 
     /// The grounded or general instructions with everything around the
-    /// evidence blocks and profile.
-    let maximumInstructionTokens = 900
+    /// evidence blocks and profile, the note on a hidden secret and the form of
+    /// the answer included.
+    let maximumInstructionTokens = 1_050
     /// `SystemProfile.promptContext`: current date and Mac profile.
     let maximumProfileTokens = 600
     /// Evidence blocks in one prompt.
@@ -379,7 +380,8 @@ extension ChatMessage {
             text: text,
             createdAt: createdAt,
             groundingSourceIDs: groundingSourceIDs,
-            groundingChunkIDs: groundingChunkIDs
+            groundingChunkIDs: groundingChunkIDs,
+            usedSourceIDs: usedSourceIDs
         )
     }
 }

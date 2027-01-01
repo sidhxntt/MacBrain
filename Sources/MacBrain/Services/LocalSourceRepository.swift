@@ -63,14 +63,23 @@ actor LocalSourceRepository {
     /// while its sync was still in flight.
     private var removedRecordIDs = Set<UUID>()
 
+    /// Asked before a question is answered whether macOS still lets each
+    /// source be read.
+    private let accessChecker: any SourceAccessChecking
+    /// Sources macOS refused at the last check, whatever their record says.
+    private var refusedSourceIDs = Set<UUID>()
+    private var lastAccessCheck: ContinuousClock.Instant?
+
     /// The most candidates one typed operation reads from the database.
     private let structuredCandidateLimit: Int
 
     init(
         fileURL: URL? = nil,
         database: MacBrainDatabase? = nil,
-        structuredCandidateLimit: Int = MacBrainDatabase.structuredCandidateLimit
+        structuredCandidateLimit: Int = MacBrainDatabase.structuredCandidateLimit,
+        accessChecker: any SourceAccessChecking = UncheckedSourceAccess()
     ) {
+        self.accessChecker = accessChecker
         let defaultURL = Self.defaultFileURL()
         let resolvedURL = fileURL ?? defaultURL
         let loadedSnapshot = Self.load(from: resolvedURL)
@@ -175,6 +184,9 @@ actor LocalSourceRepository {
         }
 
         try await removeDuplicateBrowserProfiles(from: database)
+        // Credential files an earlier version indexed. Every launch, so a
+        // paused source, which never syncs, is cleaned too.
+        try await database.removeCredentialDocuments()
 
         let hydratedRecords = try await database.allConnectorRecords()
         // SQLite is the document authority after migration. Keeping only the
@@ -289,6 +301,7 @@ actor LocalSourceRepository {
         case eligible([ConnectorRecord], health: [UUID: ConnectorIndexHealth])
         case notConnected(requestedKinds: Set<SourceConnectorKind>)
         case permissionNeeded(sourceKinds: Set<SourceConnectorKind>)
+        case paused(sourceKinds: Set<SourceConnectorKind>)
         case indexUnavailable(sourceKinds: Set<SourceConnectorKind>)
     }
 
@@ -301,9 +314,12 @@ actor LocalSourceRepository {
         guard !matchingRecords.isEmpty else {
             return .notConnected(requestedKinds: kinds ?? [])
         }
-        let authorizedRecords = matchingRecords.filter { $0.status != .needsAuthorization }
+        let authorizedRecords = matchingRecords.filter(mayUse)
         guard !authorizedRecords.isEmpty else {
-            return .permissionNeeded(sourceKinds: Set(matchingRecords.map(\.kind)))
+            let kinds = Set(matchingRecords.map(\.kind))
+            return matchingRecords.allSatisfy { $0.status == .paused }
+                ? .paused(sourceKinds: kinds)
+                : .permissionNeeded(sourceKinds: kinds)
         }
         let verifiedHealth = await sourceHealth()
         let eligibleRecords = authorizedRecords.filter { verifiedHealth[$0.id]?.isSearchable == true }
@@ -320,7 +336,7 @@ actor LocalSourceRepository {
         let current = Set(snapshot.records.compactMap { record -> UUID? in
             guard sourceIDs.contains(record.id),
                   !removedRecordIDs.contains(record.id),
-                  record.status != .needsAuthorization else {
+                  mayUse(record) else {
                 return nil
             }
             return record.id
@@ -341,6 +357,7 @@ actor LocalSourceRepository {
         switch await eligibleSources(kinds: effectiveScope) {
         case .notConnected(let kinds): return .notConnected(requestedKinds: kinds)
         case .permissionNeeded(let kinds): return .permissionNeeded(sourceKinds: kinds)
+        case .paused(let kinds): return .paused(sourceKinds: kinds)
         case .indexUnavailable(let kinds): return .indexUnavailable(sourceKinds: kinds)
         case .eligible(let records, let health): (eligibleRecords, verifiedHealth) = (records, health)
         }
@@ -356,6 +373,7 @@ actor LocalSourceRepository {
                         total += verifiedHealth[sourceID]?.documentCount ?? 0
                     },
                     documents: [],
+                    sourceIDs: eligibleIDs,
                     capturedAt: now
                 )
             } else if let database {
@@ -434,6 +452,7 @@ actor LocalSourceRepository {
         switch await eligibleSources(kinds: effectiveScope) {
         case .notConnected(let kinds): return .notConnected(requestedKinds: kinds)
         case .permissionNeeded(let kinds): return .permissionNeeded(sourceKinds: kinds)
+        case .paused(let kinds): return .paused(sourceKinds: kinds)
         case .indexUnavailable(let kinds): return .indexUnavailable(sourceKinds: kinds)
         case .eligible(let records, let health): (eligibleRecords, verifiedHealth) = (records, health)
         }
@@ -489,7 +508,8 @@ actor LocalSourceRepository {
                 totalMessages: totalMessages,
                 capturedAt: now,
                 coverage: coverage,
-                breakdown: filter.breakdown(of: matches)
+                breakdown: filter.breakdown(of: matches),
+                sourceIDs: eligibleIDs
             )
         } catch {
             return .failed(error.localizedDescription)
@@ -671,6 +691,7 @@ actor LocalSourceRepository {
             operation: operation,
             totalCount: totalCount,
             documents: documents.map(ConnectorDocument.init),
+            sourceIDs: sourceIDs,
             capturedAt: now
         )
     }
@@ -722,6 +743,7 @@ actor LocalSourceRepository {
             operation: operation,
             totalCount: totalCount,
             documents: selected,
+            sourceIDs: sourceIDs,
             capturedAt: now
         )
     }
@@ -806,8 +828,11 @@ actor LocalSourceRepository {
         }
         sourcesRequiringFullCommit.remove(record.id)
 
-        var committedRecord = record
+        var committedRecord = keepingPause(record)
         committedRecord.documentCount = health.documentCount
+        if let database, committedRecord.status != record.status {
+            try await database.save(connectorRecord: committedRecord)
+        }
         if let index = snapshot.records.firstIndex(where: { $0.id == record.id }) {
             snapshot.records[index] = committedRecord
         } else {
@@ -857,8 +882,11 @@ actor LocalSourceRepository {
         persistedIndexHealth[record.id] = health
         sourcesRequiringFullCommit.remove(record.id)
 
-        var committedRecord = record
+        var committedRecord = keepingPause(record)
         committedRecord.documentCount = health.documentCount
+        if committedRecord.status != record.status {
+            try await database.save(connectorRecord: committedRecord)
+        }
         if let index = snapshot.records.firstIndex(where: { $0.id == record.id }) {
             snapshot.records[index] = committedRecord
         } else {
@@ -897,6 +925,10 @@ actor LocalSourceRepository {
         try ensureSourceHasNotBeenRemoved(record.id)
         verifiedIndexHealthCache[record.id] = health
         persistedIndexHealth[record.id] = health
+        if keepingPause(confirmedRecord).status == .paused {
+            confirmedRecord.status = .paused
+            try await database.save(connectorRecord: confirmedRecord)
+        }
         if let index = snapshot.records.firstIndex(where: { $0.id == record.id }) {
             snapshot.records[index] = confirmedRecord
         } else {
@@ -1282,7 +1314,7 @@ actor LocalSourceRepository {
                 score: 1 / Double(index + 1),
                 sourceURL: location.url,
                 metadata: document.metadata
-            )
+            ).maskingSecrets()
         }
         return EvidenceSearchResult(evidence: evidence, isLowConfidence: evidence.isEmpty)
     }
@@ -1342,9 +1374,16 @@ actor LocalSourceRepository {
                 score: 1 / Double(index + 1),
                 sourceURL: location.url,
                 metadata: document.metadata
-            )
+            ).maskingSecrets()
         }
         return EvidenceSearchResult(evidence: evidence, isLowConfidence: evidence.isEmpty)
+    }
+
+    /// The index chunks a typed answer's records start with, so that a
+    /// follow-up can read them as it reads a cited passage.
+    func firstChunkIDs(of documents: [ConnectorDocument]) async -> [UUID] {
+        guard let database, !documents.isEmpty else { return [] }
+        return (try? await database.firstChunkIDs(ofDocuments: documents.map(\.id))) ?? []
     }
 
     /// The first chunk of each document dated inside `interval` (its
@@ -1360,23 +1399,45 @@ actor LocalSourceRepository {
     ///   first across kinds, instead of the `limit` newest overall: a
     ///   question with a topic filters them by it, and on a full index the
     ///   newest records of any week are Messages days and mail.
+    /// - Parameter query: The records that hold these words, those that hold
+    ///   the most of them first, instead of the newest: a question that names
+    ///   a thing besides its date. The ones that hold fewer follow while there
+    ///   is room: the receipt that answers "What did I pay the plumber?" may
+    ///   share fewer words with it than an advert.
     func datedEvidence(
         in interval: DateInterval,
         limit: Int = PromptBudgetPolicy.standard.maximumEvidenceItems,
         sourceKinds: Set<SourceConnectorKind>? = nil,
         includesEditDated: Bool = false,
-        keepsEveryKind: Bool = false
+        keepsEveryKind: Bool = false,
+        matching query: String? = nil
     ) async -> EvidenceSearchResult {
         guard let database else { return .empty }
         var searched = Set<UUID>()
         var chunkIDs = [UUID]()
+        var words = [UUID: Int]()
         for kind in SourceConnectorKind.allCases where sourceKinds == nil || sourceKinds?.contains(kind) == true {
             let keys = RetrievalEvidence.ownDateKeys(of: kind)
             guard !keys.isEmpty,
                   includesEditDated || !RetrievalEvidence.editDatedKinds.contains(kind) else { continue }
             let sourceIDs = await eligibleSourceIDs(sourceKinds: [kind])
-            guard !sourceIDs.isEmpty,
-                  let ids = try? await database.firstChunkIDsOfDocuments(
+            guard !sourceIDs.isEmpty else { continue }
+            if let query {
+                // An unreadable index gives no dated records, as below.
+                let ids = (try? await database.chunkIDsOfDocuments(
+                    matching: query,
+                    sourceIDs: sourceIDs,
+                    datedIn: interval,
+                    metadataDateKeys: keys,
+                    endKey: kind == .calendar ? "end" : nil,
+                    limit: limit
+                )) ?? []
+                searched.formUnion(sourceIDs)
+                chunkIDs += ids.map(\.id)
+                for item in ids { words[item.id] = item.words }
+                continue
+            }
+            guard let ids = try? await database.firstChunkIDsOfDocuments(
                       sourceIDs: sourceIDs,
                       datedIn: interval,
                       metadataDateKeys: keys,
@@ -1384,6 +1445,14 @@ actor LocalSourceRepository {
                   ) else { continue }
             searched.formUnion(sourceIDs)
             chunkIDs += ids
+        }
+        if query != nil {
+            // Those that hold the most words first, whatever their kind.
+            chunkIDs = chunkIDs.enumerated().sorted { lhs, rhs in
+                let left = words[lhs.element] ?? 0, right = words[rhs.element] ?? 0
+                return left != right ? left > right : lhs.offset < rhs.offset
+            }.map(\.element)
+            if !keepsEveryKind { chunkIDs = Array(chunkIDs.prefix(limit)) }
         }
         guard !chunkIDs.isEmpty else { return .empty }
         let retriever = HybridEvidenceRetriever(database: database)
@@ -1403,6 +1472,10 @@ actor LocalSourceRepository {
         } else {
             guard let all = try? await retriever.evidence(forChunkIDs: chunkIDs, sourceIDs: searched) else { return .empty }
             result = all
+        }
+        // The best matches first, in the order they were found.
+        if query != nil {
+            return result.replacing(evidence: result.evidence.enumerated().map { index, item in item.withCitationID("S\(index + 1)") })
         }
         // Newest first across kinds, then the budget (per kind only when
         // `keepsEveryKind`).
@@ -1429,6 +1502,23 @@ actor LocalSourceRepository {
         )) ?? .empty
     }
 
+    /// The contacts of connected Contacts sources, bound by the same
+    /// eligibility as search.
+    func eligibleContacts() async -> [ContactDirectory.Contact] {
+        var contacts: [ContactDirectory.Contact] = []
+        for sourceID in await eligibleSourceIDs(sourceKinds: [.contacts]) {
+            contacts += await documents(for: sourceID).map { document in
+                func values(_ key: String) -> [String] {
+                    (document.metadata[key] ?? "").components(separatedBy: ", ").filter { !$0.isEmpty }
+                }
+                return ContactDirectory.Contact(
+                    name: document.title, phones: values("phones"), emails: values("emails")
+                )
+            }
+        }
+        return contacts
+    }
+
     func documentCount(for connectorID: UUID) async -> Int {
         if let pending = pendingDocumentGenerations[connectorID] {
             return pending.count
@@ -1452,7 +1542,12 @@ actor LocalSourceRepository {
     func currentSourceRevision() async -> String {
         if database != nil, hasBootstrappedDatabase {
             return Self.sourceRevision(
-                records: snapshot.records,
+                records: snapshot.records.map { record in
+                    guard record.status.allowsUse, !mayUse(record) else { return record }
+                    var refused = record
+                    refused.status = .needsAuthorization
+                    return refused
+                },
                 health: Array(persistedIndexHealth.values)
             )
         }
@@ -1485,10 +1580,110 @@ actor LocalSourceRepository {
     private func eligibleSourceIDs(sourceKinds: Set<SourceConnectorKind>?) async -> Set<UUID> {
         let verifiedHealth = await sourceHealth()
         return Set(snapshot.records.lazy.filter { record in
-            record.status != .needsAuthorization
+            self.mayUse(record)
                 && verifiedHealth[record.id]?.isSearchable == true
                 && (sourceKinds == nil || sourceKinds?.contains(record.kind) == true)
         }.map(\.id))
+    }
+
+    /// Whether questions may read a source: not paused, permission not lost.
+    private func mayUse(_ record: ConnectorRecord) -> Bool {
+        record.status.allowsUse && !refusedSourceIDs.contains(record.id)
+    }
+
+    /// Asks macOS whether each source may still be read, and marks one it
+    /// refuses as needing authorization. Cheap (a status call or one `open`
+    /// per source) and never prompts; questions asked in quick succession
+    /// share a check. It runs off this actor and is given up after
+    /// `accessCheckTimeout`, so a stalled network volume cannot hold up an
+    /// answer; the previous result then stands.
+    func refreshSourceAccess() async {
+        if let lastAccessCheck, lastAccessCheck.duration(to: .now) < .seconds(1) { return }
+        lastAccessCheck = .now
+        let records = snapshot.records.filter(\.status.allowsUse)
+        guard !records.isEmpty else { return }
+        let checker = accessChecker
+        let results = AsyncStream<Set<UUID>?> { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.yield(Set(records.filter(checker.isAccessRefused).map(\.id)))
+                continuation.finish()
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + Self.accessCheckTimeout) {
+                continuation.yield(nil)
+                continuation.finish()
+            }
+        }
+        guard let first = await results.first(where: { _ in true }), let refused = first else { return }
+        refusedSourceIDs = refused
+        for id in refused {
+            // A running sync finds the refusal itself and records it.
+            guard var record = record(id: id), record.status == .ready || record.status == .failed else { continue }
+            record.status = .needsAuthorization
+            record.lastError = "MacBrain no longer has permission to read this source. Allow access in System Settings › Privacy & Security, then reauthorize."
+            try? await save(record)
+        }
+    }
+
+    private static let accessCheckTimeout: TimeInterval = 0.5
+
+    /// `conversation` without the exchanges whose answer rests on a source
+    /// that may no longer be used: paused, permission lost, or removed.
+    ///
+    /// An answer is kept when every source it was read from
+    /// (`ChatMessage.usedSourceIDs`) is usable and every index item it cites
+    /// still belongs to a usable source. One stored without either is judged
+    /// by the kinds of source it lists; one that lists records and names no
+    /// source at all cannot be judged and is left out. When only the cited
+    /// record changed, the question is kept and the old answer is not.
+    func usableHistory(_ conversation: [ChatMessage]) async -> [ChatMessage] {
+        guard conversation.contains(where: \.drawsOnSources) else { return conversation }
+        let sourceIDs = await eligibleSourceIDs(sourceKinds: nil)
+        let kinds = Set(snapshot.records.filter { sourceIDs.contains($0.id) }.map(\.kind.rawValue))
+        let cited = Set(conversation.flatMap(\.groundingChunkIDs))
+        let present: Set<UUID>? = if let database {
+            (try? await database.indexItemIDs(cited, in: sourceIDs)) ?? []
+        } else {
+            nil
+        }
+        // A cited record that changed since, in a source that may still be
+        // used: its old text is not sent again, but the question stays, so
+        // that a follow-up searches what the record says now. An item that is
+        // still indexed, only not under a usable source, is no such case.
+        let indexed: Set<UUID> = if let database {
+            (try? await database.indexItemIDs(cited, in: Set(snapshot.records.map(\.id)))) ?? cited
+        } else {
+            []
+        }
+        let changed = Set(conversation.filter { message in
+            guard let present, !message.groundingChunkIDs.isEmpty, !present.isSuperset(of: message.groundingChunkIDs) else { return false }
+            let listed = ChatCitationCard.parse(from: message.text).map(\.sourceType)
+            return present.isSuperset(of: indexed.intersection(message.groundingChunkIDs))
+                && !listed.isEmpty && listed.allSatisfy { kinds.contains($0) || ($0 == "local" && !kinds.isEmpty) }
+        }.map(\.id))
+        return conversation.map { message in
+            changed.contains(message.id)
+                ? ChatMessage(id: message.id, role: message.role, text: ConversationHistory.unansweredText, createdAt: message.createdAt)
+                : message
+        }.droppingExchanges { message in
+            guard message.usedSourceIDs.isSubset(of: sourceIDs) else { return true }
+            if let present, !message.groundingChunkIDs.isEmpty {
+                return !present.isSuperset(of: message.groundingChunkIDs)
+            }
+            guard message.usedSourceIDs.isEmpty else { return false }
+            if message.listsUnattributedRecords { return true }
+            return !ChatCitationCard.parse(from: message.text).allSatisfy { card in
+                kinds.contains(card.sourceType) || (card.sourceType == "local" && !kinds.isEmpty)
+            }
+        }
+    }
+
+    /// `record` as a finished sync may store it: a source paused while its
+    /// sync was committing stays paused.
+    private func keepingPause(_ record: ConnectorRecord) -> ConnectorRecord {
+        guard record.status != .paused, self.record(id: record.id)?.status == .paused else { return record }
+        var paused = record
+        paused.status = .paused
+        return paused
     }
 
     private func persist() throws {

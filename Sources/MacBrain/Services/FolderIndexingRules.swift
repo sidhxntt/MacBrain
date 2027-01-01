@@ -129,7 +129,7 @@ struct FolderIndexingRules: Sendable, Equatable {
     /// rules are not part of it: their effect is visible in the fingerprints.
     var contentRulesVersion: String {
         [
-            "folder-content-v2",
+            "folder-content-v3",
             "long\(longLineCharacters)",
             "share\(Int((minifiedLongLineShare * 100).rounded()))",
             "ordinary\(minifiedOrdinaryLineLimit)",
@@ -168,6 +168,7 @@ struct FolderIndexingRules: Sendable, Equatable {
     /// The reason a file is left out by its name and size, or nil to keep it.
     func exclusion(forFileNamed fileName: String, byteCount: Int, extensionName: String) -> FolderScanExclusionReason? {
         let name = fileName.lowercased()
+        if CredentialFiles.isCredentialFile(named: name) { return .credential }
         for rule in fileNameRules where Self.matches(name, pattern: rule.pattern) {
             if let maximumBytes = rule.maximumBytes {
                 if byteCount > maximumBytes { return rule.reason }
@@ -184,6 +185,7 @@ struct FolderIndexingRules: Sendable, Equatable {
     /// The reason a text file is left out by its content, or nil to keep it.
     /// Reads the bytes once; nothing is decoded.
     func exclusion(forText data: Data, extensionName: String) -> FolderScanExclusionReason? {
+        if CredentialFiles.holdsCredentials(data, extensionName: extensionName) { return .credential }
         guard data.count >= lineHeuristicMinimumBytes,
               !lineHeuristicExemptExtensions.contains(extensionName.lowercased()) else { return nil }
         var longLineBytes = 0
@@ -241,6 +243,9 @@ enum FolderScanExclusionReason: String, Codable, CaseIterable, Sendable {
     /// A file or folder Git ignores in its work tree. A folder is skipped
     /// unlisted and counted once.
     case gitIgnored
+    /// A credential file, or a folder of them, never indexed. A folder is
+    /// skipped unlisted and counted once. See `CredentialFiles`.
+    case credential
     /// Not left out: indexed up to the per-file chunk cap.
     case truncatedFile
 
@@ -250,6 +255,7 @@ enum FolderScanExclusionReason: String, Codable, CaseIterable, Sendable {
         case .excludedFolder: "excluded_folders"
         case .duplicateWorktree: "duplicate_worktrees"
         case .gitIgnored: "git_ignored"
+        case .credential: "credentials"
         case .lockFile: "lock_files"
         case .generatedFile: "generated_files"
         case .dataDump: "data_dumps"
@@ -279,7 +285,7 @@ struct FolderScanExclusions: Codable, Equatable, Sendable {
     /// Files too large to read are counted apart: they may be worth having.
     var skippedFileCount: Int {
         FolderScanExclusionReason.allCases
-            .filter { ![.excludedFolder, .duplicateWorktree, .gitIgnored, .truncatedFile, .tooLarge].contains($0) }
+            .filter { ![.excludedFolder, .duplicateWorktree, .gitIgnored, .credential, .truncatedFile, .tooLarge].contains($0) }
             .reduce(0) { $0 + self[$1] }
     }
 
@@ -314,6 +320,10 @@ struct FolderScanExclusions: Codable, Equatable, Sendable {
         let ignored = self[.gitIgnored]
         if ignored > 0 {
             parts.append(ignored == 1 ? "1 Git-ignored file or folder skipped" : "\(ignored.formatted()) Git-ignored files and folders skipped")
+        }
+        let credentials = self[.credential]
+        if credentials > 0 {
+            parts.append("\(credentials.formatted()) credential \(credentials == 1 ? "file or folder" : "files and folders") never indexed")
         }
         let truncated = self[.truncatedFile]
         if truncated > 0 {

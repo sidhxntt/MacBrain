@@ -38,9 +38,7 @@ struct FreshInstallConnectorE2ETests {
         #expect(await connector.sourceMutationCount == 0)
 
         let answer = try await app.ask("Who owns AURORA-PREEXISTING-731?")
-        #expect(answer.contains("Riya Sen"))
-        #expect(answer.contains("[S1]"))
-        #expect(answer.contains("### Sources"))
+        #expect(citedTitles(answer) == ["Preexisting Aurora decision"])
 
         let count = try await app.ask("How many notes do I have?")
         #expect(count.contains("There are 1 note"))
@@ -52,7 +50,7 @@ struct FreshInstallConnectorE2ETests {
         let restartCount = try await relaunched.ask("How many notes do I have?")
         let restartAnswer = try await relaunched.ask("Who owns AURORA-PREEXISTING-731?")
         #expect(restartCount.contains("There are 1 note"))
-        #expect(restartAnswer.contains("Riya Sen"))
+        #expect(citedTitles(restartAnswer) == ["Preexisting Aurora decision"])
         #expect(await connector.sourceMutationCount == 0)
     }
 
@@ -93,7 +91,7 @@ struct FreshInstallConnectorE2ETests {
         let app = try await FreshInstallConnectorFixture(connectors: [connector])
         defer { app.removeTemporaryFiles() }
         var record = try await app.connect(.appleNotes)
-        #expect(try await app.ask("Who owns ZENITH-PRIVATE-918?").contains("Ava Rao"))
+        #expect(citedTitles(try await app.ask("Who owns ZENITH-PRIVATE-918?")) == ["Private Zenith note"])
 
         record.status = .needsAuthorization
         record.lastError = "Controlled permission loss"
@@ -103,6 +101,7 @@ struct FreshInstallConnectorE2ETests {
         let revokedCount = try await app.ask("How many notes do I have?")
         let revokedCapability = try await app.ask("Can you read my Apple Notes?")
         #expect(revokedAnswer.contains("Ava Rao") == false)
+        #expect(revokedAnswer.contains("Private Zenith note") == false)
         #expect(revokedAnswer.contains("ZENITH-PRIVATE-918") == false)
         #expect(revokedCount.contains("needs permission and is not searchable"))
         #expect(revokedCapability.contains("unavailable until you reauthorize"))
@@ -173,8 +172,9 @@ struct FreshInstallConnectorE2ETests {
         await notes.waitForInvocation(count: 2)
 
         let duringRefresh = try await app.ask("Who owns REFRESH-STABLE-731?")
-        #expect(duringRefresh.contains("Riya Sen"))
-        #expect(duringRefresh.contains("[S1]"))
+        #expect(citedTitles(duringRefresh).first == "Refresh note")
+        // Only the generation being replaced holds this name.
+        #expect(await app.passages("REFRESH-STABLE-731").contains { $0.contains("Riya Sen") })
 
         await notes.releaseBlockedSync()
         await refresh.value
@@ -182,15 +182,16 @@ struct FreshInstallConnectorE2ETests {
         let refreshed = try await app.ask("Who owns REFRESH-NEW-842?")
         let failedSibling = try await app.ask("Where is CALENDAR-STABLE-284?")
         let savedCalendar = try #require(await app.repository.record(id: calendarRecord.id))
-        #expect(refreshed.contains("Nila Quill"))
-        #expect(failedSibling.contains("Atlas Room"))
+        #expect(citedTitles(refreshed) == ["Refresh note"])
+        #expect(await app.passages("REFRESH-NEW-842").contains { $0.contains("Nila Quill") })
+        #expect(citedTitles(failedSibling) == ["Stable planning event"])
         #expect(savedCalendar.status == .failed)
         #expect(await app.repository.verifiedIndexHealth(for: calendarRecord.id)?.isSearchable == true)
         #expect(await notes.invocationCount == 2)
         #expect(await calendar.invocationCount == 2)
     }
 
-    @Test("Semantic timeout preserves the first verified lexical generation")
+    @Test("Semantic timeout preserves the first verified lexical generation", .hangGuard)
     func semanticTimeoutPreservesFreshInstallEvidence() async throws {
         let connector = ScriptedFreshInstallConnector(
             kind: .appleNotes,
@@ -205,6 +206,8 @@ struct FreshInstallConnectorE2ETests {
                 ])
             ]
         )
+        let embedding = HeldRequest()
+        defer { embedding.release() }
         let provider = FreshInstallProbeProvider(
             status: .ready(models: [
                 .init(
@@ -215,7 +218,7 @@ struct FreshInstallConnectorE2ETests {
                 )
             ]),
             answer: "Nila Quill owns ORBIT-731. [S1]",
-            stallsEmbeddings: true
+            heldEmbedding: embedding
         )
         let app = try await FreshInstallConnectorFixture(
             connectors: [connector],
@@ -224,16 +227,26 @@ struct FreshInstallConnectorE2ETests {
         )
         defer { app.removeTemporaryFiles() }
         _ = try await app.connect(.appleNotes)
-        let startedAt = ContinuousClock.now
 
-        let answer = try await app.ask("Who owns ORBIT-731?")
+        async let pendingAnswer = app.ask("Who owns ORBIT-731?")
+        // Keyword search is over once the question is being embedded; only
+        // meaning-based search runs into the time limit.
+        try await embedding.waitUntilHeld()
+        app.clock.advance(by: .milliseconds(20))
+        let answer = try await pendingAnswer
 
         #expect(answer.contains("Nila Quill"))
         #expect(answer.contains("[S1]"))
-        #expect(startedAt.duration(to: .now) < .milliseconds(250))
+        #expect(embedding.isHeld, "The answer must not wait for the embedding request.")
         #expect(provider.embeddingCallCount == 1)
         #expect(provider.streamCallCount == 1)
     }
+}
+
+/// The records an answer names. The model is not running in most of these
+/// tests, so a reply points to its sources and does not quote them.
+private func citedTitles(_ answer: String) -> [String] {
+    ChatCitationCard.parse(from: answer).map(\.title)
 }
 
 private struct FreshInstallDocumentTemplate: Sendable {
@@ -323,6 +336,9 @@ private struct FreshInstallConnectorFixture {
     let coordinator: LocalSourceCoordinator
     let provider: FreshInstallProbeProvider
     let retrievalTimeout: Duration
+    /// Stands still unless a test moves it, so no sync, status check or
+    /// search is given up because the Mac running the tests is busy.
+    let clock: ManualSyncClock
 
     init(
         connectors: [any SourceConnector],
@@ -339,6 +355,7 @@ private struct FreshInstallConnectorFixture {
         let database = try MacBrainDatabase(url: databaseURL)
         let repository = LocalSourceRepository(fileURL: sourceFileURL, database: database)
         try await repository.bootstrap()
+        let clock = ManualSyncClock()
 
         self.directory = directory
         self.sourceFileURL = sourceFileURL
@@ -347,10 +364,12 @@ private struct FreshInstallConnectorFixture {
         self.coordinator = LocalSourceCoordinator(
             repository: repository,
             syncTimeout: .seconds(2),
+            watchdogClock: clock,
             connectors: connectors
         )
         self.provider = provider
         self.retrievalTimeout = retrievalTimeout
+        self.clock = clock
     }
 
     private init(
@@ -368,6 +387,7 @@ private struct FreshInstallConnectorFixture {
         self.coordinator = LocalSourceCoordinator(repository: repository, connectors: [])
         self.provider = provider
         self.retrievalTimeout = retrievalTimeout
+        self.clock = ManualSyncClock()
     }
 
     func connect(_ kind: SourceConnectorKind) async throws -> ConnectorRecord {
@@ -379,6 +399,11 @@ private struct FreshInstallConnectorFixture {
         return try await coordinator.sync(id: record.id)
     }
 
+    /// The text search finds for `query`.
+    func passages(_ query: String) async -> [String] {
+        await repository.searchLexicalEvidence(query).evidence.map(\.excerpt)
+    }
+
     func ask(_ prompt: String) async throws -> String {
         let responder = StreamingChatResponder(
             provider: provider,
@@ -388,7 +413,8 @@ private struct FreshInstallConnectorFixture {
             fallback: FreshInstallFallbackResponder(),
             systemProfileProvider: FreshInstallProfileProvider(),
             providerStatusTimeout: .milliseconds(100),
-            retrievalTimeout: retrievalTimeout
+            retrievalTimeout: retrievalTimeout,
+            clock: clock
         )
         var answer = ""
         for try await token in responder.stream(to: prompt) { answer.append(token) }
@@ -420,18 +446,19 @@ private final class FreshInstallProbeProvider: InferenceProvider, @unchecked Sen
     private let lock = NSLock()
     private let statusValue: InferenceProviderStatus
     private let answer: String
-    private let stallsEmbeddings: Bool
+    /// Every embedding request waits here when set.
+    private let heldEmbedding: HeldRequest?
     private var embeddingCalls = 0
     private var streamCalls = 0
 
     init(
         status: InferenceProviderStatus = .runtimeMissing,
         answer: String = "This must not be generated.",
-        stallsEmbeddings: Bool = false
+        heldEmbedding: HeldRequest? = nil
     ) {
         statusValue = status
         self.answer = answer
-        self.stallsEmbeddings = stallsEmbeddings
+        self.heldEmbedding = heldEmbedding
     }
 
     var embeddingCallCount: Int { lock.withLock { embeddingCalls } }
@@ -441,13 +468,7 @@ private final class FreshInstallProbeProvider: InferenceProvider, @unchecked Sen
 
     func embeddings(model: String, input: [String]) async throws -> [InferenceEmbedding] {
         lock.withLock { embeddingCalls += 1 }
-        if stallsEmbeddings {
-            return await withCheckedContinuation { continuation in
-                DispatchQueue.global().asyncAfter(deadline: .now() + 1) {
-                    continuation.resume(returning: input.map { _ in .init(values: [1, 0]) })
-                }
-            }
-        }
+        await heldEmbedding?.hold()
         return input.map { _ in .init(values: [1, 0]) }
     }
 

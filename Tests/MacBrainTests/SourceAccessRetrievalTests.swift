@@ -202,7 +202,8 @@ struct SourceAccessRetrievalTests {
             response.append(token)
         }
 
-        #expect(response.contains("MAIL-FACT-512"))
+        // Both records are titled alike: the kind tells which one is listed.
+        #expect(ChatCitationCard.parse(from: response).map(\.sourceType) == [SourceConnectorKind.appleMail.rawValue])
         #expect(response.contains("NOTES-DECOY-936") == false)
     }
 
@@ -302,14 +303,13 @@ struct SourceAccessRetrievalTests {
         )
         let responder = LocalKnowledgeResponder(repository: fixture.repository)
         let authorized = try await responder.respond(to: "FALLBACK-SECRET-394")
-        #expect(authorized.contains("FALLBACK-SECRET-394"))
         #expect(authorized.contains("- [S1] [appleNotes] Fallback authorization note"))
 
         record.status = .needsAuthorization
         try await fixture.repository.save(record)
         let revoked = try await responder.respond(to: "FALLBACK-SECRET-394")
 
-        #expect(revoked.contains("FALLBACK-SECRET-394") == false)
+        #expect(revoked.contains("Fallback authorization note") == false)
         #expect(revoked.contains("don't have matching local source material"))
     }
 }

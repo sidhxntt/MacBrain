@@ -102,7 +102,7 @@ struct ResponseCachePolicyTests {
         NotFoundSentinel.reply(evidence: [], scope: [.appleNotes]),
         LocalKnowledgeResponder.noSourcesMessage,
         StreamingChatResponder.evidenceFallbackOpening + "\n\n- [S1] Plumber quote: 480 dollars\n\n### Sources\n- [S1]",
-        LocalKnowledgeResponder.evidenceOpening + "\n\n• [S1] Plumber quote",
+        AnswerFallback.legacyExcerptOpenings[1] + "\n\n• [S1] Plumber quote",
         "Harbor Plumbing quoted 480 dollars [S1]." + StreamingChatResponder.cutAnswerNote,
     ])
     func unreusableAnswerIsNeverStored(_ answer: String) {
@@ -113,7 +113,7 @@ struct ResponseCachePolicyTests {
         "I couldn't complete that local response because Ollama or the selected model is unavailable. Check Ollama in Settings, then try again.",
         "I couldn't find matching material in the selected connected sources.",
         "I couldn't find the answer to that in Apple Notes.\n\n### Closest matches\n- [S1] Plumber quote",
-        "Here is the matching local evidence:\n\n- [S1] Plumber quote",
+        "I found related items, but couldn't confirm an answer from them.\n\n### Closest matches\n- [S1] Plumber quote",
     ])
     func unreusableAnswerAsTheUserSeesItIsNeverStored(_ answer: String) {
         #expect(!ResponseCachePolicy.mayStore(answer))
@@ -353,6 +353,9 @@ struct ResponseCachePolicyTests {
     @Test
     func citationFallbackFromTheRealPipelineIsNeverStored() async throws {
         let fixture = try await PipelineFixture(answers: [
+            // Each ask and its one corrective request.
+            .init(text: "He quoted 480 dollars."),
+            .init(text: "He quoted 480 dollars."),
             .init(text: "He quoted 480 dollars."),
             .init(text: "He quoted 480 dollars."),
         ])
@@ -365,7 +368,7 @@ struct ResponseCachePolicyTests {
 
         #expect(fixture.traces.all.map(\.terminal) == ["citation-fallback", "citation-fallback"])
         #expect(first == second)
-        #expect(fixture.provider.chatCallCount == 2)
+        #expect(fixture.provider.chatCallCount == 4)
         #expect(await cache.writes == 0)
     }
 

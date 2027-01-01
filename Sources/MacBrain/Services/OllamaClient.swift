@@ -53,14 +53,26 @@ struct OllamaClient: Sendable {
     }
 
     func models() async throws -> [InferenceModel] {
-        let data = try await request(path: "/api/tags", method: "GET")
+        try installedModels(from: await request(path: "/api/tags", method: "GET"))
+    }
+
+    /// The installed models' digests, asked once and given up quickly: a
+    /// question or an indexing pass asks this on its way, and the last known
+    /// digests serve when there is no reply.
+    func modelDigests() async throws -> ModelDigests {
+        let data = try await performRequest(path: "/api/tags", method: "GET", body: nil, retryLimit: 0, timeout: 2)
+        return ModelDigests(try installedModels(from: data))
+    }
+
+    private func installedModels(from data: Data) throws -> [InferenceModel] {
         let response = try decode(OllamaTagsResponse.self, from: data)
         return response.models.map {
             InferenceModel(
                 name: canonicalModelName($0.name),
                 size: $0.size,
                 parameterSize: $0.details?.parameterSize,
-                quantization: $0.details?.quantizationLevel
+                quantization: $0.details?.quantizationLevel,
+                digest: $0.digest
             )
         }
     }
@@ -123,7 +135,8 @@ struct OllamaClient: Sendable {
                             completion = ChatCompletion(
                                 doneReason: line.doneReason,
                                 promptTokens: line.promptEvalCount,
-                                answerTokens: line.evalCount
+                                answerTokens: line.evalCount,
+                                loadMilliseconds: line.loadDuration.map { Int($0 / 1_000_000) }
                             )
                         }
                     }
@@ -423,6 +436,7 @@ private struct OllamaTagsResponse: Decodable {
 private struct OllamaModel: Decodable {
     let name: String
     let size: Int64?
+    let digest: String?
     let details: OllamaModelDetails?
 }
 
@@ -536,9 +550,12 @@ private struct OllamaChatEvent: Decodable, Sendable {
     let doneReason: String?
     let promptEvalCount: Int?
     let evalCount: Int?
+    /// Nanoseconds.
+    let loadDuration: Int64?
 
     enum CodingKeys: String, CodingKey {
         case message, done
+        case loadDuration = "load_duration"
         case doneReason = "done_reason"
         case promptEvalCount = "prompt_eval_count"
         case evalCount = "eval_count"

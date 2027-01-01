@@ -3,6 +3,43 @@ import Testing
 @testable import MacBrain
 
 struct SourceLibraryStoreInitialSyncTests {
+    /// During setup the sources are connected while the model is downloaded.
+    @MainActor
+    @Test(.timeLimit(.minutes(1)))
+    func indexingStartsAtOnceWhenTheModelArrives() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("macbrain-model-\(UUID().uuidString)")
+        let database = try MacBrainDatabase(url: directory.appendingPathComponent("macbrain.sqlite"))
+        let repository = LocalSourceRepository(fileURL: directory.appendingPathComponent("sources.json"), database: database)
+        try await repository.bootstrap()
+        let store = SourceLibraryStore(
+            repository: repository,
+            coordinator: LocalSourceCoordinator(
+                repository: repository, indexingJobs: IndexingJobCoordinator(database: database),
+                connectors: [StoreInitialSyncConnector()]
+            ),
+            database: database
+        )
+        var isMissing = true
+        store.configureAutomaticIndexing(
+            using: StoreInitialSyncProvider(), selectedEmbeddingModel: { "test-embed" },
+            isEmbeddingModelMissing: { isMissing }
+        )
+        store.addAndSync(kind: .appleNotes, displayName: "Apple Notes", configuration: .init())
+        while store.records.first?.status != .ready { try await Task.sleep(for: .milliseconds(10)) }
+        await store.waitForBackgroundIndexing()
+        #expect(!store.isBuildingSemanticIndex)
+        let before = try #require(store.indexHealthBySourceID.values.first?.embeddingCoverage)
+        #expect(before.embeddedChunkCount == 0)
+
+        isMissing = false
+        store.startBackgroundIndexing()
+        await store.waitForBackgroundIndexing()
+        await store.reload()
+        let after = try #require(store.indexHealthBySourceID.values.first?.embeddingCoverage)
+        #expect(after.embeddedChunkCount == after.targetChunkCount)
+        #expect(after.embeddedChunkCount > 0)
+    }
+
     @MainActor
     @Test(.timeLimit(.minutes(1)))
     func addAndSyncDrainsQueuedEnrichmentAfterTheVerifiedCommit() async throws {

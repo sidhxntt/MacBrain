@@ -30,6 +30,10 @@ actor ConnectorRefreshScheduler {
     typealias EventSink = @Sendable (ConnectorRefreshEvent) async -> Void
 
     private let interval: Duration
+    /// How old a source's last sync is when it is synced again. Longer than
+    /// `interval`, the loop looks more often than it syncs, so a source is not
+    /// left for another whole round because it was a few seconds short.
+    private let dueAfter: Duration
     private let maximumConcurrentRefreshes: Int
     private let clock: any ConnectorRefreshClock
     private let loadCandidates: CandidateLoader
@@ -51,6 +55,7 @@ actor ConnectorRefreshScheduler {
 
     init(
         interval: Duration = .seconds(300),
+        dueAfter: Duration? = nil,
         maximumConcurrentRefreshes: Int = 3,
         clock: any ConnectorRefreshClock = ContinuousConnectorRefreshClock(),
         loadCandidates: @escaping CandidateLoader,
@@ -58,6 +63,7 @@ actor ConnectorRefreshScheduler {
         onEvent: @escaping EventSink = { _ in }
     ) {
         self.interval = interval
+        self.dueAfter = dueAfter ?? interval
         self.maximumConcurrentRefreshes = max(1, maximumConcurrentRefreshes)
         self.clock = clock
         self.loadCandidates = loadCandidates
@@ -114,7 +120,7 @@ actor ConnectorRefreshScheduler {
             guard let lastSuccessfulSync = record.lastSuccessfulSync else {
                 return true
             }
-            return now.timeIntervalSince(lastSuccessfulSync) >= interval.timeInterval
+            return now.timeIntervalSince(lastSuccessfulSync) >= dueAfter.timeInterval
         }
         await runRefresh(candidates)
     }

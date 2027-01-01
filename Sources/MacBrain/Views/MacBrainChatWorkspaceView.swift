@@ -3,6 +3,8 @@ import SwiftUI
 struct MacBrainChatWorkspaceView: View {
     @ObservedObject var chatStore: ChatStore
     @ObservedObject var sourceLibrary: SourceLibraryStore
+    @ObservedObject var inferenceStore: InferenceStore
+    @ObservedObject var readiness: ReadinessStore
     let contextSafeguards: ContextSafeguards
     @State private var isSourceManagerPresented = false
     @State private var isRenamingHeader = false
@@ -12,19 +14,38 @@ struct MacBrainChatWorkspaceView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ChatConversationView(store: chatStore)
+            // A short look at launch is not worth a red page.
+            if chatStore.messages.isEmpty, !readiness.canAnswer, inferenceStore.brain != .unknown {
+                BrainLockedView(store: inferenceStore, readiness: readiness)
+            } else {
+                ChatConversationView(
+                    store: chatStore,
+                    questions: OnboardingPresentation.readySummary(
+                        records: sourceLibrary.records, healthBySourceID: sourceLibrary.indexHealthBySourceID
+                    ).exampleQuestions,
+                    onConnectSources: sourceLibrary.hasLoaded && sourceLibrary.records.isEmpty
+                        ? { isSourceManagerPresented = true } : nil
+                )
+            }
 
             ContextChipsView(safeguards: contextSafeguards)
                 .frame(maxWidth: ChatLayout.readingWidth, alignment: .leading)
 
-            ChatComposer(
-                store: chatStore,
-                safeguards: contextSafeguards,
-                onManageSources: { isSourceManagerPresented = true }
-            )
+            Group {
+                if readiness.canAnswer {
+                    ChatComposer(
+                        store: chatStore,
+                        safeguards: contextSafeguards,
+                        onManageSources: { isSourceManagerPresented = true }
+                    )
+                } else {
+                    BrainLockedComposer(store: inferenceStore, readiness: readiness)
+                }
+            }
             // Lines the field up with the text above it.
             .frame(maxWidth: ChatLayout.readingWidth + 24)
         }
+        .task { await inferenceStore.watchForBrain() }
         .navigationTitle(isRenamingHeader ? "" : chatStore.currentTitle)
         .toolbar {
             if isRenamingHeader {

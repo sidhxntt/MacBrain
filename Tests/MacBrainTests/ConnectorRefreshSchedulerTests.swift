@@ -59,6 +59,33 @@ struct ConnectorRefreshSchedulerTests {
         #expect(await events.succeededSourceIDs().count == 3)
     }
 
+    /// The loop looks every five minutes, whatever the chosen frequency.
+    @Test
+    func aLongerFrequencyLeavesARecentlySyncedSourceAlone() async throws {
+        let now = Date(timeIntervalSince1970: 1_780_000_000)
+        let records = [-3_599.0, -3_600].map { age in
+            ConnectorRecord(
+                kind: .folder, displayName: "Folder", configuration: .init(), status: .ready,
+                lastSuccessfulSync: now.addingTimeInterval(age)
+            )
+        }
+        let probe = SchedulerRefreshProbe(candidates: records)
+        let scheduler = ConnectorRefreshScheduler(
+            interval: .seconds(300),
+            dueAfter: .seconds(3_600),
+            clock: ManualConnectorRefreshClock(now: now),
+            loadCandidates: { await probe.loadCandidates() },
+            refresh: { try await probe.refresh($0) }
+        )
+
+        let run = Task { await scheduler.runDueRefresh(referenceDate: now) }
+        await probe.waitUntilStarted(count: 1)
+        await probe.releaseAll()
+        await run.value
+
+        #expect(await probe.startedSourceIDs() == [records[1].id])
+    }
+
     @Test
     func concurrentDueRunsCoalesceTheSameSource() async throws {
         let now = Date(timeIntervalSince1970: 1_780_000_000)

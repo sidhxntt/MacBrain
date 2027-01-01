@@ -1,12 +1,8 @@
 import SwiftUI
 
-extension EnvironmentValues {
-    /// Draws surfaces as on systems before Liquid Glass, which cannot be
-    /// drawn into an offscreen picture.
-    @Entry var usesPlainSurfaces = false
-}
-
 extension View {
+    /// A flat surface on the black window: a dark field with a hairline, or
+    /// yellow for the main action.
     func adaptiveGlass<S: Shape>(
         role: AdaptiveGlassRole,
         in shape: S
@@ -16,47 +12,18 @@ extension View {
 }
 
 private struct AdaptiveGlassModifier<S: Shape>: ViewModifier {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.usesPlainSurfaces) private var usesPlainSurfaces
     let role: AdaptiveGlassRole
     let shape: S
 
-    @ViewBuilder
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *), !usesPlainSurfaces {
-            nativeGlass(content)
-        } else {
-            fallbackGlass(content)
-        }
-    }
-
-    @available(macOS 26.0, *)
-    @ViewBuilder
-    private func nativeGlass(_ content: Content) -> some View {
-        switch role {
-        case .composer:
-            content.glassEffect(.regular.interactive(), in: shape)
-        case .assistantMessage:
-            content.glassEffect(.clear, in: shape)
-        case .userMessage:
-            content.glassEffect(.regular.tint(.accentColor.opacity(0.22)), in: shape)
-        case .prominentAction:
-            content.glassEffect(
-                .regular.tint(Color(red: 27.0 / 255.0, green: 127.0 / 255.0, blue: 115.0 / 255.0)).interactive(),
-                in: shape
-            )
-        }
-    }
-
-    private func fallbackGlass(_ content: Content) -> some View {
         content
             .background {
                 // Behind the content: the action's tint is opaque.
-                shape.fill(fallbackBackgroundStyle)
-                    .overlay { shape.fill(fallbackTint.opacity(role.fallbackTintOpacity)) }
+                shape.fill(Brand.raised)
+                    .overlay { shape.fill(tint.opacity(role.fallbackTintOpacity)) }
             }
             .overlay {
-                shape.stroke(Color.primary.opacity(role.outlineOpacity), lineWidth: 1)
+                shape.stroke(Brand.paper.opacity(role.outlineOpacity), lineWidth: 1)
             }
             .shadow(
                 color: .black.opacity(0.16),
@@ -65,28 +32,10 @@ private struct AdaptiveGlassModifier<S: Shape>: ViewModifier {
             )
     }
 
-    private var fallbackBackgroundStyle: AnyShapeStyle {
-        if reduceTransparency {
-            AnyShapeStyle(Color(nsColor: .windowBackgroundColor))
-        } else {
-            AnyShapeStyle(fallbackMaterial)
-        }
-    }
-
-    private var fallbackMaterial: Material {
+    private var tint: Color {
         switch role {
-        case .assistantMessage: .ultraThinMaterial
-        case .composer, .userMessage: .thinMaterial
-        case .prominentAction: .regularMaterial
-        }
-    }
-
-    private var fallbackTint: Color {
-        switch role {
-        case .userMessage: .accentColor
-        case .prominentAction:
-            Color(red: 27.0 / 255.0, green: 127.0 / 255.0, blue: 115.0 / 255.0)
-        default: .white
+        case .userMessage, .prominentAction: Brand.saffron
+        case .composer, .assistantMessage: Brand.paper
         }
     }
 }

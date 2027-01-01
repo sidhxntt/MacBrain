@@ -18,7 +18,7 @@ APP_RESOURCES="$APP_CONTENTS/Resources"
 APP_BINARY="$APP_MACOS/$APP_NAME"
 INFO_PLIST="$APP_CONTENTS/Info.plist"
 
-pkill -x "$APP_NAME" >/dev/null 2>&1 || true
+close_app
 pkill -x "$LEGACY_APP_NAME" >/dev/null 2>&1 || true
 rm -rf "$DIST_DIR/$LEGACY_APP_NAME.app"
 
@@ -32,8 +32,7 @@ mkdir -p "$APP_MACOS"
 mkdir -p "$APP_RESOURCES"
 cp "$BUILD_BINARY" "$APP_BINARY"
 chmod +x "$APP_BINARY"
-cp "$ROOT_DIR/top.svg" "$APP_RESOURCES/top.svg"
-cp "$ROOT_DIR/center.svg" "$APP_RESOURCES/center.svg"
+install_resources "$APP_RESOURCES"
 
 write_info_plist "$INFO_PLIST"
 
@@ -46,36 +45,15 @@ else
   /usr/bin/codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$APP_BUNDLE"
 fi
 
-open_app() {
-  /usr/bin/open -n "$APP_BUNDLE"
-}
-
 case "$MODE" in
-  --bundle|bundle)
+  --bundle)
     echo "Built $APP_BUNDLE"
     ;;
   run)
-    open_app
-    ;;
-  --debug|debug)
-    lldb -- "$APP_BINARY"
-    ;;
-  --logs|logs)
-    open_app
-    /usr/bin/log stream --info --style compact --predicate "process == \"$APP_NAME\""
-    ;;
-  --telemetry|telemetry)
-    open_app
-    /usr/bin/log stream --info --style compact --predicate "subsystem == \"$BUNDLE_ID\""
-    ;;
-  --verify|verify)
-    open_app
-    sleep 1
-    pgrep -x "$APP_NAME" >/dev/null
-    echo "$APP_NAME launched successfully"
+    /usr/bin/open -n "$APP_BUNDLE"
     ;;
   *)
-    echo "usage: $0 [run|--bundle|--debug|--logs|--telemetry|--verify]" >&2
+    echo "usage: $0 [run|--bundle]" >&2
     exit 2
     ;;
 esac

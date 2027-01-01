@@ -1750,9 +1750,7 @@ actor LocalSourceRepository {
     }
 
     private static func defaultFileURL() -> URL {
-        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("MacBrain", isDirectory: true)
-        return directory.appendingPathComponent("local-sources.json")
+        AppDataFolder.url.appendingPathComponent("local-sources.json")
     }
 
     private static func contentRevision(for documents: [ConnectorDocument]) -> String {

@@ -14,15 +14,18 @@ struct AnswerFeedbackSettingsSection: View {
     }
 
     var body: some View {
-        Section("Answer ratings") {
-            LabeledContent("Rated answers") { Text(support.feedback.count, format: .number) }
-            Button("Export as Eval Questions…", systemImage: "square.and.arrow.up", action: export)
+        SettingsSection("Answer ratings") {
+            SettingRow("Rated answers", detail: exportFailure ?? "Your thumbs up and down. They stay on this Mac unless you export them.") {
+                HStack(spacing: 8) {
+                    Text(support.feedback.count, format: .number)
+                        .foregroundStyle(.secondary)
+                    Button("Export…", action: export)
+                        .help("Saves the questions and answers you rated, for testing MacBrain.")
+                    Button("Delete All", role: .destructive) { isConfirmingRemoval = true }
+                }
+                .buttonStyle(.brandQuiet)
                 .disabled(support.feedback.isEmpty)
-            Button("Delete All Ratings", systemImage: "trash", role: .destructive) { isConfirmingRemoval = true }
-                .disabled(support.feedback.isEmpty)
-            Text(exportFailure ?? "Ratings and notes stay on this Mac. An export is a file you save yourself; it holds the questions and answers you rated.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            }
         }
         .fileExporter(
             isPresented: $isExporting, document: exported, contentType: .json,
@@ -30,9 +33,13 @@ struct AnswerFeedbackSettingsSection: View {
         ) { result in
             if case .failure = result { exportFailure = "The file could not be saved. Try another folder." }
         }
-        .confirmationDialog("Delete all ratings and notes?", isPresented: $isConfirmingRemoval) {
-            Button("Delete All Ratings", role: .destructive, action: support.removeAllFeedback)
-        }
+        .brandDialog(
+            "Delete all ratings and notes?",
+            message: "This cannot be undone.",
+            isPresented: $isConfirmingRemoval,
+            confirm: "Delete all", role: .destructive,
+            action: support.removeAllFeedback
+        )
     }
 
     private func export() {

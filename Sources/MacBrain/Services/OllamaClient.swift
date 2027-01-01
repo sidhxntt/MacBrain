@@ -48,6 +48,25 @@ struct OllamaClient: Sendable {
         self.firstTokenTimeout = firstTokenTimeout
     }
 
+    /// Whether Ollama answers this name from its own servers. It does so for
+    /// every `:cloud` and `-cloud` tag, installed or not, so such a name must
+    /// never be sent: the question and its sources would leave the Mac.
+    static func isCloudModel(_ name: String) -> Bool {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let colon = name.lastIndex(of: ":") else { return false }
+        let tag = name[name.index(after: colon)...]
+        return !tag.contains("/") && (tag == "cloud" || tag.hasSuffix("-cloud"))
+    }
+
+    private func requireLocalModel(_ name: String) throws {
+        guard !Self.isCloudModel(name) else {
+            throw OllamaClientError.server(
+                status: 403,
+                message: "\(name) runs on Ollama’s servers, not on this Mac. Choose a local model in Settings."
+            )
+        }
+    }
+
     func health() async throws {
         _ = try await request(path: "/api/version", method: "GET")
     }
@@ -66,7 +85,7 @@ struct OllamaClient: Sendable {
 
     private func installedModels(from data: Data) throws -> [InferenceModel] {
         let response = try decode(OllamaTagsResponse.self, from: data)
-        return response.models.map {
+        return response.models.filter { !$0.runsElsewhere }.map {
             InferenceModel(
                 name: canonicalModelName($0.name),
                 size: $0.size,
@@ -93,6 +112,7 @@ struct OllamaClient: Sendable {
         retriesTransientFailures: Bool = true,
         timeout: TimeInterval = OllamaClient.interactiveRequestTimeout
     ) async throws -> [[Float]] {
+        try requireLocalModel(model)
         let data = try await request(
             path: "/api/embed",
             method: "POST",
@@ -105,6 +125,7 @@ struct OllamaClient: Sendable {
 
     func streamChat(model: String, messages: [InferenceChatMessage]) -> AsyncThrowingStream<String, Error> {
         stream(
+            model: model,
             path: "/api/chat",
             body: OllamaChatRequest(model: model, messages: messages, stream: true, think: false),
             firstTokenTimeout: firstTokenTimeout
@@ -117,6 +138,7 @@ struct OllamaClient: Sendable {
     /// `done_reason` and token counts.
     func streamChatEvents(model: String, messages: [InferenceChatMessage]) -> AsyncThrowingStream<ChatStreamEvent, Error> {
         let lines = stream(
+            model: model,
             path: "/api/chat",
             body: OllamaChatRequest(model: model, messages: messages, stream: true, think: false),
             firstTokenTimeout: firstTokenTimeout
@@ -160,6 +182,7 @@ struct OllamaClient: Sendable {
         keepAlive: String = OllamaChatRequest.chatKeepAlive,
         timeout: TimeInterval
     ) async throws -> String {
+        try requireLocalModel(model)
         let data = try await request(
             path: "/api/chat",
             method: "POST",
@@ -178,17 +201,19 @@ struct OllamaClient: Sendable {
     }
 
     func pull(model: String) -> AsyncThrowingStream<OllamaPullProgress, Error> {
-        stream(path: "/api/pull", body: OllamaPullRequest(name: model, stream: true), firstTokenTimeout: nil) { data in
+        stream(model: model, path: "/api/pull", body: OllamaPullRequest(name: model, stream: true), firstTokenTimeout: nil) { data in
             let event = try decode(OllamaPullEvent.self, from: data)
             return OllamaPullProgress(status: event.status, completed: event.completed, total: event.total)
         }
     }
 
     func unload(model: String) async throws {
+        try requireLocalModel(model)
         _ = try await request(path: "/api/chat", method: "POST", body: OllamaUnloadRequest(model: model))
     }
 
     private func stream<Element: Sendable, Body: Encodable & Sendable>(
+        model: String,
         path: String,
         body: Body,
         firstTokenTimeout: Duration?,
@@ -211,6 +236,7 @@ struct OllamaClient: Sendable {
                 }
                 defer { timeoutTask?.cancel() }
                 do {
+                    try requireLocalModel(model)
                     try await streamRequest(
                         path: path,
                         body: body,
@@ -438,6 +464,19 @@ private struct OllamaModel: Decodable {
     let size: Int64?
     let digest: String?
     let details: OllamaModelDetails?
+    let remoteModel: String?
+    let remoteHost: String?
+
+    /// A model that only has a name here and runs on another computer.
+    var runsElsewhere: Bool {
+        remoteModel?.isEmpty == false || remoteHost?.isEmpty == false || OllamaClient.isCloudModel(name)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case name, size, digest, details
+        case remoteModel = "remote_model"
+        case remoteHost = "remote_host"
+    }
 }
 
 private struct OllamaModelDetails: Decodable {

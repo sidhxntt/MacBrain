@@ -15,9 +15,7 @@ actor AnswerFeedbackRepository: AnswerFeedbackPersisting {
     }
 
     static var defaultFileURL: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("MacBrain", isDirectory: true)
-            .appendingPathComponent("answer-feedback.json")
+        AppDataFolder.url.appendingPathComponent("answer-feedback.json")
     }
 
     func load() throws -> [AnswerFeedback] {

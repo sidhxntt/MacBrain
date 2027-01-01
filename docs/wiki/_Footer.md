@@ -1,1 +1,0 @@
-MacBrain is a local-first macOS knowledge assistant for one user on one Mac. It answers from sources the user connects, with a local Ollama model and no hosted model. See [Architecture](architecture.md) for how it works and [Roadmap](roadmap.md) for delivery status. Documentation source: the `docs/wiki/` directory in the MacBrain repository.

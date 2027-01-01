@@ -356,7 +356,7 @@ See [Privacy and permissions](privacy-and-permissions.md).
 
 **What breaks without it.** Nobody can explain a wrong answer, and regressions ship.
 
-**Tracing.** OSLog lines (subsystem `com.macbrain.app`) record plan, gate counts and reasons, intent label and latency, citation-support outcome, overflow retries, and terminal with duration, all without content. `make logs` and `make telemetry` stream them. `RetrievalTrace` records the full detail of one answer (route, ranked candidates, gate trace, evidence, citation attempts, answer). It is opt-in and in memory; the app installs no sink, and only the eval records it. `scripts/index-diagnostics.sh` prints aggregate index counts.
+**Tracing.** OSLog lines (subsystem `com.macbrain.app`) record plan, gate counts and reasons, intent label and latency, citation-support outcome, overflow retries, and terminal with duration, all without content. `log stream --predicate 'subsystem == "com.macbrain.app"'` shows them. `RetrievalTrace` records the full detail of one answer (route, ranked candidates, gate trace, evidence, citation attempts, answer). It is opt-in and in memory; the app installs no sink, and only the eval records it. `scripts/index-diagnostics.sh` prints aggregate index counts.
 
 **Evals.**
 
@@ -383,7 +383,7 @@ See [Development and verification](development.md).
 | Internal pilot | The developer's own Mac and real index | Done |
 | Shadow mode | Not applicable until actions exist | Not applicable yet |
 | Limited and general release | Clean-machine beta test and privacy gates in `docs/beta-metrics.md`; `make release` builds, signs and notarises, but only its dry run has been used. The steps only a person can do are in the [release checklist](../release-checklist.md) | Partial |
-| Kill switch | Quit the app, stop the Ollama service, pause or delete a source, `make stop`, `make permission-reset`. No in-app switch for the intent check or vector search (only `MACBRAIN_EVAL_INTENT=off` in the eval) | Partial |
+| Kill switch | Quit the app, stop the Ollama service, pause or delete a source, `make stop`. No in-app switch for the intent check or vector search (only `MACBRAIN_EVAL_INTENT=off` in the eval) | Partial |
 | Runbook | [Runbook](../runbook.md): broken index, wrong answers after an upgrade, model mismatch, Ollama down, backup and restore, turning features off | Done |
 | Owners | One developer owns the prompt, every connector, the eval and the gate, by default; not written down | Partial |
 | Improvement loop | By hand: diagnose eval failures, fix at one layer in a lane, add eval or held-out rows, re-measure, record in the accuracy report | Partial |

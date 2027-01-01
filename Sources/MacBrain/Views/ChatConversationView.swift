@@ -2,6 +2,8 @@ import SwiftUI
 
 struct ChatConversationView: View {
     @ObservedObject var store: ChatStore
+    let questions: [String]
+    let onConnectSources: (() -> Void)?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var size = CGSize.zero
 
@@ -22,11 +24,16 @@ struct ChatConversationView: View {
     }
 
     private var welcome: some View {
-        MacBrainWelcomeView(greeting: store.welcomeGreeting) { question in
-            store.draft = question
-            store.startSendingDraft()
-        }
-            .id(store.activeSessionID)
+        MacBrainWelcomeView(
+            greeting: store.welcomeGreeting,
+            questions: questions,
+            onAsk: { question in
+                store.draft = question
+                store.startSendingDraft()
+            },
+            onConnectSources: onConnectSources
+        )
+        .id(store.activeSessionID)
     }
 
     /// What the pending indicator says while no answer text is shown.

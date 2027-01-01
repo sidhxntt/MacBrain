@@ -14,7 +14,7 @@ struct DesktopChatSessionTitle: View {
         Group {
             if isEditing {
                 TextField("Chat title", text: $draftTitle)
-                    .textFieldStyle(.roundedBorder)
+                    .brandField()
                     .focused($isFocused)
                     .onSubmit(commit)
                     .onChange(of: isFocused) { _, focused in
@@ -51,7 +51,7 @@ struct DesktopChatSessionTitle: View {
                 .frame(height: 28, alignment: .center)
                 .background {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(isActive ? Color.accentColor.opacity(0.24) : Color.gray.opacity(isHovering ? 0.28 : 0))
+                        .fill(isActive ? Brand.saffron.opacity(0.24) : Color.gray.opacity(isHovering ? 0.28 : 0))
                 }
                 .onHover(perform: updateHoverState)
                 .animation(.easeInOut(duration: 0.28), value: isHovering)

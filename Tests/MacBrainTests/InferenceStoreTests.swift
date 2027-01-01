@@ -41,20 +41,23 @@ final class InferenceStoreTests: XCTestCase {
         XCTAssertEqual(store.selectedEmbeddingModel, "nomic-embed-text")
     }
 
-    func testDownloadUpdatesProgressAndRefreshesInstalledModels() async {
-        let provider = TestInferenceProvider(
-            statusValue: .ready(models: [.init(name: "qwen3:8b", size: nil, parameterSize: "8B", quantization: "Q4_K_M")]),
-            pullEvents: [
-                .init(status: "pulling manifest", completed: nil, total: nil),
-                .init(status: "verifying", completed: 10, total: 10)
-            ]
-        )
-        let store = InferenceStore(provider: provider, preferences: transientPreferences())
+    func testASavedOnlineModelIsReplacedBeforeAnythingIsAsked() {
+        let preferences = transientPreferences()
+        preferences.set("gpt-oss:120b-cloud", forKey: "MacBrain.Ollama.selectedChatModel")
 
-        await store.download(model: "qwen3:8b")
+        let store = InferenceStore(provider: TestInferenceProvider(statusValue: .ready(models: [])), preferences: preferences)
 
-        XCTAssertNil(store.download)
-        XCTAssertEqual(store.availableModels.map(\.name), ["qwen3:8b"])
+        XCTAssertEqual(store.selectedChatModel, "qwen3:8b")
+    }
+
+    func testASavedModelThatIsNotLocalIsDroppedWhenNoOtherIsInstalled() async {
+        let preferences = transientPreferences()
+        preferences.set("my-alias", forKey: "MacBrain.Ollama.selectedChatModel")
+        let store = InferenceStore(provider: TestInferenceProvider(statusValue: .ready(models: [])), preferences: preferences)
+
+        await store.refresh()
+
+        XCTAssertEqual(store.selectedChatModel, "qwen3:8b")
     }
 
     private func transientPreferences() -> UserDefaults {

@@ -201,6 +201,13 @@ final class ChatRenderingTests: XCTestCase {
         let library = SourceLibraryStore(repository: LocalSourceRepository(
             fileURL: directory.appendingPathComponent("sources.json"), database: database
         ), database: database)
+        let inference = InferenceStore(provider: InstalledModels(), preferences: UserDefaults(suiteName: UUID().uuidString)!)
+        await inference.refresh()
+        let defaults = UserDefaults(suiteName: UUID().uuidString)!
+        let readiness = ReadinessStore(
+            inferenceStore: inference, sourceLibrary: library, onboardingStore: OnboardingStore(defaults: defaults),
+            defaults: defaults
+        )
         for (state, messages) in [("chat", Self.scenes[0].messages + Self.scenes[1].messages), ("welcome", [])] {
             let store = ChatStore(greetingProvider: { "Good evening" }, sessionRepository: SnapshotSessions(messages: messages))
             await store.restorePersistedSessions()
@@ -209,13 +216,15 @@ final class ChatRenderingTests: XCTestCase {
                 let appearance = try XCTUnwrap(NSAppearance(named: appearance))
                 let desktop = try snapshot(
                     MacBrainChatWorkspaceView(
-                        chatStore: store, sourceLibrary: library, contextSafeguards: ContextSafeguards()
+                        chatStore: store, sourceLibrary: library, inferenceStore: inference,
+                        readiness: readiness, contextSafeguards: ContextSafeguards()
                     ),
                     size: CGSize(width: 760, height: 600), appearance: appearance
                 )
                 let narrow = try snapshot(
                     MacBrainChatWorkspaceView(
-                        chatStore: store, sourceLibrary: library, contextSafeguards: ContextSafeguards()
+                        chatStore: store, sourceLibrary: library, inferenceStore: inference,
+                        readiness: readiness, contextSafeguards: ContextSafeguards()
                     ),
                     size: CGSize(width: 480, height: 600), appearance: appearance
                 )
@@ -230,7 +239,6 @@ final class ChatRenderingTests: XCTestCase {
 
     private func snapshot(_ view: some View, size: CGSize, appearance: NSAppearance) throws -> NSBitmapImageRep {
         let host = NSHostingView(rootView: view
-            .environment(\.usesPlainSurfaces, true)
             .frame(width: size.width, height: size.height)
             .background(Color(nsColor: .windowBackgroundColor)))
         let window = NSWindow(contentRect: .init(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: false)
@@ -309,4 +317,21 @@ private struct TranscriptSnapshot: View {
         .font(.callout)
         .frame(maxWidth: .infinity)
     }
+}
+
+/// Ollama with the two models, which unlocks the chat.
+private struct InstalledModels: InferenceProvider {
+    func status() async -> InferenceProviderStatus {
+        .ready(models: LocalModelProfile.allCases.map {
+            InferenceModel(name: $0.rawValue, size: nil, parameterSize: nil, quantization: nil)
+        })
+    }
+
+    func streamChat(model: String, messages: [InferenceChatMessage]) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+
+    func embeddings(model: String, input: [String]) async throws -> [InferenceEmbedding] { [] }
+
+    func pull(model: String) -> AsyncThrowingStream<OllamaPullProgress, Error> { AsyncThrowingStream { $0.finish() } }
 }

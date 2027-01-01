@@ -7,11 +7,11 @@ MacBrain keeps everything in one folder, `~/Library/Application Support/MacBrain
 ## First look
 
 ```bash
-make status                      # is MacBrain running?
+pgrep -x MacBrain                # is MacBrain running?
 curl -s http://127.0.0.1:11434/api/version   # is Ollama running?
 ollama list                      # which models are installed
 scripts/index-diagnostics.sh     # counts only: chunks, vectors, open jobs, per source
-make telemetry                   # restarts MacBrain and streams its log; no content in it
+log stream --info --style compact --predicate 'subsystem == "com.macbrain.app"'   # its log; no content in it
 ```
 
 Then open **Settings → Manage Local Sources**. Each source shows its state, its last successful sync and how much of it is embedded.
@@ -116,7 +116,7 @@ Never copy `macbrain.sqlite` alone or while MacBrain runs: without its `-wal` fi
 |---|---|
 | Reading a source for now | **Pause** it. What paused means for answers is in [Privacy](privacy.md#local-source-connectors). |
 | Using a source at all | **Delete source**. Its text and vectors leave the index. |
-| Everything macOS allowed | `make permission-reset`, or take the permission away in System Settings → Privacy & Security. |
+| Everything macOS allowed | `tccutil reset All com.macbrain.app`, or take the permission away in System Settings → Privacy & Security. |
 | Saved memories | **Manage Saved Memories → Delete all**. |
 | Saved chats | **Chat history → Clear history**. |
 | The chat list | It is hidden at first. The button at the top left of the window shows it. |

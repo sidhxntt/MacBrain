@@ -61,7 +61,7 @@ The answer-accuracy work changed parts of phases 5 and 6–9: the chunker, keywo
 | Why indexing never exposes a partial replacement | [Connectors and indexing](connectors-and-indexing.md) and [Challenge 2](engineering-challenges.md#2-refreshing-personal-data-without-half-built-search) |
 | How permissions and personal data are bounded | [Privacy and permissions](privacy-and-permissions.md) |
 | Which class or actor owns a capability | [Engineering implementation guide](implementation-guide.md) |
-| How to build, test, or publish the Wiki | [Development and verification](development.md) and [Wiki publishing](../wiki-publishing.md) |
+| How to build, test, or update this wiki | [Development and verification](development.md#documentation-and-wiki) |
 | How answer accuracy is measured, and the figures | [Answer quality](answer-quality.md), [Real-data eval](development.md#real-data-eval) and [the close-out report](../plans/2026-12-31-closeout-report.md) |
 | What to do when something breaks | [Runbook](../runbook.md) |
 | What MacBrain must never do | [Operating rules](../operating-rules.md) |

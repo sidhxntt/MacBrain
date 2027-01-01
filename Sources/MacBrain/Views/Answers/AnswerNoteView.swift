@@ -11,8 +11,8 @@ struct AnswerNoteView: View {
             Text(rating == .up ? "What was good about it?" : "What was wrong?")
                 .font(.headline)
             TextField("Note", text: $note, prompt: Text("Optional"), axis: .vertical)
-                .textFieldStyle(.roundedBorder)
                 .lineLimit(2...5)
+                .brandField()
                 .focused($isFocused)
                 .onSubmit(save)
             HStack {
@@ -21,11 +21,13 @@ struct AnswerNoteView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button("Done", action: save)
+                    .buttonStyle(.brand)
                     .keyboardShortcut(.defaultAction)
             }
         }
         .padding(16)
         .frame(width: 280)
+        .background(Brand.raised)
         .onAppear { isFocused = true }
     }
 

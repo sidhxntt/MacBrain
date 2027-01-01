@@ -3,7 +3,11 @@ import Foundation
 
 @MainActor
 final class OnboardingStore: ObservableObject {
-    @Published private(set) var step: OnboardingStep = .introduction
+    /// Kept across launches: macOS reopens MacBrain after Full Disk Access is
+    /// allowed, and setup then goes on where it was.
+    @Published private(set) var step: OnboardingStep {
+        didSet { defaults.set(step.rawValue, forKey: Key.step) }
+    }
     @Published private(set) var isPresented: Bool
     @Published private(set) var completionMode: OnboardingCompletionMode?
 
@@ -11,6 +15,7 @@ final class OnboardingStore: ObservableObject {
 
     private enum Key {
         static let completionMode = "com.macbrain.onboarding.completion-mode"
+        static let step = "com.macbrain.onboarding.step"
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -19,6 +24,7 @@ final class OnboardingStore: ObservableObject {
             .flatMap(OnboardingCompletionMode.init(rawValue:))
         self.completionMode = completionMode
         self.isPresented = completionMode == nil
+        step = OnboardingStep(rawValue: defaults.integer(forKey: Key.step)) ?? .introduction
     }
 
     var canGoBack: Bool { step != .introduction }

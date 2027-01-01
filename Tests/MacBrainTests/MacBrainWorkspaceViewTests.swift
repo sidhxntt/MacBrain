@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import MacBrain
 
@@ -7,8 +8,71 @@ final class MacBrainWorkspaceViewTests: XCTestCase {
         _ = MacBrainWorkspaceView(coordinator: AppCoordinator())
     }
 
+    /// Content higher than the window is centred in it, which cuts off the name
+    /// above the chat list and the message field.
+    func testAnEmptyChatFitsTheWindowItOpensIn() {
+        let host = NSHostingController(rootView: MacBrainWorkspaceView(coordinator: AppCoordinator()))
+        let window = NSWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 760, height: 640))
+        host.view.layoutSubtreeIfNeeded()
+
+        XCTAssertLessThanOrEqual(host.view.fittingSize.height, 640)
+    }
+
     func testDesktopWorkspaceUsesOnlyNativeSplitViewToggle() {
         XCTAssertFalse(MacBrainWorkspaceView.showsCustomSidebarToggle)
+    }
+
+    func testTheLockedChatFitsTheWindowToo() async {
+        let onboarding = OnboardingStore(defaults: isolatedDefaults())
+        onboarding.complete(mode: .limited)
+        let inference = InferenceStore(provider: NoModels(), preferences: isolatedDefaults())
+        await inference.refresh()
+        XCTAssertEqual(inference.brain, .missing)
+        let coordinator = AppCoordinator(inferenceStore: inference, onboardingStore: onboarding)
+        let host = NSHostingController(rootView: MacBrainWorkspaceView(coordinator: coordinator))
+        let window = NSWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 760, height: 640))
+        host.view.layoutSubtreeIfNeeded()
+
+        XCTAssertLessThanOrEqual(host.view.fittingSize.height, 640)
+
+        coordinator.chatStore.draft = "Too early"
+        coordinator.chatStore.startSendingDraft()
+        XCTAssertFalse(coordinator.chatStore.isSending)
+        XCTAssertEqual(coordinator.chatStore.draft, "Too early")
+        XCTAssertTrue(coordinator.chatStore.messages.isEmpty)
+    }
+
+    /// Otherwise the page is pushed out of the window while the drawer opens.
+    func testTheDrawerOpensWithoutPushingThePageOutOfTheWindow() throws {
+        // Until setup is done, its screens take the whole window.
+        let onboarding = OnboardingStore(defaults: isolatedDefaults())
+        onboarding.complete(mode: .limited)
+        let host = NSHostingController(rootView: MacBrainWorkspaceView(
+            coordinator: AppCoordinator(onboardingStore: onboarding)
+        ))
+        let window = NSWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 760, height: 640))
+        host.view.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+
+        let splitView = try XCTUnwrap(firstSplitView(in: host.view))
+        let controller = try XCTUnwrap(splitView.delegate as? NSSplitViewController)
+        let drawer = try XCTUnwrap(controller.splitViewItems.first { $0.behavior == .sidebar })
+
+        XCTAssertEqual(drawer.collapseBehavior, .useConstraints)
+    }
+
+    private func firstSplitView(in view: NSView) -> NSSplitView? {
+        if let splitView = view as? NSSplitView { return splitView }
+        for subview in view.subviews {
+            if let splitView = firstSplitView(in: subview) { return splitView }
+        }
+        return nil
     }
 
     func testCoordinatorSharesPersistentOnboardingStateWithWorkspace() {
@@ -68,4 +132,13 @@ final class MacBrainWorkspaceViewTests: XCTestCase {
         defaults.removePersistentDomain(forName: suite)
         return defaults
     }
+}
+
+private struct NoModels: InferenceProvider {
+    func status() async -> InferenceProviderStatus { .ready(models: []) }
+    func streamChat(model: String, messages: [InferenceChatMessage]) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+    func embeddings(model: String, input: [String]) async throws -> [InferenceEmbedding] { [] }
+    func pull(model: String) -> AsyncThrowingStream<OllamaPullProgress, Error> { AsyncThrowingStream { $0.finish() } }
 }

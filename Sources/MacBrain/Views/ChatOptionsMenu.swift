@@ -6,12 +6,13 @@ struct ChatOptionsMenu: View {
     @Binding var isConfirmingClear: Bool
 
     var body: some View {
-        Menu("Chat options", systemImage: "ellipsis") {
-            Button("Clear conversation…", systemImage: "trash", role: .destructive) { isConfirmingClear = true }
-                .disabled(store.messages.isEmpty)
-        }
-        .labelStyle(.iconOnly)
-        .menuIndicator(.hidden)
+        BrandMenu("Chat options", systemImage: "ellipsis", items: [
+            BrandMenuItem(
+                title: "Clear conversation…", systemImage: "trash", role: .destructive,
+                isDisabled: store.messages.isEmpty, action: { isConfirmingClear = true }
+            ),
+        ])
+        .buttonStyle(.brandIcon)
         .help("Chat options")
     }
 }
@@ -19,12 +20,13 @@ struct ChatOptionsMenu: View {
 extension View {
     /// Asks before the open conversation is cleared.
     func confirmsClearing(_ store: ChatStore, isPresented: Binding<Bool>) -> some View {
-        confirmationDialog("Clear this conversation?", isPresented: isPresented, titleVisibility: .visible) {
-            Button("Clear conversation", role: .destructive) {
-                withAnimation(.easeInOut(duration: 0.30)) { store.clear() }
-            }
-        } message: {
-            Text("Messages in this open chat will be removed. This cannot be undone.")
+        brandDialog(
+            "Clear this conversation?",
+            message: "Messages in this open chat will be removed. This cannot be undone.",
+            isPresented: isPresented,
+            confirm: "Clear", role: .destructive
+        ) {
+            withAnimation(.easeInOut(duration: 0.30)) { store.clear() }
         }
     }
 }

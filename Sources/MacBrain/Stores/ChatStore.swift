@@ -31,6 +31,11 @@ final class ChatStore: ObservableObject {
     /// Measures both limits above and spaces streamed renders and saves.
     private let clock: any SyncClock
     private let contextSafeguards: ContextSafeguards?
+    /// Saving writes every chat anew, so nothing is saved before the saved
+    /// ones were read: it would delete them.
+    private var isWaitingForSavedSessions: Bool
+    /// Whether the models are here; no question is sent before.
+    private let canAnswer: @MainActor () -> Bool
     /// Contact names, source passages and ratings for the answers shown.
     let answerSupport: AnswerSupportStore
     private var sendingTask: Task<Void, Never>?
@@ -49,6 +54,8 @@ final class ChatStore: ObservableObject {
         responder: any ChatResponder = LocalMockChatResponder(),
         greetingProvider: @escaping () -> String = { MacBrainGreeting.random() },
         sessionRepository: (any ChatSessionPersisting)? = nil,
+        waitsForSavedSessions: Bool = false,
+        canAnswer: @escaping @MainActor () -> Bool = { true },
         contextSafeguards: ContextSafeguards? = nil,
         answerSupport: AnswerSupportStore? = nil,
         responseTimeout: Duration = .seconds(45),
@@ -64,6 +71,8 @@ final class ChatStore: ObservableObject {
         self.maximumResponseDuration = maximumResponseDuration
         self.clock = clock
         self.contextSafeguards = contextSafeguards
+        isWaitingForSavedSessions = waitsForSavedSessions
+        self.canAnswer = canAnswer
         self.answerSupport = answerSupport ?? AnswerSupportStore()
         self.openSessions = [initialSession]
         self.activeSessionID = initialSession.id
@@ -173,7 +182,7 @@ final class ChatStore: ObservableObject {
     }
 
     private func startSending(_ send: @escaping @MainActor (ChatStore) async -> Void) {
-        guard sendingTask == nil else { return }
+        guard sendingTask == nil, canAnswer() else { return }
         let taskID = UUID()
         sendingTaskID = taskID
         sendingTask = Task { [weak self] in
@@ -212,7 +221,7 @@ final class ChatStore: ObservableObject {
     }
 
     func retryLastResponse() {
-        guard !isSending, sendingTask == nil,
+        guard !isSending, sendingTask == nil, canAnswer(),
               let userIndex = messages.lastIndex(where: { $0.role == .user }) else { return }
         // Sending adds the question again; the draft stays as typed.
         let question = messages[userIndex].text
@@ -305,6 +314,23 @@ final class ChatStore: ObservableObject {
         }
     }
 
+    /// Chats last used before `cutoff`. The open one and pinned ones are kept.
+    func chats(lastUsedBefore cutoff: Date) -> [ChatSession] {
+        (openSessions + archivedSessions).filter {
+            $0.updatedAt < cutoff && $0.id != activeSessionID && !pinnedSessionIDs.contains($0.id)
+        }
+    }
+
+    func deleteChats(lastUsedBefore cutoff: Date) {
+        let old = chats(lastUsedBefore: cutoff)
+        guard !old.isEmpty else { return }
+        let ids = Set(old.map(\.id))
+        answerSupport.forget(old.flatMap { $0.messages.map(\.id) })
+        openSessions.removeAll { ids.contains($0.id) }
+        archivedSessions.removeAll { ids.contains($0.id) }
+        persistSessions()
+    }
+
     func clearHistory() {
         answerSupport.forget(archivedSessions.flatMap { $0.messages.map(\.id) })
         archivedSessions.removeAll()
@@ -368,16 +394,24 @@ final class ChatStore: ObservableObject {
         guard let sessionRepository else { return }
         do {
             let restored = try await sessionRepository.load()
+            isWaitingForSavedSessions = false
             guard !restored.open.isEmpty || !restored.archived.isEmpty else { return }
 
-            openSessions = restored.open.isEmpty
-                ? [ChatSession(messages: [], greeting: greetingProvider())]
-                : restored.open.map(Self.titled)
+            // A chat begun while the saved ones were loading stays the open one.
+            synchronizeCurrentSession()
+            let begun = openSessions.filter { !$0.messages.isEmpty }
+            openSessions = begun + restored.open.map(Self.titled)
+            if openSessions.isEmpty { openSessions = [ChatSession(messages: [], greeting: greetingProvider())] }
             archivedSessions = restored.archived.map(Self.titled)
             pinnedSessionIDs = restored.pinnedSessionIDs
-            activate(openSessions[0])
+            if begun.contains(where: { $0.id == activeSessionID }) {
+                persistSessions()
+            } else {
+                activate(openSessions[0])
+            }
         } catch {
-            // Local chat persistence should never prevent the app opening.
+            // Local chat persistence should never prevent the app opening. What
+            // could not be read is not written over either.
         }
     }
 
@@ -559,7 +593,7 @@ final class ChatStore: ObservableObject {
     }
 
     private func persistSessions(debounced: Bool = false) {
-        guard let sessionRepository else { return }
+        guard let sessionRepository, !isWaitingForSavedSessions else { return }
         let open = openSessions
         let archived = archivedSessions
         let pinned = pinnedSessionIDs

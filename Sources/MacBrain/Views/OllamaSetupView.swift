@@ -4,41 +4,35 @@ struct OllamaSetupView: View {
     @ObservedObject var store: InferenceStore
 
     var body: some View {
-        AdaptiveGlassContainer {
-            VStack(alignment: .leading, spacing: 14) {
-                Label("Local AI with Ollama", systemImage: "cpu")
-                    .font(.headline)
+        VStack(alignment: .leading, spacing: 14) {
+            Label("Local AI with Ollama", systemImage: "cpu")
+                .font(Brand.title(22))
 
-                statusContent
+            statusContent
 
-                if !store.availableModels.isEmpty {
-                    modelSelection
-                }
-
-                ModelChangeNoticeView(store: store)
-
-                if let download = store.download {
-                    downloadProgress(download)
-                }
-
-                if let lastError = store.lastError {
-                    Label(lastError, systemImage: "exclamationmark.triangle")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-
-                HStack {
-                    Button("Check local setup", systemImage: "arrow.clockwise") {
-                        Task { await store.refresh() }
-                    }
-                    .buttonStyle(.bordered)
-
-                    Spacer()
-                }
+            if !store.availableModels.isEmpty {
+                modelSelection
             }
-            .padding(16)
-            .adaptiveGlass(role: .assistantMessage, in: RoundedRectangle(cornerRadius: 16))
+
+            ModelChangeNoticeView(store: store)
+
+            if let lastError = store.lastError {
+                Label(lastError, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            HStack {
+                Button("Check local setup", systemImage: "arrow.clockwise") {
+                    Task { await store.refresh() }
+                }
+                .buttonStyle(.brandQuiet)
+
+                Spacer()
+            }
         }
+        .padding(16)
+        .adaptiveGlass(role: .assistantMessage, in: RoundedRectangle(cornerRadius: 12))
         .task { await store.refresh() }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Ollama local AI setup")
@@ -49,7 +43,7 @@ struct OllamaSetupView: View {
         switch store.status {
         case .checking:
             HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
+                ProgressView().progressViewStyle(.brand)
                 Text("Checking Ollama on this Mac…")
                     .foregroundStyle(.secondary)
             }
@@ -61,7 +55,7 @@ struct OllamaSetupView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Link("Get Ollama for Mac", destination: URL(string: "https://ollama.com/download/mac")!)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.brand)
             }
         case let .unavailable(message):
             VStack(alignment: .leading, spacing: 6) {
@@ -95,9 +89,17 @@ struct OllamaSetupView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Button("Download") { store.startDownload(model: profile.rawValue) }
-                                .buttonStyle(.borderedProminent)
-                                .disabled(store.download != nil)
+                            downloadState(of: profile)
+                        }
+                    }
+                    if store.setupProgress != nil {
+                        HStack {
+                            Text("The download goes on when you leave this page.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Cancel", role: .cancel, action: store.cancelDownload)
+                                .buttonStyle(.brandQuiet)
                         }
                     }
                 }
@@ -105,14 +107,37 @@ struct OllamaSetupView: View {
         }
     }
 
+    /// One button downloads every missing model, one after the other.
+    @ViewBuilder
+    private func downloadState(of profile: LocalModelProfile) -> some View {
+        if store.setupProgress == nil {
+            Button(store.setupDownloadFailed ? "Try again" : "Download", action: store.downloadRequiredModels)
+                .buttonStyle(.brand)
+        } else if store.downloadingModel == profile {
+            HStack(spacing: 8) {
+                Text("Downloading")
+                ProgressView(value: store.downloadingModelProgress)
+                    .progressViewStyle(.brand)
+                    .frame(width: 80)
+                Text(store.downloadingModelProgress, format: .percent.precision(.fractionLength(0)))
+                    .monospacedDigit()
+            }
+            .font(.caption.weight(.medium))
+            .accessibilityElement(children: .combine)
+        } else {
+            Text("Next")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+        }
+    }
+
     private var modelSelection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Picker("Chat model", selection: $store.selectedChatModel) {
-                ForEach(store.availableChatModels) { model in Text(model.name).tag(model.name) }
-            }
-            Picker("Embedding model", selection: $store.selectedEmbeddingModel) {
-                ForEach(store.availableEmbeddingModels) { model in Text(model.name).tag(model.name) }
-            }
+            modelPicker("Chat model", selection: $store.selectedChatModel, models: store.availableChatModels)
+            modelPicker("Embedding model", selection: $store.selectedEmbeddingModel, models: store.availableEmbeddingModels)
+            Text("Only models on this Mac are listed. Ollama’s online models are left out.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             if let warning = store.selectedModelMemoryWarning {
                 Label(warning, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
@@ -121,27 +146,17 @@ struct OllamaSetupView: View {
             Button("Unload idle chat model") {
                 Task { await store.unloadIdleChatModel() }
             }
-            .font(.caption)
+            .buttonStyle(.brandQuiet)
             .help("Release the local model when your Ollama provider supports unloading")
         }
-        .controlSize(.small)
     }
 
-    private func downloadProgress(_ download: OllamaPullProgress) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(download.status.capitalized)
-                    .font(.caption.weight(.medium))
-                Spacer()
-                Button("Cancel", role: .cancel, action: store.cancelDownload)
-                    .controlSize(.small)
-            }
-            if let fraction = download.fractionCompleted {
-                ProgressView(value: fraction)
-            } else {
-                ProgressView()
-                    .controlSize(.small)
-            }
+    private func modelPicker(_ label: String, selection: Binding<String>, models: [InferenceModel]) -> some View {
+        HStack(spacing: 12) {
+            Text(label)
+                .frame(width: 116, alignment: .leading)
+                .accessibilityHidden(true)
+            BrandPicker(label, selection: selection, values: models.map { $0.name }, fillsWidth: true, title: { $0 })
         }
     }
 }

@@ -526,7 +526,7 @@ actor HybridEvidenceRetriever {
                 : leading,
             limit: limit
         )
-        if let wording {
+        if wording != nil {
             let whole = leading
                 .filter { !$0.isPointedAt && $0.signals.matchedAllTerms && ($0.signals.queryTermCount ?? 0) >= 2 }
                 .sorted { ($0.signals.lexicalScore ?? 0) > ($1.signals.lexicalScore ?? 0) }

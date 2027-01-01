@@ -25,6 +25,46 @@ final class OllamaClientTests: XCTestCase {
         XCTAssertEqual(models.first?.quantization, "Q4_K_M")
     }
 
+    func testOnlineModelsAreNotListed() async throws {
+        let client = OllamaClient(baseURL: URL(string: "http://127.0.0.1:11434")!, session: mockSession())
+        MockOllamaURLProtocol.handler = { _ in
+            Self.response(body: #"{"models":[{"name":"qwen3:8b"},{"name":"gpt-oss:120b-cloud"},{"name":"gemma4:cloud"},{"name":"my-alias:latest","remote_model":"gpt-oss:120b","remote_host":"https://ollama.com:443"}]}"#)
+        }
+
+        let models = try await client.models()
+
+        XCTAssertEqual(models.map(\.name), ["qwen3:8b"])
+    }
+
+    func testNothingIsSentToAnOnlineModel() async throws {
+        let client = OllamaClient(baseURL: URL(string: "http://127.0.0.1:11434")!, session: mockSession())
+        MockOllamaURLProtocol.handler = { _ in
+            XCTFail("A request was sent for an online model.")
+            return Self.response(body: "{}")
+        }
+
+        for name in ["gemma4:cloud", "gpt-oss:120b-cloud", " Gemma4:CLOUD "] {
+            do {
+                for try await _ in client.streamChat(model: name, messages: [.init(role: .user, content: "Hi")]) {}
+                XCTFail("\(name) was asked.")
+            } catch {
+                XCTAssertEqual((error as? OllamaClientError)?.isOnlineModelRefusal, true, name)
+            }
+            do {
+                _ = try await client.embeddings(model: name, input: ["Hi"])
+                XCTFail("\(name) was asked.")
+            } catch {
+                XCTAssertEqual((error as? OllamaClientError)?.isOnlineModelRefusal, true, name)
+            }
+        }
+    }
+
+    func testLocalModelNamesAreNotTakenForOnlineOnes() {
+        for name in ["qwen3:8b", "nomic-embed-text", "someone/word-cloud", "cloud", "cloud:7b"] {
+            XCTAssertFalse(OllamaClient.isCloudModel(name), name)
+        }
+    }
+
     func testModelDigestsAreAskedOnceAndReadFromTheTagsResponse() async throws {
         let client = OllamaClient(baseURL: URL(string: "http://127.0.0.1:11434")!, session: mockSession())
         MockOllamaURLProtocol.handler = { _ in
@@ -480,4 +520,10 @@ private final class MockOllamaURLProtocol: URLProtocol, @unchecked Sendable {
     }
 
     override func stopLoading() {}
+}
+
+private extension OllamaClientError {
+    var isOnlineModelRefusal: Bool {
+        if case .server(status: 403, _) = self { true } else { false }
+    }
 }

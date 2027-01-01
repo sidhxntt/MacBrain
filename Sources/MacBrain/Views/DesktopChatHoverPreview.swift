@@ -7,7 +7,7 @@ struct DesktopChatHoverPreview: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top, spacing: 12) {
                 Text(session.title)
-                    .font(.system(size: 18, weight: .medium))
+                    .font(Brand.title(22))
                     .lineLimit(3)
 
                 Spacer(minLength: 0)

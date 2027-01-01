@@ -8,7 +8,7 @@ MacBrain is a Swift Package targeting macOS 14+. Run:
 make test   # swift test --disable-sandbox with local module caches
 ```
 
-`make start` builds and launches the app, `make build` builds the `.app` bundle only, `make verify` builds, launches and checks the process, and `make stop` quits it. `make stop PERMISSION_RESET=1` (or `make permission-reset`) also resets the app's macOS consent decisions. `make help` lists every target.
+`make start` builds and launches the app, `make build` builds the `.app` bundle only, and `make stop` quits it. `tccutil reset All com.macbrain.app` makes macOS ask for every permission again. `make help` lists every target.
 
 At fcfe901 the suite has 664 XCTest functions and 1,091 Swift Testing `@Test` declarations in `Tests/MacBrainTests`, and the full run passed (10 XCTest cases are opt-in and skipped).
 
@@ -49,7 +49,7 @@ The relevance gate is also measured on held-out sets by an independent author. T
 
 `make gate` is the release gate: build, full suite, barrages, and the latest eval result against `eval/thresholds.json`. `make install-hooks` runs its fast part before each push. There is no CI; the evals and the held-out sets are run by hand, and the gate has no threshold for conversations yet. `make release` builds the distributable app; see the [release checklist](../release-checklist.md). See [Architecture, Layer 9](architecture.md#layer-9-observability-and-evals).
 
-`make logs` streams the app process's log lines and `make telemetry` streams only the app's own OSLog subsystem (`com.macbrain.app`), whose lines carry no content. `scripts/index-diagnostics.sh` prints read-only aggregate counts for the live database (chunks against embeddings per index identifier, jobs by state) without any content.
+`log stream --info --style compact --predicate 'subsystem == "com.macbrain.app"'` streams the app's own log, whose lines carry no content. `scripts/index-diagnostics.sh` prints read-only aggregate counts for the live database (chunks against embeddings per index identifier, jobs by state) without any content.
 
 ## Evidence hierarchy
 
@@ -60,14 +60,10 @@ The relevance gate is also measured on held-out sets by an independent author. T
 
 A passing test suite is strong evidence for the code paths it executes; it is not proof that every external macOS/runtime condition is satisfied.
 
-## Documentation and Wiki publishing
+## Documentation and wiki
 
-`docs/wiki/` is the reviewed source of truth. Run:
+The wiki is this folder, `docs/wiki/`. It lives in the main repository and is reviewed and committed with the code it describes. There is no separate wiki repository and no publishing step. Start at [`index.md`](index.md), and link pages to each other with relative paths.
 
-```bash
-node scripts/render-github-wiki.mjs ../macbrain.wiki
-```
-
-against a clone of `https://github.com/sidhxntt/MacBrain.wiki.git`. Inspect the generated Wiki diff, commit that separate Wiki repository, and push it. The renderer writes only managed MacBrain pages and does not delete hand-maintained content. See `docs/wiki-publishing.md`.
+Never put source data, secrets, paths containing user data, or raw diagnostics in a page.
 
 When behavior changes, update its product behavior, state owner, consent/failure boundary, implementation-guide evidence, and delivery label in the same change. When a change alters answer text for the same evidence, bump `ResponseCacheKey.pipelineVersion` (now 19) by hand so cached answers are not replayed.

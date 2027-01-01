@@ -17,10 +17,10 @@ struct ModelChangeNoticeView: View {
                 .font(.callout)
                 Spacer(minLength: 0)
                 Button("Dismiss", action: store.dismissModelChanges)
-                    .controlSize(.small)
+                    .buttonStyle(.brandQuiet)
             }
             .padding(12)
-            .background(.bar)
+            .background(Brand.raised)
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Local model updated")
         }

@@ -7,7 +7,7 @@ struct PendingAnswerView: View {
     var body: some View {
         HStack(spacing: 8) {
             ProgressView()
-                .controlSize(.small)
+                .progressViewStyle(.brand)
             Text(text)
                 .foregroundStyle(.secondary)
                 .contentTransition(.opacity)

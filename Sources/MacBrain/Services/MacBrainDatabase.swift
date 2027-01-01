@@ -29,6 +29,7 @@ actor MacBrainDatabase: VectorStore, EmbeddingVectorSource {
     static let currentSchemaVersion = 30
 
     private let logger = Logger(subsystem: "com.macbrain.app", category: "connector-index")
+    private let url: URL
     private let connection: SQLiteConnection
     private let vectorIndex = EmbeddingVectorIndex(configuration: .init(defaults: .standard))
     private(set) var schemaVersion = 0
@@ -49,6 +50,7 @@ actor MacBrainDatabase: VectorStore, EmbeddingVectorSource {
     /// built-in `bm25()`, the path taken when the function cannot be
     /// installed. Tests use it to exercise that path.
     init(url: URL, installsLexicalRankFunction: Bool = true) throws {
+        self.url = url
         connection = try SQLiteConnection(url: url, installsLexicalRankFunction: installsLexicalRankFunction)
     }
 
@@ -2304,6 +2306,37 @@ actor MacBrainDatabase: VectorStore, EmbeddingVectorSource {
         )
     }
 
+    func removeCachedResponses() throws {
+        try ensureMigrated()
+        try connection.execute("DELETE FROM response_cache")
+    }
+
+    func storageUsage() throws -> StorageUsage {
+        try ensureMigrated()
+        let pageSize = Int64(try connection.integer("PRAGMA page_size"))
+        return StorageUsage(
+            totalBytes: Int64(try connection.integer("PRAGMA page_count")) * pageSize,
+            unusedBytes: Int64(try connection.integer("PRAGMA freelist_count")) * pageSize,
+            savedAnswerCount: try connection.integer("SELECT COUNT(*) FROM response_cache")
+        )
+    }
+
+    /// Writes the database anew without the pages nothing uses. Questions and
+    /// syncs wait meanwhile: about half a minute for 2 GB of content. SQLite
+    /// keeps the old file until the new one is complete, so stopping halfway
+    /// loses nothing. Every table whose row numbers are used elsewhere names
+    /// them as its primary key, which keeps them unchanged.
+    func releaseUnusedSpace() throws {
+        let usage = try storageUsage()
+        // Once for the temporary copy and once for the log it is written through.
+        let needed = (usage.totalBytes - usage.unusedBytes) * 2
+        let free = try url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+            .volumeAvailableCapacityForImportantUsage ?? .max
+        guard free > needed else { throw StorageError.notEnoughFreeSpace(needed) }
+        try connection.execute("VACUUM")
+        _ = try connection.rows("PRAGMA wal_checkpoint(TRUNCATE)")
+    }
+
     func replaceConversations(_ conversations: [(conversation: StoredConversation, messages: [StoredMessage])]) throws {
         try ensureMigrated()
         try connection.transaction {
@@ -3528,9 +3561,7 @@ actor MacBrainDatabase: VectorStore, EmbeddingVectorSource {
     }
 
     private static func defaultURL() -> URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("MacBrain", isDirectory: true)
-            .appendingPathComponent("macbrain.sqlite")
+        AppDataFolder.url.appendingPathComponent("macbrain.sqlite")
     }
 }
 

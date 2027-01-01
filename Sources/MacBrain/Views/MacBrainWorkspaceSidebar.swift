@@ -6,6 +6,13 @@ struct MacBrainWorkspaceSidebar: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            BrandSignature()
+                .frame(height: 34)
+                .foregroundStyle(Brand.saffron)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+
             List(selection: $selection) {
                 Section {
                     ForEach(MainWorkspaceSection.primarySidebarItems) { section in
@@ -14,7 +21,7 @@ struct MacBrainWorkspaceSidebar: View {
                     }
                 }
 
-                Section("Recent chats") {
+                Section {
                     ForEach(chatStore.sidebarSessions) { session in
                         DesktopChatSessionTitle(
                             session: session,
@@ -22,17 +29,22 @@ struct MacBrainWorkspaceSidebar: View {
                             selection: $selection
                         )
                     }
+                } header: {
+                    BrandLabel(text: "Recent chats")
                 }
 
                 if !chatStore.archivedSessions.isEmpty {
-                    Section("Closed chats") {
+                    Section {
                         ForEach(chatStore.archivedSessions) { session in
                             ClosedChatRow(session: session, chatStore: chatStore, selection: $selection)
                         }
+                    } header: {
+                        BrandLabel(text: "Closed chats")
                     }
                 }
             }
             .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
 
             Divider()
 
@@ -48,5 +60,6 @@ struct MacBrainWorkspaceSidebar: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Open Settings")
         }
+        .background(Brand.black)
     }
 }

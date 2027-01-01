@@ -9,6 +9,7 @@ struct SourceManagerView: View {
     @State private var commitRange = ""
     @State private var excludedPaths = ""
     @State private var recordPendingDeletion: ConnectorRecord?
+    @State private var guidedKind: SourceConnectorKind?
     @State private var selectedSourceTab: SourceOverviewTab = .connected
 
     init(store: SourceLibraryStore, showsNavigationChrome: Bool = true) {
@@ -19,42 +20,44 @@ struct SourceManagerView: View {
     var body: some View {
         Group {
             if showsNavigationChrome {
-                NavigationStack {
+                VStack(spacing: 0) {
+                    HStack {
+                        BrandLabel(text: "Local sources", size: 12)
+                        Spacer()
+                        Button("Done") { dismiss() }
+                            .buttonStyle(.brand)
+                            .keyboardShortcut(.cancelAction)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 14)
                     sourceContent
-                        .navigationTitle("Local sources")
-                        .toolbar {
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("Done", action: dismiss.callAsFunction)
-                            }
-                        }
                 }
                 .frame(minWidth: 480, minHeight: 440)
+                .background(Brand.black)
             } else {
                 sourceContent
             }
         }
-        .alert("Source needs attention", isPresented: Binding(
-            get: { store.alertMessage != nil },
-            set: { if !$0 { store.alertMessage = nil } }
-        )) {
-            Button("OK", role: .cancel) { store.alertMessage = nil }
-        } message: {
-            Text(store.alertMessage ?? "")
-        }
-        .confirmationDialog(
+        .task { await store.watchForAllowedAccess() }
+        .sheet(item: $guidedKind) { AccessGuideView(kind: $0, store: store) }
+        .brandNotice(
+            "Source needs attention",
+            message: store.alertMessage ?? "",
+            isPresented: Binding(
+                get: { store.alertMessage != nil },
+                set: { if !$0 { store.alertMessage = nil } }
+            )
+        )
+        .brandDialog(
             "Remove this local source?",
+            message: "This removes the source configuration and all of its locally indexed documents from MacBrain.",
             isPresented: Binding(
                 get: { recordPendingDeletion != nil },
                 set: { if !$0 { recordPendingDeletion = nil } }
             ),
-            titleVisibility: .visible
+            confirm: "Delete source", role: .destructive
         ) {
-            Button("Delete source and indexed content", role: .destructive) {
-                if let recordPendingDeletion { store.delete(recordPendingDeletion) }
-                recordPendingDeletion = nil
-            }
-        } message: {
-            Text("This removes the source configuration and all of its locally indexed documents from MacBrain.")
+            if let recordPendingDeletion { store.delete(recordPendingDeletion) }
         }
     }
 
@@ -76,18 +79,17 @@ struct SourceManagerView: View {
     private var addSourceSection: some View {
         VStack(alignment: .leading, spacing: 14) {
             Label("Local connectors", systemImage: "externaldrive.badge.plus")
-                .font(.headline)
+                .font(Brand.title(24))
 
             Text("Choose exactly what MacBrain can access. Nothing connects or syncs until you select a connector and confirm.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            Picker("Source type", selection: $selectedKind) {
-                ForEach(SourceConnectorKind.userSelectableKinds) { kind in
-                    Label(kind.displayName, systemImage: kind.symbolName).tag(kind)
-                }
-            }
-            .pickerStyle(.menu)
+            BrandPicker(
+                "Source type", selection: $selectedKind,
+                values: SourceConnectorKind.userSelectableKinds, fillsWidth: true,
+                symbolName: { $0.symbolName }, title: { $0.displayName }
+            )
 
             Text(selectedKind.privacyDescription)
                 .font(.caption)
@@ -113,11 +115,14 @@ struct SourceManagerView: View {
                             break
                         }
                     }
+                    .buttonStyle(.brandQuiet)
                 }
                 if selectedKind == .gitRepository {
-                    TextField("Commit range (optional)", text: $commitRange, prompt: Text("Defaults to HEAD"))
+                    TextField("Commit range (optional)", text: $commitRange, prompt: Text("Commit range (optional), HEAD if empty"))
+                        .brandField()
                 }
-                TextField("Exclude paths (optional)", text: $excludedPaths, prompt: Text("e.g. cache, generated/output"))
+                TextField("Exclude paths (optional)", text: $excludedPaths, prompt: Text("Exclude paths (optional), e.g. cache, generated/output"))
+                    .brandField()
                 Text("Comma-separated relative paths. Hidden and secret files remain included unless you explicitly exclude them.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -132,7 +137,7 @@ struct SourceManagerView: View {
             HStack {
                 Spacer()
                 Button(selectedKind == .browserProfile ? "Connect installed browsers" : "Connect and sync", action: addSelectedSource)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.brand)
                     .disabled(!canAddSource || store.isSyncing(kind: selectedKind))
             }
         }
@@ -142,14 +147,7 @@ struct SourceManagerView: View {
 
     private var existingSourcesSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Picker("Source overview", selection: $selectedSourceTab) {
-                ForEach(SourceOverviewTab.allCases) { tab in
-                    Label(tab.title, systemImage: tab.symbolName).tag(tab)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(maxWidth: 380, alignment: .leading)
+            BrandTabs("Source overview", selection: $selectedSourceTab, values: SourceOverviewTab.allCases, title: { $0.title })
 
             if selectedSourceTab == .connected {
                 connectedSourcesContent
@@ -181,7 +179,8 @@ struct SourceManagerView: View {
                         pause: { store.pause(record) },
                         resume: { store.resume(record) },
                         setIncludesLinkedWorktrees: { store.setIncludesLinkedWorktrees($0, for: record) },
-                        delete: { recordPendingDeletion = record }
+                        delete: { recordPendingDeletion = record },
+                        showAccessGuide: { guidedKind = record.kind }
                     )
                 }
             }
@@ -191,6 +190,7 @@ struct SourceManagerView: View {
     private var syncActivityContent: some View {
         VStack(alignment: .leading, spacing: 14) {
             SyncScheduleSummary(
+                isPaused: store.isAutomaticWorkPaused,
                 isSyncing: store.records.contains { $0.status == .syncing } || store.records.contains(where: store.isSyncing),
                 nextRefresh: store.nextAutomaticRefresh
             )
@@ -199,7 +199,7 @@ struct SourceManagerView: View {
                 ContentUnavailableView(
                     "No sync activity yet",
                     systemImage: "arrow.triangle.2.circlepath",
-                    description: Text("Connected sources refresh automatically every five minutes while MacBrain is open."))
+                    description: Text("Each sync of a connected source is listed here."))
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 28)
             } else {
@@ -278,16 +278,10 @@ private enum SourceOverviewTab: String, CaseIterable, Identifiable {
         case .activity: "Sync activity"
         }
     }
-
-    var symbolName: String {
-        switch self {
-        case .connected: "externaldrive"
-        case .activity: "arrow.triangle.2.circlepath"
-        }
-    }
 }
 
 private struct SyncScheduleSummary: View {
+    let isPaused: Bool
     let isSyncing: Bool
     let nextRefresh: Date?
 
@@ -295,7 +289,7 @@ private struct SyncScheduleSummary: View {
         HStack(spacing: 10) {
             if isSyncing {
                 ProgressView()
-                    .controlSize(.small)
+                    .progressViewStyle(.brand)
                     .frame(width: 18)
             } else {
                 Image(systemName: "clock")
@@ -303,7 +297,7 @@ private struct SyncScheduleSummary: View {
                     .frame(width: 18)
             }
             VStack(alignment: .leading, spacing: 2) {
-                Text(isSyncing ? "Syncing local sources" : "Background sync is on")
+                Text(isSyncing ? "Syncing local sources" : isPaused ? "Paused on battery" : nextRefresh == nil ? "Background sync is off" : "Background sync is on")
                     .font(.subheadline.weight(.medium))
                 if let nextRefresh {
                     (Text("Next refresh in ") + Text(nextRefresh, style: .timer))
@@ -311,7 +305,7 @@ private struct SyncScheduleSummary: View {
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("Refreshes every five minutes while MacBrain is open")
+                    Text(isPaused ? "Continues when your Mac is plugged in." : "Sources sync when you ask. Change this in Settings.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -363,7 +357,7 @@ private struct SyncActivityGroupCard: View {
 
     private func foregroundStyle(for state: SourceSyncActivityState) -> Color {
         switch state {
-        case .syncing: .accentColor
+        case .syncing: .primary
         case .completed: .green
         case .needsAttention: .orange
         }
@@ -380,6 +374,7 @@ private struct SourceRecordRow: View {
     let resume: () -> Void
     let setIncludesLinkedWorktrees: (Bool) -> Void
     let delete: () -> Void
+    let showAccessGuide: () -> Void
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
@@ -403,13 +398,22 @@ private struct SourceRecordRow: View {
                         .foregroundStyle(.secondary)
                 }
                 if showsWorktreeSetting {
-                    Toggle("Index duplicate Git worktrees", isOn: Binding(
-                        get: { record.configuration.includesLinkedWorktrees },
-                        set: { setIncludesLinkedWorktrees($0) }
-                    ))
-                    .toggleStyle(.checkbox)
-                    .font(.caption2)
+                    HStack(spacing: 8) {
+                        Toggle("Index duplicate Git worktrees", isOn: Binding(
+                            get: { record.configuration.includesLinkedWorktrees },
+                            set: { setIncludesLinkedWorktrees($0) }
+                        ))
+                        .toggleStyle(.brandSwitch)
+                        Text("Index duplicate Git worktrees")
+                            .font(.caption2)
+                            .accessibilityHidden(true)
+                    }
                     .disabled(isWorking)
+                    .padding(.top, 2)
+                }
+                if record.status == .needsAuthorization {
+                    Button("Show how to allow access", action: showAccessGuide)
+                        .buttonStyle(.brandQuiet)
                 }
                 if let lastError = record.lastError {
                     Text(lastError)
@@ -419,25 +423,25 @@ private struct SourceRecordRow: View {
                 }
             }
             Spacer(minLength: 8)
-            Menu {
-                if record.status == .paused {
-                    Button("Resume", systemImage: "play.fill", action: resume)
-                } else {
-                    Button("Pause", systemImage: "pause.fill", action: pause)
-                }
-                Button("Sync now", systemImage: "arrow.clockwise", action: sync)
-                    .disabled(isWorking || record.status == .paused)
-                Divider()
-                Button("Delete source", systemImage: "trash", role: .destructive, action: delete)
-            } label: {
-                Image(systemName: "ellipsis.circle")
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
+            BrandMenu("Source options", systemImage: "ellipsis", items: options)
+                .buttonStyle(.brandIcon)
         }
         .padding(12)
         .adaptiveGlass(role: .assistantMessage, in: RoundedRectangle(cornerRadius: 12))
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var options: [BrandMenuItem] {
+        [
+            record.status == .paused
+                ? BrandMenuItem(title: "Resume", systemImage: "play.fill", action: { resume() })
+                : BrandMenuItem(title: "Pause", systemImage: "pause.fill", action: { pause() }),
+            BrandMenuItem(
+                title: "Sync now", systemImage: "arrow.clockwise",
+                isDisabled: isWorking || record.status == .paused, action: { sync() }
+            ),
+            BrandMenuItem(title: "Delete source", systemImage: "trash", role: .destructive, action: { delete() }),
+        ]
     }
 
     private var statusDescription: String {
@@ -516,7 +520,7 @@ private struct SourceRecordRow: View {
     private var statusColor: Color {
         switch presentationState {
         case .ready, .empty: .secondary
-        case .connecting, .syncing, .refreshing: .accentColor
+        case .connecting, .syncing, .refreshing: .primary
         case .paused: .orange
         case .needsAuthorization, .failed: .red
         }

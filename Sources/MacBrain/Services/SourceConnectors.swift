@@ -49,15 +49,40 @@ extension FileBackedSourceConnector {
 
 protocol AppleScriptExecuting: Sendable {
     func execute(_ source: String) async throws -> String
+    /// Asks the user, the first time, whether the app may be read.
+    func requestAccess(toApplication bundleIdentifier: String) async throws
+}
+
+extension AppleScriptExecuting {
+    func requestAccess(toApplication bundleIdentifier: String) async throws {}
 }
 
 struct AppleScriptExecutor: AppleScriptExecuting {
     private let runScript: @MainActor @Sendable (String) throws -> String
+    private let automationStatus: @Sendable (String) async -> OSStatus
+
+    init() {
+        self.init(
+            runScript: AppleScriptExecutor.runWithNSAppleScript,
+            automationStatus: PermissionWait.automationStatus(bundleIdentifier:)
+        )
+    }
 
     init(
-        runScript: @escaping @MainActor @Sendable (String) throws -> String = AppleScriptExecutor.runWithNSAppleScript
+        runScript: @escaping @MainActor @Sendable (String) throws -> String,
+        automationStatus: @escaping @Sendable (String) async -> OSStatus = { _ in noErr }
     ) {
         self.runScript = runScript
+        self.automationStatus = automationStatus
+    }
+
+    func requestAccess(toApplication bundleIdentifier: String) async throws {
+        let status = await automationStatus(bundleIdentifier)
+        try Task.checkCancellation()
+        // Any other answer is left to the script, which says what is wrong.
+        guard status != OSStatus(errAEEventNotPermitted) else {
+            throw Self.connectorError(message: "", errorNumber: Int(status))
+        }
     }
 
     /// `NSAppleScript` is a main-thread-only class, so the script runs on the
@@ -207,6 +232,7 @@ struct AppleNotesConnector: SourceConnector {
         // One short script lists note identifiers per folder. The notes are
         // then read by identifier, a page at a time, so the order cannot shift
         // between pages when a note is edited during the sync.
+        try await scriptExecutor.requestAccess(toApplication: "com.apple.Notes")
         let listing = try await scriptExecutor.execute(Self.listingScript(
             account: record.configuration.accountName?.trimmedNonEmpty ?? "",
             folder: record.configuration.containerName?.trimmedNonEmpty ?? ""

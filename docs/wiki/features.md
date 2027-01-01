@@ -4,7 +4,37 @@ This page separates the user-visible product surface from the source-level imple
 
 ## Compact window — implemented
 
-MacBrain is one SwiftUI window. It opens at 760 × 640, goes down to 480 × 480, and macOS keeps the size the user chose. The chat list is hidden until its toolbar button is pressed; it holds the sources screen, the open and closed chats, and settings. The edge sidebar and its activation bar were removed on 2027-01-01.
+MacBrain is one SwiftUI window. It is always 760 × 640: it cannot be resized, zoomed or made full screen (`FixedSizeWindow`). The chat list is hidden until its toolbar button is pressed; it holds the sources screen, the open and closed chats, and settings. The edge sidebar and its activation bar were removed on 2027-01-01.
+
+The window is black with yellow and white in both system appearances, the same look as the website. Colours and fonts are in `Brand.swift`; the icon, the painted name and the font files are in `Resources/`.
+
+## Setup — implemented
+
+The first launch fills the window with four screens, each with one heading, one line and one main button:
+
+1. **Yellow:** the name, "Give your Mac a brain", Get started.
+2. **Red, "Set up the brain":** downloads `qwen3:8b` and `nomic-embed-text` (5.5 GB) from Ollama, also when another model is installed, because MacBrain is tuned to these two. The download goes on behind the next screens and the chat, which shows how far it is. Without Ollama the button opens its download page, and the screen notices when Ollama runs.
+3. **White, "Connect your sources":** a tile per source. A click asks for its permission and starts its first sync. When macOS refuses, a guide says what to switch on, opens the right list in System Settings, and offers a relaunch where macOS needs one (Full Disk Access). macOS does not list MacBrain there by itself, so the guide has its icon to drag into the list, and the window moves beside System Settings. MacBrain looks every two seconds and connects by itself once access is allowed. It asks for Notes before it reads them and waits as long as the answer takes; a script sent without asking gave up after 30 seconds with the app frozen. Sources has the same guide.
+4. **Night blue, "Ask anything":** questions about the sources connected a moment ago. A click asks one in the chat.
+
+A strip above the chat, the sources and the settings shows what goes on in the background: the download, first syncs, indexing and missing permissions. Until both models are here, and until the first sources are read and indexed (`ReadinessStore`), the chat is locked and no question is sent: an answer before that would say that something is not there although it is. A source added later does not lock it again. The questions on an empty chat are about the connected sources only; without one it offers to connect one.
+
+The locked chat names two steps: downloading the brain, and reading the sources. Until both are done, and only then, MacBrain keeps the Mac from going to sleep by itself (`WakeKeeper`), unless the work stands still for 15 minutes. The screen still turns off. A closed lid still means sleep: a download that broke off is tried again every 30 seconds and after the Mac wakes, and reading goes on from what it has.
+
+Setup goes on where it was after a relaunch, which macOS asks for when Full Disk Access is allowed. Settings → Advanced → Run Again shows it again.
+
+## Settings — implemented
+
+Settings has six tabs; each row says what it does.
+
+- **General:** a keyboard shortcut that opens and hides MacBrain from any app (⌃⌥M at first), and opening at login.
+- **Sources:** manage sources, sync every 5 or 30 minutes, every hour or only on request, pause syncing and indexing on battery, and sync now.
+- **Privacy:** delete chats not used for 30 or 90 days, manage memories, see and free the space the database takes, and clear saved answers.
+- **Local AI:** the models on this Mac.
+- **Advanced:** answer ratings and the setup guide.
+- **About:** the version, and the website's help, privacy, terms and legal pages. They open once `Website.address` is set.
+
+The sync loop looks every five minutes whatever the frequency, and syncs the sources whose last sync is old enough. Old chats are deleted at launch and when the day changes; the open chat and pinned chats stay. Freeing space runs SQLite's `VACUUM`: 12.3 GB became 2.2 GB in 31 seconds on a copy of a real database.
 
 ## Local chat and temporary context — implemented foundation
 

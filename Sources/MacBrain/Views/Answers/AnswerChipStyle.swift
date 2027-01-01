@@ -17,6 +17,7 @@ struct AnswerChipStyle: ButtonStyle {
                 .background(
                     .quaternary.opacity(configuration.isPressed ? 1 : isHovering ? 0.8 : 0.5), in: Capsule()
                 )
+                .overlay { Capsule().stroke(Brand.paper.opacity(0.16), lineWidth: 1) }
                 .contentShape(Capsule())
                 .onHover { isHovering = $0 }
         }

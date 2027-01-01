@@ -5,9 +5,17 @@ import Foundation
 final class SourceLibraryStore: ObservableObject {
     private static let automaticRefreshInterval: Duration = .seconds(300)
     @Published private(set) var records: [ConnectorRecord] = []
+    /// Whether `records` was read, so that empty means nothing is connected.
+    private(set) var hasLoaded = false
     @Published private(set) var indexHealthBySourceID: [UUID: ConnectorIndexHealth] = [:]
     @Published private(set) var syncActivity: [SourceSyncActivity] = []
     @Published private(set) var nextAutomaticRefresh: Date?
+    /// How often connected sources are synced by themselves; `nil` is only
+    /// when the user asks.
+    @Published private(set) var automaticSyncInterval: Duration? = automaticRefreshInterval
+    /// Syncing by itself and indexing wait, for example for the charger.
+    @Published private(set) var isAutomaticWorkPaused = false
+    private var automaticWorkHasStarted = false
     @Published var alertMessage: String?
     @Published private var syncingRecordIDs = Set<UUID>()
     @Published private var syncingKinds = Set<SourceConnectorKind>()
@@ -35,17 +43,21 @@ final class SourceLibraryStore: ObservableObject {
     private var refreshScheduler: ConnectorRefreshScheduler?
     private var indexingProvider: (any InferenceProvider)?
     private var selectedEmbeddingModel: (() -> String)?
+    private var isEmbeddingModelMissing: () -> Bool = { false }
 
     let repository: LocalSourceRepository
     private let coordinator: LocalSourceCoordinator
     private let browserProfileCatalog: BrowserProfileCatalog
+    private let accessChecker: any SourceAccessChecking
 
     init(
         repository: LocalSourceRepository = LocalSourceRepository(),
         coordinator: LocalSourceCoordinator? = nil,
         browserProfileCatalog: BrowserProfileCatalog = BrowserProfileCatalog(),
-        database: MacBrainDatabase? = nil
+        database: MacBrainDatabase? = nil,
+        accessChecker: any SourceAccessChecking = SystemSourceAccessChecker()
     ) {
+        self.accessChecker = accessChecker
         self.repository = repository
         let jobs = database ?? (try? MacBrainDatabase())
         self.coordinator = coordinator ?? LocalSourceCoordinator(
@@ -69,6 +81,7 @@ final class SourceLibraryStore: ObservableObject {
         // Read after the count: a batch stored in between is then missing from
         // the progress shown until the next count, never counted twice.
         let embeddedChunkCounts = await coordinator.indexingEmbeddedChunkCounts()
+        hasLoaded = true
         records = newRecords
         indexHealthBySourceID = health
         embeddingCoverageBaseline = health.compactMapValues(\.embeddingCoverage)
@@ -91,6 +104,13 @@ final class SourceLibraryStore: ObservableObject {
         indexHealthBySourceID = health
     }
 
+    /// Shows made-up sources. For tests of what is drawn from them.
+    func show(_ records: [ConnectorRecord], health: [UUID: ConnectorIndexHealth]) {
+        self.records = records
+        indexHealthBySourceID = health
+        hasLoaded = true
+    }
+
     /// Returns once every background indexing pass this store started has
     /// ended. The app never waits for this; tests do.
     func waitForBackgroundIndexing() async {
@@ -105,16 +125,48 @@ final class SourceLibraryStore: ObservableObject {
 
     func configureAutomaticIndexing(
         using provider: any InferenceProvider,
-        selectedEmbeddingModel: @escaping () -> String
+        selectedEmbeddingModel: @escaping () -> String,
+        isEmbeddingModelMissing: @escaping () -> Bool = { false }
     ) {
+        self.isEmbeddingModelMissing = isEmbeddingModelMissing
         indexingProvider = provider
         self.selectedEmbeddingModel = selectedEmbeddingModel
+    }
+
+    /// Before `startAutomaticRefresh` this only sets what it starts with.
+    func setAutomaticSync(every interval: Duration?, isPaused: Bool) async {
+        guard interval != automaticSyncInterval || isPaused != isAutomaticWorkPaused else { return }
+        let resumes = isAutomaticWorkPaused && !isPaused
+        automaticSyncInterval = interval
+        isAutomaticWorkPaused = isPaused
+        guard automaticWorkHasStarted else { return }
+        let scheduler = refreshScheduler
+        refreshScheduler = nil
+        nextAutomaticRefresh = nil
+        await scheduler?.stop()
+        if isPaused {
+            stopIndexingRetries()
+            await coordinator.cancelQueuedIndexing()
+            await reload()
+        } else if resumes {
+            await startAutomaticRefreshAndWait()
+        } else if interval != nil {
+            await refreshSchedulerInstance().start()
+            await refreshConnectedSourcesIfDue()
+        } else {
+            await reload()
+        }
+    }
+
+    private func announceFirstRefresh() {
+        guard automaticSyncInterval != nil, !isAutomaticWorkPaused else { return }
+        nextAutomaticRefresh = .now.addingTimeInterval(Self.automaticRefreshInterval.timeInterval)
     }
 
     func startAutomaticRefresh() {
         indexingRetriesAreStopped = false
         automaticRefreshStartTask?.cancel()
-        nextAutomaticRefresh = .now.addingTimeInterval(300)
+        announceFirstRefresh()
         automaticRefreshStartTask = Task { [weak self] in
             await self?.startAutomaticRefreshAfterRecovery()
         }
@@ -124,11 +176,12 @@ final class SourceLibraryStore: ObservableObject {
         indexingRetriesAreStopped = false
         automaticRefreshStartTask?.cancel()
         automaticRefreshStartTask = nil
-        nextAutomaticRefresh = .now.addingTimeInterval(300)
+        announceFirstRefresh()
         await startAutomaticRefreshAfterRecovery()
     }
 
     func stopAutomaticRefresh() {
+        automaticWorkHasStarted = false
         stopIndexingRetries()
         automaticRefreshStartTask?.cancel()
         automaticRefreshStartTask = nil
@@ -142,6 +195,7 @@ final class SourceLibraryStore: ObservableObject {
     }
 
     func stopAutomaticRefreshAndWait() async {
+        automaticWorkHasStarted = false
         stopIndexingRetries()
         automaticRefreshStartTask?.cancel()
         automaticRefreshStartTask = nil
@@ -176,6 +230,27 @@ final class SourceLibraryStore: ObservableObject {
         await refresh(candidates)
     }
 
+    /// Connects a source as soon as its access is allowed in System Settings,
+    /// also while that is still in front. Ends with the view that shows it.
+    ///
+    /// Only a source macOS was seen to refuse is tried, and once: for some it
+    /// cannot be asked without trying, and trying those again and again would
+    /// keep reading them.
+    func watchForAllowedAccess(every interval: Duration = .seconds(2)) async {
+        var refused = Set<UUID>()
+        while !Task.isCancelled {
+            let waiting = records.filter { $0.status == .needsAuthorization && !syncingRecordIDs.contains($0.id) }
+            let checker = accessChecker
+            let stillRefused = await Task.detached {
+                Set(waiting.filter(checker.isAccessRefused).map(\.id))
+            }.value
+            let allowed = waiting.filter { refused.contains($0.id) && !stillRefused.contains($0.id) }
+            refused = stillRefused
+            await refresh(allowed)
+            try? await Task.sleep(for: interval)
+        }
+    }
+
     func isSyncing(kind: SourceConnectorKind) -> Bool {
         syncingKinds.contains(kind)
     }
@@ -205,8 +280,8 @@ final class SourceLibraryStore: ObservableObject {
                     self.records[index].status = .syncing
                     self.records[index].lastError = nil
                 }
-                let refreshTask = Task { [weak self] in
-                    await self?.refreshWhileSyncing(recordID: record.id)
+                let refreshTask = Task {
+                    await self.refreshWhileSyncing(recordID: record.id)
                 }
                 defer { refreshTask.cancel() }
                 _ = try await self.coordinator.sync(id: record.id)
@@ -340,8 +415,8 @@ final class SourceLibraryStore: ObservableObject {
         syncingRecordIDs.insert(recordID)
         alertMessage = nil
         Task {
-            let refreshTask = Task { [weak self] in
-                await self?.refreshWhileSyncing(recordID: recordID)
+            let refreshTask = Task {
+                await self.refreshWhileSyncing(recordID: recordID)
             }
             defer { refreshTask.cancel() }
             do {
@@ -417,12 +492,17 @@ final class SourceLibraryStore: ObservableObject {
     }
 
     private func startAutomaticRefreshAfterRecovery() async {
+        automaticWorkHasStarted = true
+        guard !isAutomaticWorkPaused else {
+            await reload()
+            return
+        }
         // The refresh loop starts before recovery, not after it. Recovery can
         // run a first index of a large folder for many minutes, and the other
         // sources' refreshes must not wait for that. The loop's first tick is
         // one interval away, and the coordinator joins a sync that is already
         // running instead of starting a second one.
-        await refreshSchedulerInstance().start()
+        if automaticSyncInterval != nil { await refreshSchedulerInstance().start() }
         // For the same reason recovery runs beside the rest of launch: the
         // sources it is not touching are resynced and embedded meanwhile.
         async let recovery: Void = recoverInterruptedSyncsShowingProgress()
@@ -472,11 +552,19 @@ final class SourceLibraryStore: ObservableObject {
         })
     }
 
+    /// When the first source reaches the chosen age.
+    private var nextDueDate: Date? {
+        guard let automaticSyncInterval else { return nil }
+        return records.filter { $0.status == .ready }.compactMap(\.lastSuccessfulSync).min()?
+            .addingTimeInterval(automaticSyncInterval.timeInterval)
+    }
+
     private func refreshSchedulerInstance() -> ConnectorRefreshScheduler {
         if let refreshScheduler { return refreshScheduler }
         let coordinator = self.coordinator
         let scheduler = ConnectorRefreshScheduler(
             interval: Self.automaticRefreshInterval,
+            dueAfter: automaticSyncInterval,
             maximumConcurrentRefreshes: 3,
             loadCandidates: { await coordinator.records() },
             refresh: { record in try await coordinator.sync(id: record.id) },
@@ -492,7 +580,7 @@ final class SourceLibraryStore: ObservableObject {
     func handleRefreshEvent(_ event: ConnectorRefreshEvent) async {
         switch event {
         case .scheduled(let date):
-            nextAutomaticRefresh = date
+            nextAutomaticRefresh = max(date, nextDueDate ?? date)
         case .started(let sourceID):
             guard let record = await record(id: sourceID) else { return }
             syncingRecordIDs.insert(sourceID)
@@ -540,7 +628,12 @@ final class SourceLibraryStore: ObservableObject {
     /// runs is noted and run by the same task, so a long drain never collects
     /// waiting tasks that would all reload when it ends.
     func startBackgroundIndexing() {
-        guard indexingProvider != nil, selectedEmbeddingModel != nil else { return }
+        // What is not indexed yet stays queued in the database; the pass that
+        // follows a pause finds it.
+        // Without the model a pass could only fail, and the next one would then
+        // wait for minutes although the model arrives in between.
+        guard !isAutomaticWorkPaused, !isEmbeddingModelMissing(),
+              indexingProvider != nil, selectedEmbeddingModel != nil else { return }
         indexingPassIsRequested = true
         guard indexingTask == nil else { return }
         isBuildingSemanticIndex = true

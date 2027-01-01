@@ -427,3 +427,46 @@ enum ConnectorError: LocalizedError, Equatable, Sendable {
         }
     }
 }
+
+extension SourceConnectorKind {
+    /// What the source is called where there is little room.
+    var shortName: String {
+        switch self {
+        case .appleNotes: "Notes"
+        case .appleMail: "Mail"
+        case .calendar: "Calendar"
+        case .reminders: "Reminders"
+        case .contacts: "Contacts"
+        case .browserProfile: "Browsers"
+        case .messages: "Messages"
+        case .photos: "Photos"
+        case .books: "Books"
+        case .folder: "Folder"
+        case .gitRepository: "Code"
+        }
+    }
+}
+
+extension SourceConnectorKind {
+    /// Read from files macOS protects as a whole and never asks about.
+    var needsFullDiskAccess: Bool {
+        switch self {
+        case .appleMail, .messages, .browserProfile, .books: true
+        default: false
+        }
+    }
+
+    /// The list in System Settings where access to this source is allowed.
+    var privacySettingsURL: URL? {
+        let list = switch self {
+        case .calendar: "Privacy_Calendars"
+        case .reminders: "Privacy_Reminders"
+        case .contacts: "Privacy_Contacts"
+        case .photos: "Privacy_Photos"
+        case .appleNotes: "Privacy_Automation"
+        case .folder, .gitRepository: "Privacy_FilesAndFolders"
+        case .appleMail, .messages, .browserProfile, .books: "Privacy_AllFiles"
+        }
+        return URL(string: "x-apple.systempreferences:com.apple.preference.security?\(list)")
+    }
+}

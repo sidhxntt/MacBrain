@@ -993,6 +993,9 @@ private final class ApplePermissionGate {
                 NSApp.setActivationPolicy(.accessory)
             }
         }
+        // The watchdog must not stop a sync whose question is still on screen.
+        let waiting = PermissionWait.keepingSyncAlive()
+        defer { waiting.cancel() }
         return try await operation()
     }
 }

@@ -24,6 +24,6 @@ The release gate is `make gate`, with an opt-in pre-push hook; there is no CI. A
 
 ## Verification and boundary
 
-Use `make test` for the local regression suite (it wraps `swift test --disable-sandbox`). At fcfe901 it has 664 XCTest functions and 1,091 Swift Testing `@Test` declarations, and the full run passed. The barrages assert the routes of the production planner. `make verify` builds, launches, and checks the process. `MACBRAIN_LIVE_OLLAMA=1 swift test --filter OllamaLiveIntegrationTests` runs the opt-in local-model tests.
+Use `make test` for the local regression suite (it wraps `swift test --disable-sandbox`). At fcfe901 it has 664 XCTest functions and 1,091 Swift Testing `@Test` declarations, and the full run passed. The barrages assert the routes of the production planner. `MACBRAIN_LIVE_OLLAMA=1 swift test --filter OllamaLiveIntegrationTests` runs the opt-in local-model tests.
 
 Then perform the scenario-based acceptance in `Tests/StressTests/` and the MVP documents. Packaging, distribution signing, notarization, and broad hardware/performance qualification remain release-engineering work outside a unit-test result. See [Development and verification](../development.md).

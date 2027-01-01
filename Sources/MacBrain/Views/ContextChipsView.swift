@@ -17,12 +17,13 @@ struct ContextChipsView: View {
                                         safeguards.remove(chip.kind)
                                     }
                                     .labelStyle(.iconOnly)
-                                    .buttonStyle(.borderless)
+                                    .buttonStyle(.plain)
                                 }
                                 .font(.caption)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
-                                .background(.quaternary, in: Capsule())
+                                .background(Brand.raised, in: Capsule())
+                                .overlay { Capsule().strokeBorder(Brand.paper.opacity(0.16), lineWidth: 1) }
                                 .help("Included in the next request: \(chip.preview)")
                             }
                         }

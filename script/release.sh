@@ -58,7 +58,7 @@ swift_package build --disable-sandbox -c release --product "$APP_NAME"
 BINARY="$(swift_package build --disable-sandbox -c release --show-bin-path)/$APP_NAME"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 install -m 755 "$BINARY" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
-install -m 644 "$ROOT_DIR/top.svg" "$ROOT_DIR/center.svg" "$APP_BUNDLE/Contents/Resources/"
+install_resources "$APP_BUNDLE/Contents/Resources"
 write_info_plist "$APP_BUNDLE/Contents/Info.plist"
 /usr/bin/plutil -lint -s "$APP_BUNDLE/Contents/Info.plist"
 

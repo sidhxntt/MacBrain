@@ -46,6 +46,18 @@ struct OnboardingStoreTests {
     }
 
     @Test
+    func setupGoesOnWhereItWasAfterARelaunch() {
+        let defaults = isolatedDefaults()
+        let store = OnboardingStore(defaults: defaults)
+        store.advance()
+        store.advance()
+
+        let relaunched = OnboardingStore(defaults: defaults)
+        #expect(relaunched.isPresented)
+        #expect(relaunched.step == .sources)
+    }
+
+    @Test
     func setupCanBeReopenedWithoutClearingCompletion() {
         let defaults = isolatedDefaults()
         let store = OnboardingStore(defaults: defaults)

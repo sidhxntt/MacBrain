@@ -4,6 +4,7 @@
 
 - All indexing, embeddings, retrieval, conversations, and memories are local.
 - No hosted model, analytics backend, or user-data server is required.
+- Ollama's own online models (`:cloud` and `-cloud` tags, or models with a remote host) are not listed, and a request that names one by its tag is refused before it is sent.
 - The app never performs a general whole-Mac or home-directory disk scan. It offers supported local connectors, but reads nothing until the user explicitly selects a connector and grants any required macOS permission.
 - Ollama receives only the prompt and evidence explicitly assembled for the current request, and, for the intent check, the question alone (plus the previous question for a follow-up). The intent check never sees a note, title, excerpt, or any other indexed content. When an answer to "when" or "where is my …" cites a record that does not name the thing asked for, one more request shows the model that record's title and the first 500 characters of the cited passage, masked like all evidence, and asks whether it is about that thing.
 - Ollama is reached only on `127.0.0.1`.
@@ -81,7 +82,7 @@ Read-only source opening may happen immediately. Any action that writes to a fil
 - A new install reads no connector data until the user explicitly selects a source and grants its required permission.
 - Connecting a populated source indexes its existing content immediately without requiring the user to edit an item.
 - A source becomes queryable only after a verified generation or verified empty result is committed, and its committed state survives restart.
-- Connected sources refresh approximately every five minutes without exposing a partial replacement generation to chat.
+- Connected sources refresh every five minutes, or as chosen in Settings (every 30 minutes, every hour or only on request; optionally not on battery), without exposing a partial replacement generation to chat.
 - Disabled context providers contribute no data.
 - Excluded files never appear in the index or prompt.
 - Deleting a source removes it from search and citations.

@@ -3,13 +3,16 @@ import SwiftUI
 struct ChatTranscriptColumn: View {
     @ObservedObject var store: ChatStore
     let endID: String
+    /// A conversation shorter than this stands at its bottom, next to the
+    /// message field.
+    let minimumHeight: CGFloat
     /// Receives where the end is, from the top of the visible part.
     let onEndMoved: (CGFloat) -> Void
     @Environment(\.isCompactChat) private var isCompact
 
     var body: some View {
         let latest = store.messages.last
-        LazyVStack(spacing: 24) {
+        LazyVStack(spacing: ChatLayout.messageSpacing) {
             ForEach(store.messages) { message in
                 ChatMessageBubble(
                     message: message,
@@ -35,7 +38,8 @@ struct ChatTranscriptColumn: View {
         }
         .frame(maxWidth: ChatLayout.readingWidth)
         .padding(.horizontal, isCompact ? 16 : 24)
-        .padding(.vertical, 24)
-        .frame(maxWidth: .infinity)
+        .padding(.vertical, ChatLayout.verticalPadding)
+        .font(.callout)
+        .frame(maxWidth: .infinity, minHeight: minimumHeight, alignment: .bottom)
     }
 }

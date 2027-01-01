@@ -4,7 +4,7 @@ Metrics are collected locally or from opt-in exported test reports. No personal 
 
 ## Core success
 
-The beta passes its product test when a clean-machine user can open the sidebar, ask about a seeded local decision, receive a concise cited answer, open the exact source, ask a follow-up, save a memory, forget it, and confirm that no data left the machine.
+The beta passes its product test when a clean-machine user can open MacBrain, ask about a seeded local decision, receive a concise cited answer, open the exact source, ask a follow-up, save a memory, forget it, and confirm that no data left the machine.
 
 ## Quality targets
 
@@ -83,7 +83,7 @@ Measured intent-check latency on qwen3:8b, warm: median 137 ms, p90 161 ms, max 
 
 ## Responsiveness and reliability
 
-- Sidebar activation feels immediate and does not block on indexing or model startup.
+- Opening the window feels immediate and does not block on indexing or model startup.
 - Search returns initial evidence before or alongside generation whenever the provider is available.
 - Cancellation stops visible generation and leaves a recoverable conversation state.
 - Clean-machine setup, migration, restart recovery, permission denial, provider outage, malformed files, and interrupted indexing each have a passing acceptance case.

@@ -1,49 +1,48 @@
 import SwiftUI
 
 struct MacBrainWelcomeView: View {
+    static let suggestions = [
+        "What’s on my calendar this week?",
+        "What reminders are due this week?",
+        "How many emails did I get today?",
+        "Which notes did I edit this week?",
+    ]
+
     let greeting: String
+    let onAsk: (String) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isPresented = false
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(alignment: .center, spacing: 12) {
-                BundleSVGImage(resourceName: "top")
-                    .frame(width: 22, height: 22)
-
-                Text("MacBrain")
-                    .foregroundStyle(.primary)
-            }
-                .font(.title3.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.top, 26)
-
-            Spacer(minLength: 24)
-
-            VStack(spacing: 14) {
+        VStack(spacing: 16) {
+            VStack(spacing: 8) {
                 BundleSVGImage(resourceName: "center")
-                    .frame(width: 76, height: 76)
+                    .frame(width: 48, height: 48)
 
                 Text(greeting)
-                    .font(.title2.weight(.bold))
-                    .foregroundStyle(.primary)
+                    .font(.title3.weight(.semibold))
 
                 Text("Ask about anything MacBrain remembers from your work.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
             }
+            .accessibilityElement(children: .combine)
 
-            Spacer(minLength: 24)
+            VStack(spacing: 8) {
+                ForEach(Self.suggestions, id: \.self) { question in
+                    Button(question) { onAsk(question) }
+                        .buttonStyle(SuggestionStyle())
+                        .accessibilityHint("Asks this question")
+                }
+            }
+            .frame(maxWidth: 320)
         }
-        .padding(.horizontal, 24)
+        .padding(16)
         .opacity(isPresented ? 1 : 0)
         .scaleEffect(reduceMotion || isPresented ? 1 : 0.97)
-        .offset(y: reduceMotion || isPresented ? 0 : 14)
+        .offset(y: reduceMotion || isPresented ? 0 : 12)
         .onAppear(perform: present)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("MacBrain. \(greeting). Ask about anything MacBrain remembers from your work.")
     }
 
     private func present() {
@@ -55,6 +54,31 @@ struct MacBrainWelcomeView: View {
             withAnimation(.easeOut(duration: 0.56)) {
                 isPresented = true
             }
+        }
+    }
+}
+
+private struct SuggestionStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Suggestion(configuration: configuration)
+    }
+
+    private struct Suggestion: View {
+        let configuration: Configuration
+        @State private var isHovering = false
+
+        var body: some View {
+            configuration.label
+                .font(.callout)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    .quaternary.opacity(configuration.isPressed ? 1 : isHovering ? 0.8 : 0.5),
+                    in: RoundedRectangle(cornerRadius: 8)
+                )
+                .contentShape(Rectangle())
+                .onHover { isHovering = $0 }
         }
     }
 }

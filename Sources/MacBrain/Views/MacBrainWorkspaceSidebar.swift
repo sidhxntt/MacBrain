@@ -8,12 +8,6 @@ struct MacBrainWorkspaceSidebar: View {
         VStack(spacing: 0) {
             List(selection: $selection) {
                 Section {
-                    Button("New Chat", systemImage: "square.and.pencil") {
-                        selection = .chats
-                        chatStore.startNewChat()
-                    }
-                    .buttonStyle(.plain)
-
                     ForEach(MainWorkspaceSection.primarySidebarItems) { section in
                         Label(section.title, systemImage: section.symbolName)
                             .tag(section)
@@ -29,6 +23,14 @@ struct MacBrainWorkspaceSidebar: View {
                         )
                     }
                 }
+
+                if !chatStore.archivedSessions.isEmpty {
+                    Section("Closed chats") {
+                        ForEach(chatStore.archivedSessions) { session in
+                            ClosedChatRow(session: session, chatStore: chatStore, selection: $selection)
+                        }
+                    }
+                }
             }
             .listStyle(.sidebar)
 
@@ -39,8 +41,9 @@ struct MacBrainWorkspaceSidebar: View {
             } label: {
                 Label("Settings", systemImage: "gearshape")
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Open Settings")

@@ -3,30 +3,27 @@ import SwiftUI
 struct MacBrainChatWorkspaceView: View {
     @ObservedObject var chatStore: ChatStore
     @ObservedObject var sourceLibrary: SourceLibraryStore
+    let contextSafeguards: ContextSafeguards
     @State private var isSourceManagerPresented = false
     @State private var isRenamingHeader = false
     @State private var headerTitleDraft = ""
     @FocusState private var isHeaderTitleFocused: Bool
-    @State private var isClearConfirmationPresented = false
+    @State private var isConfirmingClear = false
 
     var body: some View {
         VStack(spacing: 0) {
             ChatConversationView(store: chatStore)
 
-            Label("MacBrain stays local to your Mac", systemImage: "lock.fill")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.top, 8)
-                .padding(.bottom, 4)
+            ContextChipsView(safeguards: contextSafeguards)
+                .frame(maxWidth: ChatLayout.readingWidth, alignment: .leading)
 
             ChatComposer(
                 store: chatStore,
-                onClear: { isClearConfirmationPresented = true },
-                safeguards: nil,
+                safeguards: contextSafeguards,
                 onManageSources: { isSourceManagerPresented = true }
             )
             // Lines the field up with the text above it.
-            .frame(maxWidth: ChatLayout.readingWidth + 28)
+            .frame(maxWidth: ChatLayout.readingWidth + 24)
         }
         .navigationTitle(isRenamingHeader ? "" : chatStore.currentTitle)
         .toolbar {
@@ -35,8 +32,8 @@ struct MacBrainChatWorkspaceView: View {
                     TextField("Chat title", text: $headerTitleDraft)
                         .textFieldStyle(.plain)
                         .font(.headline)
-                        .padding(.leading, 14)
-                        .frame(width: 420, alignment: .leading)
+                        .padding(.leading, 12)
+                        .frame(width: 240, alignment: .leading)
                         .focused($isHeaderTitleFocused)
                         .onSubmit(commitHeaderRename)
                         .onChange(of: headerTitleDraft) { _, newTitle in
@@ -48,18 +45,17 @@ struct MacBrainChatWorkspaceView: View {
                         }
                 }
             }
+            ToolbarItem(placement: .primaryAction) {
+                ChatOptionsMenu(store: chatStore, isConfirmingClear: $isConfirmingClear)
+            }
         }
         .background {
-            DesktopChatHeaderRenameMonitor(onRename: beginHeaderRename)
+            DesktopChatHeaderRenameMonitor(title: chatStore.currentTitle, onRename: beginHeaderRename)
         }
         .sheet(isPresented: $isSourceManagerPresented) {
             SourceManagerView(store: sourceLibrary)
         }
-        .confirmationDialog("Clear this conversation?", isPresented: $isClearConfirmationPresented, titleVisibility: .visible) {
-            Button("Clear conversation", role: .destructive) {
-                withAnimation(.easeInOut(duration: 0.30)) { chatStore.clear() }
-            }
-        } message: { Text("Messages in this open chat will be removed. This cannot be undone.") }
+        .confirmsClearing(chatStore, isPresented: $isConfirmingClear)
     }
 
     private func beginHeaderRename() {

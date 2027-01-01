@@ -1,6 +1,6 @@
 # MacBrain documentation
 
-MacBrain is a native, local-first macOS knowledge assistant. It puts an edge-attached sidebar beside the work already on a Mac and searches only sources a user has explicitly connected. Questions about those sources get cited answers from local evidence. General questions get a short plain answer from the same local model. An answer never uses a record that is not about the question; that is the rule, and [Answer quality](answer-quality.md) says how often it still fails. The model runs in Ollama on the same Mac; there is no hosted model. Today MacBrain answers questions. It does not take actions in other apps.
+MacBrain is a native, local-first macOS knowledge assistant. It runs in one compact window and searches only sources a user has explicitly connected. Questions about those sources get cited answers from local evidence. General questions get a short plain answer from the same local model. An answer never uses a record that is not about the question; that is the rule, and [Answer quality](answer-quality.md) says how often it still fails. The model runs in Ollama on the same Mac; there is no hosted model. Today MacBrain answers questions. It does not take actions in other apps.
 
 This documentation is candid about delivery state:
 

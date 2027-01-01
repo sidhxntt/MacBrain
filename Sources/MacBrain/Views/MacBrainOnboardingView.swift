@@ -26,7 +26,7 @@ struct MacBrainOnboardingView: View {
                 Divider()
                 footer
             }
-            .frame(minWidth: 760, idealWidth: 860, minHeight: 620, idealHeight: 720)
+            .frame(minWidth: 640, idealWidth: 720, minHeight: 520, idealHeight: 600)
             .navigationTitle("Set up MacBrain")
         }
         .accessibilityElement(children: .contain)

@@ -14,8 +14,6 @@ final class AppCoordinator {
     let contextSafeguards = ContextSafeguards()
     let workspaceStore = MainWorkspaceStore()
     private var contactNameUpdates: AnyCancellable?
-    private(set) var sidebarController: SidebarPanelController?
-    private(set) var activationBarController: ActivationBarController?
 
     init(
         sourceLibrary: SourceLibraryStore? = nil,
@@ -66,21 +64,6 @@ final class AppCoordinator {
             using: inferenceStore.provider,
             selectedEmbeddingModel: { [inferenceStore] in inferenceStore.selectedEmbeddingModel }
         )
-        let sidebar = SidebarPanelController(
-            sourceLibrary: sourceLibrary,
-            chatStore: chatStore,
-            contextSafeguards: contextSafeguards
-        )
-        let activationBar = ActivationBarController { [weak self] in
-            self?.openSidebar()
-        }
-
-        sidebar.onHide = { [weak self, weak activationBar] in
-            guard self?.workspaceStore.isSidebarEnabled == true else { return }
-            activationBar?.show()
-        }
-        sidebarController = sidebar
-        activationBarController = activationBar
         Task { @MainActor [sourceLibrary, inferenceStore] in
             await Task.yield()
             do {
@@ -118,14 +101,6 @@ final class AppCoordinator {
 
     func stop() async {
         await sourceLibrary.stopAutomaticRefreshAndWait()
-        activationBarController?.hide()
-        sidebarController?.hide(notify: false)
         logger.info("Application stopped")
-    }
-
-    func openSidebar() {
-        workspaceStore.enableSidebar()
-        activationBarController?.hide()
-        sidebarController?.focus()
     }
 }

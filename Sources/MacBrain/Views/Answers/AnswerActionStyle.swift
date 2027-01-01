@@ -13,7 +13,7 @@ struct AnswerActionStyle: ButtonStyle {
             configuration.label
                 .font(.callout)
                 .foregroundStyle(isHovering ? .primary : .secondary)
-                .frame(width: 28, height: 24)
+                .frame(width: 24, height: 20)
                 .background(
                     .quaternary.opacity(configuration.isPressed ? 0.9 : isHovering ? 0.6 : 0),
                     in: RoundedRectangle(cornerRadius: 6)

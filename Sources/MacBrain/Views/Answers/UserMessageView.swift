@@ -6,14 +6,14 @@ struct UserMessageView: View {
 
     var body: some View {
         Text(verbatim: text)
-            .lineSpacing(3)
+            .lineSpacing(2)
             .textSelection(.enabled)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 9)
-            .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 16))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .trailing)
-            .padding(.leading, isCompact ? 32 : 96)
+            .padding(.leading, isCompact ? 32 : 64)
             .accessibilityLabel("You: \(text)")
     }
 }

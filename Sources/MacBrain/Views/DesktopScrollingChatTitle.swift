@@ -10,8 +10,10 @@ struct DesktopScrollingChatTitle: View {
 
     private let interTitleGap: CGFloat = 34
 
+    @State private var availableWidth: CGFloat = 0
+
     private var shouldMarquee: Bool {
-        isHovering && ChatHoverPreviewPolicy.shouldAutoScrollTitle(for: title)
+        isHovering && titleWidth > availableWidth
     }
 
     private var titleWidth: CGFloat {
@@ -29,20 +31,23 @@ struct DesktopScrollingChatTitle: View {
     }
 
     var body: some View {
-        GeometryReader { _ in
-            HStack(spacing: interTitleGap) {
-                titleText
+        // At rest a title that is too long ends in an ellipsis.
+        Text(title)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .opacity(shouldMarquee ? 0 : 1)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
+            .overlay(alignment: .leading) {
                 if shouldMarquee {
-                    titleText
+                    HStack(spacing: interTitleGap) {
+                        titleText
+                        titleText
+                    }
+                    .offset(x: marqueeOffset)
+                    .onAppear(perform: startMarquee)
                 }
             }
-            .offset(x: marqueeOffset)
-            .onAppear(perform: updateMarquee)
-            .onChange(of: isHovering) { _, _ in updateMarquee() }
-            .onChange(of: title) { _, _ in updateMarquee() }
-        }
-        .frame(height: 22, alignment: .leading)
-        .clipped()
+            .clipped()
         .allowsHitTesting(false)
         .accessibilityLabel(title)
     }
@@ -53,14 +58,7 @@ struct DesktopScrollingChatTitle: View {
             .fixedSize(horizontal: true, vertical: false)
     }
 
-    private func updateMarquee() {
-        guard shouldMarquee else {
-            withAnimation(.easeOut(duration: 0.20)) {
-                marqueeOffset = 0
-            }
-            return
-        }
-
+    private func startMarquee() {
         marqueeOffset = 0
         withAnimation(.linear(duration: cycleDuration).repeatForever(autoreverses: false)) {
             marqueeOffset = -cycleDistance

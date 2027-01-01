@@ -7,7 +7,8 @@ enum MainWorkspaceSection: Hashable, CaseIterable, Identifiable {
 
     var id: Self { self }
 
-    static let primarySidebarItems: [Self] = [.chats, .sources]
+    /// The rows above the chats. An open chat's own row stands for `.chats`.
+    static let primarySidebarItems: [Self] = [.sources]
 
     var title: String {
         switch self {

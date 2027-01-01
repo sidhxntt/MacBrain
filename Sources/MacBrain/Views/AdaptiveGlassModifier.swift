@@ -34,8 +34,6 @@ private struct AdaptiveGlassModifier<S: Shape>: ViewModifier {
     @ViewBuilder
     private func nativeGlass(_ content: Content) -> some View {
         switch role {
-        case .shell:
-            content.glassEffect(.regular, in: shape)
         case .composer:
             content.glassEffect(.regular.interactive(), in: shape)
         case .assistantMessage:
@@ -58,20 +56,12 @@ private struct AdaptiveGlassModifier<S: Shape>: ViewModifier {
                     .overlay { shape.fill(fallbackTint.opacity(role.fallbackTintOpacity)) }
             }
             .overlay {
-                if role == .shell {
-                    shape
-                        .stroke(Color.primary.opacity(role.outlineOpacity), lineWidth: 1)
-                        .mask(alignment: .leading) {
-                            Rectangle().padding(.trailing, 1)
-                        }
-                } else {
-                    shape.stroke(Color.primary.opacity(role.outlineOpacity), lineWidth: 1)
-                }
+                shape.stroke(Color.primary.opacity(role.outlineOpacity), lineWidth: 1)
             }
             .shadow(
-                color: .black.opacity(role == .shell ? 0.28 : 0.16),
+                color: .black.opacity(0.16),
                 radius: role.shadowRadius,
-                y: role == .shell ? 8 : 3
+                y: 3
             )
     }
 
@@ -85,7 +75,7 @@ private struct AdaptiveGlassModifier<S: Shape>: ViewModifier {
 
     private var fallbackMaterial: Material {
         switch role {
-        case .shell, .assistantMessage: .ultraThinMaterial
+        case .assistantMessage: .ultraThinMaterial
         case .composer, .userMessage: .thinMaterial
         case .prominentAction: .regularMaterial
         }

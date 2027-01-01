@@ -1,6 +1,6 @@
 # MacBrain: a beginner’s guide
 
-MacBrain is a local-first macOS memory and work assistant. It opens from a system-level sidebar, searches a user-approved local knowledge library, and uses a local model to answer with citations. Its promise is simple: **your Mac remembers; ask from the sidebar.**
+MacBrain is a local-first macOS memory and work assistant. It runs in one compact window, searches a user-approved local knowledge library, and uses a local model to answer with citations. Its promise is simple: **your Mac remembers; just ask.**
 
 ## The problem it addresses
 
@@ -8,7 +8,7 @@ Useful work context lives across repositories, files, PDFs, Apple data, browser 
 
 MacBrain makes that retrieval path explicit:
 
-1. The user opens the sidebar and may attach temporary context: selected text, the clipboard, the active app, or a repository.
+1. The user opens MacBrain and may attach temporary context: selected text, the clipboard, the active app, or a repository.
 2. `LocalQueryPlanner` routes the question as a restricted request, a greeting or thanks, a live Mac question, a question about what MacBrain can access, a typed source query (dates, people, status, counts), or a knowledge question. Restricted, live Mac, access and typed answers need no model.
 3. A knowledge question searches only connected, locally committed sources. Keyword (BM25F) and meaning (vector) search run together and are fused.
 4. An intent check labels the question personal or general, and a relevance gate decides which evidence may be used. A personal question with nothing found gets a fixed "not found" reply, not a guess. A general question gets a plain answer and reads a record only when it points at one, for example by a booking code or a person.
@@ -24,7 +24,7 @@ Developers can inspect a selected repository, recent commits, documentation, or 
 ## The architecture at a glance
 
 ```text
-SwiftUI workspace + AppKit sidebar policy
+SwiftUI workspace
                  │
        observable stores / typed services
                  │

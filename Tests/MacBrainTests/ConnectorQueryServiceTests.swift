@@ -13,7 +13,6 @@ struct ConnectorQueryServiceTests {
         )
 
         #expect(response.contains("3 notes"))
-        #expect(response.contains("Apple Notes"))
     }
 
     @Test
@@ -69,8 +68,7 @@ struct ConnectorQueryServiceTests {
         #expect(permission.contains("permission"))
         #expect(permission.contains("not searchable"))
         #expect(indexing.contains("first searchable index"))
-        #expect(empty.contains("0 books"))
-        #expect(empty.contains("verified"))
+        #expect(empty == "You have no books.")
     }
 
     @Test

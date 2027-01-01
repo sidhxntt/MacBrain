@@ -1,6 +1,6 @@
 # Engineering challenges: how MacBrain earns trust locally
 
-MacBrain may look like a sidebar, but its difficult work happens between a user granting narrowly scoped access and a model rendering a claim with a citation. The app must keep macOS desktop behavior predictable, personal data consentful, local search internally consistent, and model output tied to evidence.
+MacBrain may look like a chat window, but its difficult work happens between a user granting narrowly scoped access and a model rendering a claim with a citation. The app must keep macOS desktop behavior predictable, personal data consentful, local search internally consistent, and model output tied to evidence.
 
 Each section states the user-facing failure first, then the underlying engineering problem, the repository treatment, evidence, and the boundary that remains. The [implementation guide](implementation-guide.md) maps these claims to the owning code and tests. The [architecture](architecture.md) page shows how the pieces fit, layer by layer, with a status for each.
 
@@ -20,6 +20,8 @@ Each section states the user-facing failure first, then the underlying engineeri
 
 ## 1. Making a sidebar behave like a macOS feature, not a rogue window
 
+This is history: the edge sidebar was removed on 2027-01-01, and MacBrain is now one ordinary window. The section stays because the lessons hold for any floating panel.
+
 ### The problem
 
 A panel must be reachable beside any application without stealing focus at the wrong time, disappearing across displays, intercepting clicks outside its visible shape, or becoming stranded after a screen change.
@@ -28,17 +30,17 @@ A panel must be reachable beside any application without stealing focus at the w
 
 SwiftUI is appropriate for the changing chat surface but does not own `NSPanel` lifecycle, window level, display frames, focus, Spaces, or global activation. Treating those as view-state details couples rendering to window-manager behavior that cannot be reliably unit-tested from a view hierarchy.
 
-### How MacBrain handles it
+### How MacBrain handled it
 
-`SidebarPanelController` owns AppKit construction and presentation. `OverlayWindowPolicy`, `SidebarGeometry`, `ActivationBarGeometry`, screen-provider abstractions, and click-shield policy make the rules explicit. SwiftUI views receive presentation state rather than deciding their own window level or coordinates. The activation bar and panel are independent surfaces with focused interaction policies.
+`SidebarPanelController` owned AppKit construction and presentation. `OverlayWindowPolicy`, `SidebarGeometry`, `ActivationBarGeometry`, screen-provider abstractions, and click-shield policy made the rules explicit. SwiftUI views received presentation state rather than deciding their own window level or coordinates. The activation bar and panel were independent surfaces with focused interaction policies.
 
-### How it is verified
+### How it was verified
 
-`SidebarPanelControllerTests`, `SidebarGeometryTests`, `OverlayWindowPolicyTests`, `ActivationBarGeometryTests`, `ActivationBarInteractionTests`, and `DesktopSidebarMetricsTests` exercise placement, policy, and state transitions without requiring a physical display.
+`SidebarPanelControllerTests`, `SidebarGeometryTests`, `OverlayWindowPolicyTests`, `ActivationBarGeometryTests`, and `ActivationBarInteractionTests` exercised placement, policy, and state transitions without requiring a physical display.
 
 ### Remaining boundary
 
-Automated geometry is not a substitute for manual acceptance across multiple monitors, changing scale/arrangement, full-screen apps, Spaces, and real shortcut permissions.
+Automated geometry was not a substitute for manual acceptance across multiple monitors, changing scale/arrangement, full-screen apps, Spaces, and real shortcut permissions.
 
 ## 2. Refreshing personal data without half-built search
 

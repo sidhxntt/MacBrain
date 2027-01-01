@@ -10,13 +10,6 @@ final class ActivationPolicyTests: XCTestCase {
         XCTAssertFalse(coordinatorSource.contains("await Task.yield()\n            NSApp.activate(ignoringOtherApps: true)"))
     }
 
-    func testExplicitSidebarInteractionRetainsForegroundActivation() throws {
-        let controllerSource = try String(contentsOf: sourceURL("Sources/MacBrain/Services/SidebarPanelController.swift"))
-
-        XCTAssertTrue(controllerSource.contains("private func bringToFrontAndFocus"))
-        XCTAssertTrue(controllerSource.contains("NSApp.activate(ignoringOtherApps: true)"))
-    }
-
     func testGrantedPhotoPermissionDoesNotForegroundTheApplicationDuringSync() throws {
         let source = try String(contentsOf: sourceURL("Sources/MacBrain/Services/AppleProductivityConnectors.swift"))
         let function = try XCTUnwrap(source.range(of: "func requestPhotosAccess() async -> PHAuthorizationStatus"))

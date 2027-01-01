@@ -29,7 +29,7 @@ struct AssistantMessageView: View {
         let presentation = AnswerPresentation(
             text: message.text, chunkIDs: message.groundingChunkIDs, isStreaming: isStreaming
         )
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 8) {
             AnswerContentView(
                 presentation: presentation, showsRecords: $showsRecords, support: support
             )
@@ -58,7 +58,7 @@ struct AssistantMessageView: View {
             .accessibilityHidden(isStreaming)
             // Under an earlier answer the bar is usually hidden, so it sits
             // in the space between the messages instead of adding to it.
-            .padding(.bottom, isLatest ? 0 : -20)
+            .padding(.bottom, isLatest ? 0 : -ChatLayout.messageSpacing)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())

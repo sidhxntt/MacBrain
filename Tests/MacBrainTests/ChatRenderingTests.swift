@@ -39,7 +39,7 @@ final class ChatRenderingTests: XCTestCase {
             + rows.map(\.line).joined(separator: "\n") + "\n\n### Sources\n" + rows.map(\.source).joined(separator: "\n") + "\n"
     }
 
-    /// Cells that wrap, in a table wider than the sidebar, with a block
+    /// Cells that wrap, in a table wider than a narrow window, with a block
     /// right below it.
     private static let wideTable = """
     Two firms sent a quote:
@@ -144,7 +144,7 @@ final class ChatRenderingTests: XCTestCase {
         let output = ProcessInfo.processInfo.environment["MACBRAIN_UI_RENDER_DIR"].map(URL.init(fileURLWithPath:))
         if let output { try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true) }
         for scene in Self.scenes {
-            for (width, widthName) in [(1_000.0, "desktop"), (380.0, "sidebar")] {
+            for (width, widthName) in [(1_000.0, "desktop"), (380.0, "narrow")] {
                 for (appearance, appearanceName) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
                     let image = try render(scene, width: width, appearance: XCTUnwrap(NSAppearance(named: appearance)))
                     XCTAssertEqual(image.size.width, width, accuracy: 1, "\(scene.name) runs wider than \(widthName).")
@@ -192,8 +192,8 @@ final class ChatRenderingTests: XCTestCase {
         XCTAssertEqual(cell.sizeThatFits(in: CGSize(width: 150, height: 1_000)), roomy)
     }
 
-    /// The desktop chat and the sidebar as they are put together, with the
-    /// message field, in a window of a real size.
+    /// The chat as it is put together, with the message field, in a window
+    /// of the usual and of the smallest width.
     func testWholeChatLaysOut() async throws {
         let output = ProcessInfo.processInfo.environment["MACBRAIN_UI_RENDER_DIR"].map(URL.init(fileURLWithPath:))
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("macbrain-ui-\(UUID().uuidString)")
@@ -208,18 +208,19 @@ final class ChatRenderingTests: XCTestCase {
             for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
                 let appearance = try XCTUnwrap(NSAppearance(named: appearance))
                 let desktop = try snapshot(
-                    MacBrainChatWorkspaceView(chatStore: store, sourceLibrary: library),
-                    size: CGSize(width: 960, height: 720), appearance: appearance
-                )
-                let sidebar = try snapshot(
-                    SidebarView(
-                        presentation: .compact, chatStore: store, sourceLibrary: library,
-                        contextSafeguards: ContextSafeguards(), onTogglePresentation: {}
+                    MacBrainChatWorkspaceView(
+                        chatStore: store, sourceLibrary: library, contextSafeguards: ContextSafeguards()
                     ),
-                    size: CGSize(width: 380, height: 720), appearance: appearance
+                    size: CGSize(width: 760, height: 600), appearance: appearance
+                )
+                let narrow = try snapshot(
+                    MacBrainChatWorkspaceView(
+                        chatStore: store, sourceLibrary: library, contextSafeguards: ContextSafeguards()
+                    ),
+                    size: CGSize(width: 480, height: 600), appearance: appearance
                 )
                 guard let output else { continue }
-                for (place, image) in [("window", desktop), ("panel", sidebar)] {
+                for (place, image) in [("window", desktop), ("narrow", narrow)] {
                     try XCTUnwrap(image.representation(using: .png, properties: [:]))
                         .write(to: output.appendingPathComponent("full-\(state)-\(place)-\(name).png"))
                 }
@@ -293,7 +294,7 @@ private struct TranscriptSnapshot: View {
     @Environment(\.isCompactChat) private var isCompact
 
     var body: some View {
-        VStack(spacing: 24) {
+        VStack(spacing: ChatLayout.messageSpacing) {
             ForEach(messages) { message in
                 ChatMessageBubble(
                     message: message, isLatest: message.id == messages.last?.id, support: support,
@@ -304,7 +305,8 @@ private struct TranscriptSnapshot: View {
         }
         .frame(maxWidth: ChatLayout.readingWidth)
         .padding(.horizontal, isCompact ? 16 : 24)
-        .padding(.vertical, 24)
+        .padding(.vertical, ChatLayout.verticalPadding)
+        .font(.callout)
         .frame(maxWidth: .infinity)
     }
 }

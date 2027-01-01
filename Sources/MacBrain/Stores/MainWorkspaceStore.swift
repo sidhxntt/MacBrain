@@ -3,12 +3,7 @@ import Combine
 @MainActor
 final class MainWorkspaceStore: ObservableObject {
     @Published var selection: MainWorkspaceSection = .chats
-    @Published private(set) var isSidebarEnabled = false
-    @Published private(set) var isNavigationSidebarVisible = true
-
-    func enableSidebar() {
-        isSidebarEnabled = true
-    }
+    @Published private(set) var isNavigationSidebarVisible = false
 
     func toggleNavigationSidebar() {
         isNavigationSidebarVisible.toggle()

@@ -46,8 +46,7 @@ final class QueryPlanResponderTests: XCTestCase {
             fixture.responder.stream(to: "How many notes do I have?")
         ).joined()
 
-        XCTAssertTrue(response.contains("2 notes"))
-        XCTAssertTrue(response.contains("Apple Notes"))
+        XCTAssertEqual(response, "You have 2 notes.")
         XCTAssertEqual(fixture.provider.calls, .zero)
     }
 
@@ -64,7 +63,7 @@ final class QueryPlanResponderTests: XCTestCase {
             fixture.responder.stream(to: "How many photos do I have indexed?")
         ).joined()
 
-        XCTAssertEqual(response, "There are 2 photos in the verified Photos metadata index.")
+        XCTAssertEqual(response, "You have 2 photos.")
         XCTAssertFalse(response.contains("### Sources"))
         XCTAssertEqual(fixture.provider.calls, .zero)
     }
@@ -95,7 +94,7 @@ final class QueryPlanResponderTests: XCTestCase {
             fixture.responder.stream(to: "How many photos do I have indexed?")
         ).joined()
 
-        XCTAssertEqual(response, "There are 2 photos in the verified Photos metadata index.")
+        XCTAssertEqual(response, "You have 2 photos.")
         XCTAssertFalse(response.contains("3 photos"))
         XCTAssertFalse(response.contains("### Sources"))
         XCTAssertEqual(fixture.provider.calls, .zero)

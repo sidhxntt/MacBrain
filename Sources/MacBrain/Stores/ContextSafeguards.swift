@@ -7,6 +7,25 @@ import Foundation
 final class ContextSafeguards: ObservableObject {
     @Published private(set) var visibleChips: [ContextAttachment] = []
     @Published private(set) var recoveryGuidance: String?
+    /// The app used before MacBrain, which is in front itself while the user
+    /// picks what to include.
+    private var previousApplication: NSRunningApplication?
+    private var activations: AnyCancellable?
+
+    init() {
+        remember(NSWorkspace.shared.frontmostApplication)
+        activations = NSWorkspace.shared.notificationCenter
+            .publisher(for: NSWorkspace.didActivateApplicationNotification)
+            .compactMap { $0.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication }
+            .sink { [weak self] application in
+                MainActor.assumeIsolated { self?.remember(application) }
+            }
+    }
+
+    private func remember(_ application: NSRunningApplication?) {
+        guard let application, application != .current else { return }
+        previousApplication = application
+    }
 
     func enable(_ kind: ContextAttachmentKind, value: String) {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -26,9 +45,13 @@ final class ContextSafeguards: ObservableObject {
             recoveryGuidance = "Allow Accessibility access in System Settings → Privacy & Security → Accessibility to include selected text."
             return
         }
-        let system = AXUIElementCreateSystemWide()
+        guard let previousApplication, !previousApplication.isTerminated else {
+            recoveryGuidance = "Select text in another app first, then try again."
+            return
+        }
+        let application = AXUIElementCreateApplication(previousApplication.processIdentifier)
         var focused: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+        guard AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
               let focused
         else {
             recoveryGuidance = "MacBrain could not read the focused selection. Select text in an accessible app, then try again."
@@ -45,8 +68,7 @@ final class ContextSafeguards: ObservableObject {
     }
 
     func captureActiveApplication() {
-        let application = NSWorkspace.shared.frontmostApplication
-        enable(.activeWindow, value: [application?.localizedName, application?.bundleIdentifier].compactMap { $0 }.joined(separator: " — "))
+        enable(.activeWindow, value: [previousApplication?.localizedName, previousApplication?.bundleIdentifier].compactMap { $0 }.joined(separator: " — "))
     }
 
     func captureRepository() {

@@ -28,7 +28,7 @@ struct SourceManagerView: View {
                             }
                         }
                 }
-                .frame(minWidth: 520, minHeight: 500)
+                .frame(minWidth: 480, minHeight: 440)
             } else {
                 sourceContent
             }
@@ -58,6 +58,9 @@ struct SourceManagerView: View {
         }
     }
 
+    /// Two cards side by side, one in a narrow window.
+    private static let cardColumns = [GridItem(.adaptive(minimum: 320), spacing: 12, alignment: .top)]
+
     private var sourceContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
@@ -65,7 +68,7 @@ struct SourceManagerView: View {
                 existingSourcesSection
             }
             .frame(maxWidth: 920, alignment: .leading)
-            .padding(24)
+            .padding(16)
             .frame(maxWidth: .infinity, alignment: .center)
         }
     }
@@ -145,6 +148,7 @@ struct SourceManagerView: View {
                 }
             }
             .pickerStyle(.segmented)
+            .labelsHidden()
             .frame(maxWidth: 380, alignment: .leading)
 
             if selectedSourceTab == .connected {
@@ -166,33 +170,19 @@ struct SourceManagerView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 26)
         } else {
-            let sourceRows = stride(from: 0, to: store.records.count, by: 2).map {
-                Array(store.records[$0 ..< min($0 + 2, store.records.count)])
-            }
-
-            VStack(alignment: .leading, spacing: 14) {
-                ForEach(Array(sourceRows.enumerated()), id: \.offset) { _, row in
-                    HStack(alignment: .top, spacing: 14) {
-                        ForEach(row) { record in
-                            SourceRecordRow(
-                                record: record,
-                                health: store.indexHealthBySourceID[record.id],
-                                isBuildingSemanticIndex: store.isBuildingSemanticIndex,
-                                isWorking: store.isSyncing(record),
-                                sync: { store.sync(record) },
-                                pause: { store.pause(record) },
-                                resume: { store.resume(record) },
-                                setIncludesLinkedWorktrees: { store.setIncludesLinkedWorktrees($0, for: record) },
-                                delete: { recordPendingDeletion = record }
-                            )
-                            .frame(maxWidth: .infinity, alignment: .topLeading)
-                        }
-
-                        if row.count == 1 {
-                            Color.clear
-                                .frame(maxWidth: .infinity)
-                        }
-                    }
+            LazyVGrid(columns: Self.cardColumns, alignment: .leading, spacing: 12) {
+                ForEach(store.records) { record in
+                    SourceRecordRow(
+                        record: record,
+                        health: store.indexHealthBySourceID[record.id],
+                        isBuildingSemanticIndex: store.isBuildingSemanticIndex,
+                        isWorking: store.isSyncing(record),
+                        sync: { store.sync(record) },
+                        pause: { store.pause(record) },
+                        resume: { store.resume(record) },
+                        setIncludesLinkedWorktrees: { store.setIncludesLinkedWorktrees($0, for: record) },
+                        delete: { recordPendingDeletion = record }
+                    )
                 }
             }
         }
@@ -213,24 +203,9 @@ struct SourceManagerView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 28)
             } else {
-                let activityGroups = store.syncActivity.groupedBySource()
-                let activityRows = stride(from: 0, to: activityGroups.count, by: 2).map {
-                    Array(activityGroups[$0 ..< min($0 + 2, activityGroups.count)])
-                }
-
-                VStack(alignment: .leading, spacing: 14) {
-                    ForEach(Array(activityRows.enumerated()), id: \.offset) { _, row in
-                        HStack(alignment: .top, spacing: 14) {
-                            ForEach(row) { group in
-                                SyncActivityGroupCard(group: group)
-                                    .frame(maxWidth: .infinity, alignment: .topLeading)
-                            }
-
-                            if row.count == 1 {
-                                Color.clear
-                                    .frame(maxWidth: .infinity)
-                            }
-                        }
+                LazyVGrid(columns: Self.cardColumns, alignment: .leading, spacing: 12) {
+                    ForEach(store.syncActivity.groupedBySource()) { group in
+                        SyncActivityGroupCard(group: group)
                     }
                 }
             }

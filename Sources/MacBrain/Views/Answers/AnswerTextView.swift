@@ -7,7 +7,7 @@ struct AnswerTextView: View {
 
     var body: some View {
         Text(ChatMarkdownRenderer.render(markdown))
-            .lineSpacing(3)
+            .lineSpacing(2)
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityLabel(AnswerPlainText.inline(markdown))
     }

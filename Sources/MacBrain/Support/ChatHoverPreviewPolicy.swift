@@ -1,14 +1,8 @@
 import Foundation
 
 enum ChatHoverPreviewPolicy {
-    static let titleCharacterLimit = 36
-
     static func shouldShowPreview(for title: String) -> Bool {
         true
-    }
-
-    static func shouldAutoScrollTitle(for title: String) -> Bool {
-        title.count > titleCharacterLimit
     }
 
     static func previewText(for session: ChatSession) -> String {

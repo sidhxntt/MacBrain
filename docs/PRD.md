@@ -12,6 +12,8 @@ The app is not primarily a generic chatbot or a notch utility. It is a local-fir
 
 The original notch concept has been replaced by a persistent, edge-attached sidebar inspired by the Claude Code panel inside VS Code.
 
+> **Changed on 2027-01-01:** the sidebar was built and then removed at the user's request. MacBrain is one compact window. Where this document says “sidebar”, read “window”; the placement, edge and activation requirements no longer apply.
+
 ## 2. Target users
 
 - Developers working across multiple repositories, terminals, and documentation sources.

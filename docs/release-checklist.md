@@ -57,9 +57,8 @@ If Calendar, Contacts, Photos or Automation fails without any prompt in the rele
 
 **Only you.**
 
-- [ ] Two displays: the activation bar and the sidebar open on the expected one, also after unplugging and reconnecting it, and with different scaling.
-- [ ] The sidebar opens over a full-screen app and in every Space, without switching Space.
-- [ ] Focus: typing goes to the sidebar when it opens and back to the other app when it closes.
+- [ ] The window opens at its compact size on a new Mac, and at the size last chosen after a relaunch.
+- [ ] Focus: typing goes to the message field when the window opens.
 - [ ] Light and dark appearance, and *Reduce transparency*.
 - [ ] Sleep and wake during a sync and during an answer.
 

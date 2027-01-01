@@ -7,7 +7,7 @@ MacBrain is a native macOS app. SwiftUI owns presentation; AppKit owns system-le
 ## Runtime layers
 
 ```text
-SidebarPanel / SwiftUI views
+SwiftUI views
         ↓ stable view models and service protocols
 Application services
   ShortcutManager · PermissionManager · ContextManager · ConversationStore
@@ -25,8 +25,8 @@ The UI must not know SQLite schemas, Ollama request formats, connector internals
 
 ## MVP components
 
-- **Sidebar shell**: an edge-attached `NSPanel` or borderless `NSWindow`, always-on-top within the intended scope, resizable, focusable, multi-display aware, and dismissible.
-- **Activation**: global shortcut and optional edge activation; permission failures explain recovery.
+- **Window**: one compact SwiftUI window with the chat, a hidden chat list, sources and settings. The planned edge sidebar was built and removed on 2027-01-01.
+- **Activation**: from the Dock; permission failures explain recovery.
 - **Context manager**: explicit clipboard/selected-text capture plus active app/window and repository/branch metadata when available. Each item has source, timestamp, size, expiration, and redaction state.
 - **Source coordinator**: accepts user-selected sources, runs each connector sync under a progress-based watchdog (a sync fails only after 120 s without a heartbeat, with a 2 h overall cap; the clock stands still while the Mac sleeps), hashes content, commits a complete verified generation, prunes stale records, and retries failed sources with exponential backoff (5 min doubling to 2 h). A cancelled or stalled scan stops promptly and never exposes a half-built source.
 - **Connectors**: Markdown/plain text, PDF, folders, Git repositories (`git log` bounded to 5,000 commits, the `git` process killed on cancel), Apple Notes, Mail, Calendar, Reminders, Contacts, browser profiles, Messages, Photos metadata, Books, and meeting transcripts. Each returns normalized documents with stable source identity, display metadata, and dates normalized to ISO 8601 with an offset. See [connectors and indexing](./wiki/connectors-and-indexing.md) for per-connector behavior.

@@ -2,11 +2,11 @@
 
 ## Problem
 
-The sidebar must be easy to open without making Accessibility, clipboard, filesystem, or other data access invisible.
+MacBrain must be easy to open without making Accessibility, clipboard, filesystem, or other data access invisible.
 
 ## Treatment
 
-Activation is explicit. The main window toolbar and Settings have an Open Sidebar button. Once the sidebar has been opened in a session, closing it leaves a thin activation bar at the screen edge. A click on the bar opens the sidebar; a drag moves the bar up or down (`ActivationBarController`, `ActivationBarInteraction`). Startup does not force the app to the foreground; only an explicit sidebar interaction does. A permission prompt brings the app forward only while that permission is still undetermined. There is no global keyboard shortcut, although `docs/PRD.md` plans one.
+Activation is explicit. MacBrain is opened from the Dock like any other app. The first versions also had an edge sidebar with an activation bar; both were removed on 2027-01-01. Startup does not force the app to the foreground. A permission prompt brings the app forward only while that permission is still undetermined. There is no global keyboard shortcut, although `docs/PRD.md` plans one.
 
 Live context comes only from chips the user adds from the composer's paperclip menu: selected text (needs Accessibility), clipboard, active app, and Git repository (`ContextSafeguards`). Chips are visible before send and removable. Each chip is cut to 2,000 characters, and all attached context together to 1,000 tokens. Clipboard and selected text expire after one request. The repository chip is sent only when the question mentions code or the repository. The active-app chip stays until the user removes it. Attached context is not searched, not routed on, and not checked for secrets. See [Architecture, Layer 5](../architecture.md#layer-5-context-engineering-and-orchestration).
 

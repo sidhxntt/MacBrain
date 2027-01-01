@@ -2,7 +2,7 @@
 
 ## Foundations present in the repository
 
-The codebase contains the native sidebar and activation policy, SQLite/migrations, source records and connector lifecycle, structural chunking, hybrid keyword and vector retrieval, the relevance gate, citation validation and support checks, typed read-only connector queries, local chat/memory records, Ollama integration, local system routing, and connector/real-backend stress coverage. These are implemented foundations with focused tests, not a claim that every source or machine-dependent behavior has shipped as a polished release. Each layer and its status is described in [Architecture](architecture.md).
+The codebase contains the native workspace window, SQLite/migrations, source records and connector lifecycle, structural chunking, hybrid keyword and vector retrieval, the relevance gate, citation validation and support checks, typed read-only connector queries, local chat/memory records, Ollama integration, local system routing, and connector/real-backend stress coverage. These are implemented foundations with focused tests, not a claim that every source or machine-dependent behavior has shipped as a polished release. Each layer and its status is described in [Architecture](architecture.md).
 
 ## Answer-accuracy work (December 2026)
 

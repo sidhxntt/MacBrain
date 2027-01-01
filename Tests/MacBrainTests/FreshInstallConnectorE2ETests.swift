@@ -41,7 +41,7 @@ struct FreshInstallConnectorE2ETests {
         #expect(citedTitles(answer) == ["Preexisting Aurora decision"])
 
         let count = try await app.ask("How many notes do I have?")
-        #expect(count.contains("There are 1 note"))
+        #expect(count.contains("You have 1 note"))
 
         let capability = try await app.ask("Can you read my notes from Apple Notes?")
         #expect(capability.contains("connected locally and ready to search"))
@@ -49,7 +49,7 @@ struct FreshInstallConnectorE2ETests {
         let relaunched = try await app.relaunched()
         let restartCount = try await relaunched.ask("How many notes do I have?")
         let restartAnswer = try await relaunched.ask("Who owns AURORA-PREEXISTING-731?")
-        #expect(restartCount.contains("There are 1 note"))
+        #expect(restartCount.contains("You have 1 note"))
         #expect(citedTitles(restartAnswer) == ["Preexisting Aurora decision"])
         #expect(await connector.sourceMutationCount == 0)
     }
@@ -69,7 +69,7 @@ struct FreshInstallConnectorE2ETests {
         #expect(record.status == .ready)
         #expect(health.isEmpty)
         #expect(await connector.sourceMutationCount == 0)
-        #expect(try await app.ask("How many notes do I have?") == "Apple Notes has a verified searchable index with 0 notes.")
+        #expect(try await app.ask("How many notes do I have?") == "You have no notes.")
         #expect(try await app.ask("Can you read my Apple Notes?").contains("connected and synced"))
     }
 

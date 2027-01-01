@@ -7,32 +7,22 @@ final class MainWorkspaceStoreTests: XCTestCase {
         XCTAssertEqual(MainWorkspaceStore().selection, .chats)
     }
 
-    func testSidebarIsDisabledUntilUserEnablesIt() {
+    func testNavigationSidebarStartsHiddenAndCanToggle() {
         let store = MainWorkspaceStore()
 
-        XCTAssertFalse(store.isSidebarEnabled)
-
-        store.enableSidebar()
-
-        XCTAssertTrue(store.isSidebarEnabled)
-    }
-
-    func testNavigationSidebarStartsVisibleAndCanToggle() {
-        let store = MainWorkspaceStore()
-
-        XCTAssertTrue(store.isNavigationSidebarVisible)
+        XCTAssertFalse(store.isNavigationSidebarVisible)
 
         store.toggleNavigationSidebar()
 
-        XCTAssertFalse(store.isNavigationSidebarVisible)
+        XCTAssertTrue(store.isNavigationSidebarVisible)
     }
 
     func testNavigationSidebarCanFollowNativeSplitViewVisibility() {
         let store = MainWorkspaceStore()
 
-        store.setNavigationSidebarVisible(false)
+        store.setNavigationSidebarVisible(true)
 
-        XCTAssertFalse(store.isNavigationSidebarVisible)
+        XCTAssertTrue(store.isNavigationSidebarVisible)
     }
 
 }

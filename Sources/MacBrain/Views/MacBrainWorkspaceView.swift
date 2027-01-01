@@ -24,9 +24,9 @@ struct MacBrainWorkspaceView: View {
                 chatStore: chatStore
             )
             .navigationSplitViewColumnWidth(
-                min: DesktopSidebarPresentation.minimumWidth,
-                ideal: DesktopSidebarMetrics.idealWidth(for: chatStore.openSessions.map(\.title)),
-                max: DesktopSidebarPresentation.maximumWidth
+                min: DesktopSidebarMetrics.minimumWidth,
+                ideal: DesktopSidebarMetrics.idealWidth,
+                max: DesktopSidebarMetrics.maximumWidth
             )
         } detail: {
             NavigationStack {
@@ -71,12 +71,7 @@ struct MacBrainWorkspaceView: View {
 
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
-        ToolbarItemGroup(placement: .primaryAction) {
-            Button("Open Sidebar", systemImage: "rectangle.righthalf.inset.filled") {
-                coordinator.openSidebar()
-            }
-            .help("Open MacBrain sidebar")
-
+        ToolbarItem(placement: .primaryAction) {
             Button("New Chat", systemImage: "plus") {
                 workspaceStore.selection = .chats
                 chatStore.startNewChat()
@@ -89,7 +84,9 @@ struct MacBrainWorkspaceView: View {
     private var detail: some View {
         switch workspaceStore.selection {
         case .chats:
-            MacBrainChatWorkspaceView(chatStore: chatStore, sourceLibrary: sourceLibrary)
+            MacBrainChatWorkspaceView(
+                chatStore: chatStore, sourceLibrary: sourceLibrary, contextSafeguards: coordinator.contextSafeguards
+            )
         case .sources:
             MacBrainSourcesWorkspaceView(sourceLibrary: sourceLibrary)
         case .preferences:

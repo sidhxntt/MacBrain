@@ -119,7 +119,7 @@ Never copy `macbrain.sqlite` alone or while MacBrain runs: without its `-wal` fi
 | Everything macOS allowed | `make permission-reset`, or take the permission away in System Settings → Privacy & Security. |
 | Saved memories | **Manage Saved Memories → Delete all**. |
 | Saved chats | **Chat history → Clear history**. |
-| The edge sidebar | It is optional: it stays closed until you use **Open Sidebar**. |
+| The chat list | It is hidden at first. The button at the top left of the window shows it. |
 | Embedding large folders | `defaults write com.macbrain.app MacBrain.Indexing.folderEmbeddingChunkLimit <chunks>`, then restart. The rest stays searchable by keyword. |
 | Memory used by vector search | `defaults write com.macbrain.app MacBrain.VectorIndex.memoryLimitMB <MB>`, then restart. |
 | Everything | `make stop`. MacBrain has no background helper; nothing syncs while it is closed. |

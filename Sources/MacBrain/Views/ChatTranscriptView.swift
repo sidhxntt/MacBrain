@@ -14,7 +14,9 @@ struct ChatTranscriptView: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                ChatTranscriptColumn(store: store, endID: Self.end) { endPosition = $0 }
+                ChatTranscriptColumn(store: store, endID: Self.end, minimumHeight: viewportHeight) {
+                    endPosition = $0
+                }
             }
             .scrollIndicators(.automatic)
             .modifier(OpensAtEnd { proxy.scrollTo(Self.end, anchor: .bottom) })
@@ -49,7 +51,7 @@ struct ChatTranscriptView: View {
     }
 }
 
-/// Opens a scroll view at its end, leaving content shorter than it at the top.
+/// Opens a scroll view at its end.
 private struct OpensAtEnd: ViewModifier {
     let scrollToEnd: () -> Void
 

@@ -2,11 +2,9 @@
 
 This page separates the user-visible product surface from the source-level implementation. For how the parts fit and what each layer still lacks, see [Architecture](architecture.md). For owners, safeguards, and tests, use the [engineering implementation guide](implementation-guide.md).
 
-## System-wide sidebar — implemented foundation
+## Compact window — implemented
 
-The AppKit-backed `SidebarPanelController` presents a focusable, resizable, dismissible edge panel while SwiftUI renders chat, sources, settings, onboarding, and memories. Geometry and activation policy are isolated from views so display changes, edge selection, panel focus, and click shielding do not become undocumented gesture behavior.
-
-The boundary: a physical multi-display/Spaces acceptance run remains stronger evidence than unit tests alone.
+MacBrain is one SwiftUI window. It opens at 760 × 640, goes down to 480 × 480, and macOS keeps the size the user chose. The chat list is hidden until its toolbar button is pressed; it holds the sources screen, the open and closed chats, and settings. The edge sidebar and its activation bar were removed on 2027-01-01.
 
 ## Local chat and temporary context — implemented foundation
 

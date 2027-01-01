@@ -2,13 +2,6 @@ import XCTest
 @testable import MacBrain
 
 final class AdaptiveGlassRoleTests: XCTestCase {
-    func testShellUsesQuietNoninteractiveTreatment() {
-        XCTAssertFalse(AdaptiveGlassRole.shell.isInteractive)
-        XCTAssertFalse(AdaptiveGlassRole.shell.usesSemanticTint)
-        XCTAssertEqual(AdaptiveGlassRole.shell.outlineOpacity, 0.18)
-        XCTAssertEqual(AdaptiveGlassRole.shell.shadowRadius, 18)
-    }
-
     func testComposerUsesInteractiveTreatmentWithoutTint() {
         XCTAssertTrue(AdaptiveGlassRole.composer.isInteractive)
         XCTAssertFalse(AdaptiveGlassRole.composer.usesSemanticTint)

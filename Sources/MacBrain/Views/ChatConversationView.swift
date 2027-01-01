@@ -22,7 +22,10 @@ struct ChatConversationView: View {
     }
 
     private var welcome: some View {
-        MacBrainWelcomeView(greeting: store.welcomeGreeting)
+        MacBrainWelcomeView(greeting: store.welcomeGreeting) { question in
+            store.draft = question
+            store.startSendingDraft()
+        }
             .id(store.activeSessionID)
     }
 

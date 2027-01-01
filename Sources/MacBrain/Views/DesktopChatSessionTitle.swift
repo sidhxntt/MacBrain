@@ -21,7 +21,7 @@ struct DesktopChatSessionTitle: View {
                         if !focused { commit() }
                     }
             } else {
-                HStack(alignment: .center, spacing: 10) {
+                HStack(alignment: .center, spacing: 8) {
                     Button {
                         openChat()
                     } label: {
@@ -35,22 +35,27 @@ struct DesktopChatSessionTitle: View {
                     .buttonStyle(.plain)
                     .contextMenu {
                         Button("Rename", action: beginEditing)
+                        Button(chatStore.isPinned(session) ? "Unpin" : "Pin") { chatStore.togglePinned(session) }
+                        Button("Close") { chatStore.close(session) }
+                        Button("Delete", role: .destructive) { chatStore.delete(session) }
                     }
                     .accessibilityLabel("Open chat \(session.title)")
                     .accessibilityHint("Use the context menu to rename")
                     .accessibilityAction(named: "Rename chat", beginEditing)
 
-                    hoverActions
+                    // Takes room only while pointed at, so the title has the
+                    // whole row otherwise.
+                    if isHovering { hoverActions }
                 }
-                .padding(.horizontal, 12)
-                .frame(height: 36, alignment: .center)
+                .padding(.horizontal, 8)
+                .frame(height: 28, alignment: .center)
                 .background {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(isActive ? Color.accentColor.opacity(0.24) : Color.gray.opacity(isHovering ? 0.28 : 0))
                 }
                 .onHover(perform: updateHoverState)
                 .animation(.easeInOut(duration: 0.28), value: isHovering)
-                .listRowInsets(EdgeInsets(top: 2, leading: 10, bottom: 2, trailing: 10))
+                .listRowInsets(EdgeInsets())
                 .popover(isPresented: $isPreviewVisible, arrowEdge: .leading) {
                     DesktopChatHoverPreview(session: session)
                 }
@@ -59,7 +64,7 @@ struct DesktopChatSessionTitle: View {
     }
 
     private var hoverActions: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             Button {
                 chatStore.togglePinned(session)
             } label: {
@@ -77,17 +82,12 @@ struct DesktopChatSessionTitle: View {
             .accessibilityLabel("Delete chat")
             .help("Delete chat")
         }
-        .font(.system(size: 16, weight: .medium))
-        .foregroundStyle(.tertiary)
+        .foregroundStyle(.secondary)
         .buttonStyle(.plain)
-        .padding(.trailing, 2)
-        .opacity(isHovering ? 1 : 0)
-        .allowsHitTesting(isHovering)
-        .accessibilityHidden(!isHovering)
     }
 
     private var isActive: Bool {
-        session.id == chatStore.activeSessionID
+        selection == .chats && session.id == chatStore.activeSessionID
     }
 
     private func openChat() {

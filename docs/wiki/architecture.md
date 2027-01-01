@@ -17,7 +17,7 @@ For depth, see [Connectors and indexing](connectors-and-indexing.md), [Retrieval
 MacBrain is a native macOS app, not a remote service. SwiftUI owns presentation, AppKit owns panel and window behaviour, and local actors and services own stored data, connector reads, retrieval, and the model boundary. The model is a local Ollama model on `127.0.0.1`. There is no hosted model. Today MacBrain answers questions. It does not take actions in other apps.
 
 ```text
-SwiftUI sidebar, workspaces, and settings
+SwiftUI workspace and settings
         ↓ @MainActor stores
 ChatStore · SourceLibraryStore · MemoryStore · InferenceStore
         ↓ typed services and actors
@@ -46,7 +46,7 @@ Views do not parse browser databases, run SQL, choose window level, read a conne
 Every question takes one route, picked by `LocalQueryPlanner.plan` (`Sources/MacBrain/Services/LocalQueryPlanner.swift`) before anything else runs. Only the evidence-search route reads indexed content, and only from eligible sources.
 
 ```text
-User opens the notch bar or sidebar and asks (optional attached context chips)
+User opens MacBrain and asks (optional attached context chips)
    │
    ▼
 ResponseCachingResponder ── privacy refusal? → fixed refusal (never cached)
@@ -87,7 +87,7 @@ The route switch is in `StreamingChatResponder.swift`, the order of the checks i
 
 **How MacBrain does it.**
 
-- **Users and jobs.** Developers, knowledge workers and privacy-conscious users (`docs/PRD.md` §2). The promise is "Your Mac remembers. Ask from the sidebar." The four top jobs are in [Operating rules](../operating-rules.md): find it, list and count it, go on from there, answer the rest briefly. The beta product test is: open the sidebar, ask, get a cited answer, open the source, ask a follow-up, add and forget a memory, and confirm nothing left the Mac (`docs/beta-metrics.md`).
+- **Users and jobs.** Developers, knowledge workers and privacy-conscious users (`docs/PRD.md` §2). The promise is "Your Mac remembers. Just ask." The four top jobs are in [Operating rules](../operating-rules.md): find it, list and count it, go on from there, answer the rest briefly. The beta product test is: open MacBrain, ask, get a cited answer, open the source, ask a follow-up, add and forget a memory, and confirm nothing left the Mac (`docs/beta-metrics.md`).
 - **Success targets.** `docs/beta-metrics.md`: right source on ≥90% of seeded answerable questions, ≥95% of citations open the exact location, 0 leak failures, ≥50 of 55 single questions, ≥90% of conversation turns, general questions that cite only unrelated records ≤5%, personal recall ≥0.84, intent-check median ≤0.5 s.
 - **Never-do rules.** One list in [Operating rules](../operating-rules.md#never). In code, `PrivacyPromptPolicy` refuses to list stored secrets, to read unconnected sources, to report "everything about everyone", and to recite MacBrain's own instructions.
 - **Autonomy level.** Read and answer, as [Operating rules](../operating-rules.md#autonomy-level) names it, with what would have to exist before it is raised: a preview of the exact action and a confirmation each time.
@@ -378,12 +378,12 @@ See [Development and verification](development.md).
 
 | Area | MacBrain today | Status |
 | --- | --- | --- |
-| Interface | Notch activation bar, edge sidebar and chat workspace; streamed answers; one row of source chips per answer that open the source or show the cited passage; "searching / writing / checking" activity | Done |
+| Interface | One compact window with the chat, its chat list, sources and settings; streamed answers; one row of source chips per answer that open the source or show the cited passage; "searching / writing / checking" activity | Done |
 | Feedback buttons | Thumbs up or down with an optional note, kept in a local file; the user can export rated answers as eval candidates | Done |
 | Internal pilot | The developer's own Mac and real index | Done |
 | Shadow mode | Not applicable until actions exist | Not applicable yet |
 | Limited and general release | Clean-machine beta test and privacy gates in `docs/beta-metrics.md`; `make release` builds, signs and notarises, but only its dry run has been used. The steps only a person can do are in the [release checklist](../release-checklist.md) | Partial |
-| Kill switch | Quit the app, stop the Ollama service, pause or delete a source, disable the sidebar, `make stop`, `make permission-reset`. No in-app switch for the intent check or vector search (only `MACBRAIN_EVAL_INTENT=off` in the eval) | Partial |
+| Kill switch | Quit the app, stop the Ollama service, pause or delete a source, `make stop`, `make permission-reset`. No in-app switch for the intent check or vector search (only `MACBRAIN_EVAL_INTENT=off` in the eval) | Partial |
 | Runbook | [Runbook](../runbook.md): broken index, wrong answers after an upgrade, model mismatch, Ollama down, backup and restore, turning features off | Done |
 | Owners | One developer owns the prompt, every connector, the eval and the gate, by default; not written down | Partial |
 | Improvement loop | By hand: diagnose eval failures, fix at one layer in a lane, add eval or held-out rows, re-measure, record in the accuracy report | Partial |

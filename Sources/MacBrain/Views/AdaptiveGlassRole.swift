@@ -1,5 +1,4 @@
 enum AdaptiveGlassRole: Equatable, Sendable {
-    case shell
     case composer
     case assistantMessage
     case userMessage
@@ -15,7 +14,6 @@ enum AdaptiveGlassRole: Equatable, Sendable {
 
     var fallbackTintOpacity: Double {
         switch self {
-        case .shell: 0
         case .composer: 0.03
         case .assistantMessage: 0.04
         case .userMessage: 0.16
@@ -25,7 +23,6 @@ enum AdaptiveGlassRole: Equatable, Sendable {
 
     var outlineOpacity: Double {
         switch self {
-        case .shell: 0.18
         case .composer: 0.16
         case .assistantMessage: 0.10
         case .userMessage: 0.14
@@ -35,7 +32,6 @@ enum AdaptiveGlassRole: Equatable, Sendable {
 
     var shadowRadius: Double {
         switch self {
-        case .shell: 18
         case .composer: 10
         case .assistantMessage, .userMessage: 5
         case .prominentAction: 4

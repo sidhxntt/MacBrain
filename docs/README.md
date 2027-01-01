@@ -10,7 +10,7 @@ Answers are built from local evidence through hybrid retrieval (BM25F keyword se
 
 At fcfe901 (1 January 2027), on the full real index, **52/55** single questions and **127/143** turns of 30 conversations are answered correctly with qwen3:8b and nomic-embed-text. The conversation figure moves by about 3 turns between runs. On conversations nobody had worked with it is **85/135** (63%; 92, or 68%, after a check by hand). The questions and expected answers were written by Claude from the user's own data, and the user has not reviewed them. See [Answer quality](./wiki/answer-quality.md) for all figures and known mistakes, and the [close-out report](./plans/2026-12-31-closeout-report.md) for how they came about.
 
-This is the self-contained source of truth for MacBrain, a native macOS, local-first AI memory and work assistant with a system-wide edge sidebar.
+This is the self-contained source of truth for MacBrain, a native macOS, local-first AI memory and work assistant.
 
 Documentation path in this workspace: `docs/`
 

@@ -295,10 +295,14 @@ struct ConnectorQueryService: Sendable {
     ) -> String {
         if sourceKinds.count == 1, let kind = sourceKinds.first {
             let noun = count == 1 ? singularNoun(for: kind) : pluralNoun(for: kind)
-            if count == 0 {
-                return "\(kind.displayName) has a verified searchable index with 0 \(noun)."
+            let amount = count == 0 ? "no" : String(count)
+            switch kind {
+            case .folder, .gitRepository, .browserProfile:
+                // Only the connected ones are counted.
+                return "MacBrain has indexed \(amount) \(noun)."
+            default:
+                return "You have \(amount) \(noun)."
             }
-            return "There are \(count) \(noun) in the verified \(kind.displayName) index."
         }
         return "There are \(count) indexed items across \(kindList(sourceKinds))."
     }
